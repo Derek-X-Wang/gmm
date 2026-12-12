@@ -11,17 +11,24 @@ use std::io::Write;
 
 use gmm_lib::core::gamebanana::Endpoints;
 use gmm_lib::core::network::ProxyConfig;
+use gmm_lib::core::preset_apply::PresetApplyOutcome;
 use gmm_lib::core::{Core, GameCode};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 fn write_zip(zip_path: &std::path::Path, ini_body: &[u8]) {
+    write_zip_entries(zip_path, &[("merged.ini", ini_body)]);
+}
+
+fn write_zip_entries(zip_path: &std::path::Path, entries: &[(&str, &[u8])]) {
     let f = File::create(zip_path).expect("create zip");
     let mut zw = ZipWriter::new(f);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    zw.start_file("merged.ini", opts).expect("start");
-    zw.write_all(ini_body).expect("write");
+    for (path, body) in entries {
+        zw.start_file(*path, opts).expect("start");
+        zw.write_all(body).expect("write");
+    }
     zw.finish().expect("finish");
 }
 
@@ -35,6 +42,23 @@ async fn ingest(
     zip_path: &std::path::Path,
 ) -> gmm_lib::core::Mod {
     write_zip(zip_path, ini_body);
+    let endpoints = mock_package(server, id, name, version, zip_path).await;
+    core.import_gamebanana_with_endpoints(
+        GameCode::Gimi,
+        &format!("https://gamebanana.com/mods/{id}"),
+        &endpoints,
+    )
+    .await
+    .expect("ingest")
+}
+
+async fn mock_package(
+    server: &mut mockito::ServerGuard,
+    id: u64,
+    name: &str,
+    version: &str,
+    zip_path: &std::path::Path,
+) -> Endpoints {
     let zip_bytes = std::fs::read(zip_path).expect("read zip");
 
     let api_path = format!("/apiv11/Mod/{id}");
@@ -68,16 +92,9 @@ async fn ingest(
         .create_async()
         .await;
 
-    let endpoints = Endpoints {
+    Endpoints {
         api_base: server.url(),
-    };
-    core.import_gamebanana_with_endpoints(
-        GameCode::Gimi,
-        &format!("https://gamebanana.com/mods/{id}"),
-        &endpoints,
-    )
-    .await
-    .expect("ingest")
+    }
 }
 
 #[tokio::test]
@@ -406,6 +423,181 @@ async fn reinstall_replaces_library_bytes_and_bumps_version() {
     assert_eq!(listed[0].name, "Bumpable v2", "name updated");
     assert_eq!(listed[0].version.as_deref(), Some("2.0.0"));
     assert!(listed[0].enabled, "previously enabled mod stays enabled");
+}
+
+#[tokio::test]
+async fn reinstall_keeps_variant_choices_and_existing_presets_across_retry() {
+    let tmp = TempDir::new().unwrap();
+    let game = GameCode::Gimi;
+    let game_install = tmp.path().join("Genshin");
+    let game_mods = game_install.join("Mods");
+    std::fs::create_dir_all(&game_mods).unwrap();
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(tmp.path().join("library"), &db_url)
+        .await
+        .unwrap();
+    core.set_game_install_path(game, support::seed_game_install(game, &game_install))
+        .await
+        .unwrap();
+
+    let zip_path = tmp.path().join("looks.zip");
+    let id = 10199;
+    let name = "Favorite Looks";
+    let mut original = mockito::Server::new_async().await;
+    write_zip_entries(
+        &zip_path,
+        &[
+            ("Blue/merged.ini", b"; old blue"),
+            ("Red/merged.ini", b"; old red"),
+        ],
+    );
+    let endpoints = mock_package(&mut original, id, name, "1.0.0", &zip_path).await;
+    let imported = core
+        .import_gamebanana_with_endpoints(
+            game,
+            &format!("https://gamebanana.com/mods/{id}"),
+            &endpoints,
+        )
+        .await
+        .unwrap();
+    let original_variants = core.list_variants(&imported.id).await.unwrap();
+    let [blue, red] = original_variants.as_slice() else {
+        panic!("expected Blue and Red Variants, got {original_variants:?}");
+    };
+    core.set_active_variant(&imported.id, Some(&red.id), &game_mods)
+        .await
+        .unwrap();
+    core.set_enabled(&imported.id, true, &game_mods)
+        .await
+        .unwrap();
+    let preset = core.save_preset(game, "Saved Red").await.unwrap();
+    let link = game_mods.join(name);
+
+    let mut replacement = mockito::Server::new_async().await;
+    write_zip_entries(
+        &zip_path,
+        &[
+            ("Amber/merged.ini", b"; new amber"),
+            ("Blue/merged.ini", b"; new blue"),
+            ("Red/merged.ini", b"; new red"),
+        ],
+    );
+    let endpoints = mock_package(&mut replacement, id, name, "2.0.0", &zip_path).await;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    // Fail after the tree, Variant changes, and Junction are ready to commit.
+    // Rollback sees the original version and can retire the witness normally.
+    sqlx::query(
+        "CREATE TRIGGER fail_update BEFORE DELETE ON reinstall_swaps
+         WHEN (SELECT version FROM mods WHERE id = OLD.mod_id) = '2.0.0'
+         BEGIN SELECT RAISE(ABORT, 'injected update failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failure = core
+        .reinstall_gamebanana_mod_with_endpoints(&imported.id, &endpoints)
+        .await
+        .expect_err("the final write must fail");
+    assert!(
+        matches!(failure, gmm_lib::core::Error::Database(_)),
+        "{failure}"
+    );
+    assert!(failure.to_string().contains("injected update failure"));
+    assert_eq!(
+        core.list_variants(&imported.id).await.unwrap(),
+        original_variants
+    );
+    assert_eq!(
+        core.active_variant_id(&imported.id).await.unwrap(),
+        Some(red.id.clone())
+    );
+    assert_eq!(
+        std::fs::read(link.join("merged.ini")).unwrap(),
+        b"; old red"
+    );
+
+    sqlx::query("DROP TRIGGER fail_update")
+        .execute(&pool)
+        .await
+        .unwrap();
+    core.reinstall_gamebanana_mod_with_endpoints(&imported.id, &endpoints)
+        .await
+        .unwrap();
+    let updated_variants = core.list_variants(&imported.id).await.unwrap();
+    let [amber, updated_blue, updated_red] = updated_variants.as_slice() else {
+        panic!("expected Amber, Blue and Red Variants, got {updated_variants:?}");
+    };
+    assert_eq!(amber.name, "Amber");
+    assert_eq!(
+        updated_red.id, red.id,
+        "the surviving appearance must keep the ID saved in the preset"
+    );
+    assert_eq!(updated_blue, blue);
+    assert_ne!(amber.id, red.id);
+    assert_ne!(amber.id, blue.id);
+    assert_eq!(
+        core.active_variant_id(&imported.id).await.unwrap(),
+        Some(red.id.clone())
+    );
+    assert_eq!(
+        std::fs::read(link.join("merged.ini")).unwrap(),
+        b"; new red"
+    );
+
+    core.set_active_variant(&imported.id, Some(&blue.id), &game_mods)
+        .await
+        .unwrap();
+    let report = core.apply_preset(game, &preset.id, |_| {}).await.unwrap();
+    assert!(matches!(
+        report.results[0].outcome,
+        PresetApplyOutcome::Applied { .. }
+    ));
+    assert_eq!(
+        core.active_variant_id(&imported.id).await.unwrap(),
+        Some(red.id.clone())
+    );
+    assert_eq!(
+        std::fs::read(link.join("merged.ini")).unwrap(),
+        b"; new red"
+    );
+
+    let mut renamed = mockito::Server::new_async().await;
+    write_zip_entries(
+        &zip_path,
+        &[
+            ("Amber/merged.ini", b"; new amber"),
+            ("Blue/merged.ini", b"; new blue"),
+            ("red/merged.ini", b"; replacement red"),
+        ],
+    );
+    let endpoints = mock_package(&mut renamed, id, name, "3.0.0", &zip_path).await;
+    core.reinstall_gamebanana_mod_with_endpoints(&imported.id, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.active_variant_id(&imported.id).await.unwrap(),
+        Some(amber.id.clone())
+    );
+    assert_eq!(
+        std::fs::read(link.join("merged.ini")).unwrap(),
+        b"; new amber"
+    );
+    let report = core.apply_preset(game, &preset.id, |_| {}).await.unwrap();
+    assert!(
+        matches!(&report.results[0].outcome, PresetApplyOutcome::Failed { reason } if reason.contains("recorded Variant is gone"))
+    );
+
+    core.set_active_variant(&imported.id, None, &game_mods)
+        .await
+        .unwrap();
+    core.reinstall_gamebanana_mod_with_endpoints(&imported.id, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(core.active_variant_id(&imported.id).await.unwrap(), None);
+    assert_eq!(
+        std::fs::canonicalize(link).unwrap(),
+        std::fs::canonicalize(imported.library_path).unwrap()
+    );
 }
 
 #[tokio::test]

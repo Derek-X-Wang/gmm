@@ -19,10 +19,13 @@
 //! Anything else is treated as a single-folder Mod (empty Variant
 //! list).
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sqlx::SqliteConnection;
+use ulid::Ulid;
 
 use super::error::{Error, Result};
 
@@ -41,6 +44,59 @@ pub struct Variant {
     pub mod_id: String,
     pub name: String,
     pub subpath: PathBuf,
+}
+
+/// Match only exact relative directory spellings that are unique on both
+/// sides. Case-folded collisions are ambiguous on the Windows Library.
+pub(super) fn reinstall_ids(detected: &[DetectedVariant], previous: &[Variant]) -> Vec<String> {
+    let mut previous_by_path = HashMap::new();
+    for variant in previous {
+        previous_by_path
+            .entry(variant.subpath.to_string_lossy().to_lowercase())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(variant));
+    }
+
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for variant in detected {
+        let key = variant.subpath.to_string_lossy().to_lowercase();
+        if !seen.insert(key.clone()) {
+            ambiguous.insert(key);
+        }
+    }
+
+    detected
+        .iter()
+        .map(|variant| {
+            let key = variant.subpath.to_string_lossy().to_lowercase();
+            previous_by_path
+                .get(&key)
+                .copied()
+                .flatten()
+                .filter(|old| {
+                    !ambiguous.contains(&key)
+                        && old.subpath.as_os_str() == variant.subpath.as_os_str()
+                })
+                .map_or_else(|| Ulid::new().to_string(), |old| old.id.clone())
+        })
+        .collect()
+}
+
+pub(super) async fn insert(
+    connection: &mut SqliteConnection,
+    mod_id: &str,
+    id: &str,
+    variant: &DetectedVariant,
+) -> Result<()> {
+    sqlx::query("INSERT INTO mod_variants (id, mod_id, name, subpath) VALUES (?, ?, ?, ?)")
+        .bind(id)
+        .bind(mod_id)
+        .bind(&variant.name)
+        .bind(variant.subpath.to_string_lossy().as_ref())
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 /// Detect Variants inside `mod_root`. Returns the list sorted by
@@ -143,4 +199,40 @@ fn has_ini_anywhere(dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reinstall_discards_ambiguous_directory_matches() {
+        let previous = [
+            ("old-blue", "First Blue", "Blue"),
+            ("other-blue", "Other Blue", "Blue"),
+            ("old-red", "Red", "Red"),
+            ("old-green", "Green", "Green"),
+        ]
+        .map(|(id, name, subpath)| Variant {
+            id: id.into(),
+            mod_id: "mod".into(),
+            name: name.into(),
+            subpath: subpath.into(),
+        });
+        let detected = ["Blue", "Red", "red", "Green"].map(|name| DetectedVariant {
+            name: name.into(),
+            subpath: name.into(),
+        });
+        let ids = reinstall_ids(&detected, &previous);
+        assert!(
+            previous.iter().all(|old| old.id != ids[0]),
+            "neither stored Blue ID can claim the replacement"
+        );
+        assert_ne!(
+            ids[1], "old-red",
+            "case aliases are ambiguous even with an exact match"
+        );
+        assert_ne!(ids[2], "old-red");
+        assert_eq!(ids[3], "old-green", "a unique exact match remains valid");
+    }
 }

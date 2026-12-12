@@ -1449,7 +1449,7 @@ impl Core {
             }
 
             let state = sqlx::query(
-                "SELECT m.enabled, m.junction_dir_name, g.install_path
+                "SELECT m.enabled, m.junction_dir_name, m.active_variant_id, g.install_path
              FROM mods m JOIN games g ON g.code = m.game_code WHERE m.id = ?",
             )
             .bind(mod_id)
@@ -1469,6 +1469,16 @@ impl Core {
                 .try_get::<Option<String>, _>("install_path")?
                 .map(PathBuf::from)
                 .map(|install| install.join("Mods"));
+            let previous_active: Option<String> = state.try_get("active_variant_id")?;
+            let previous_variants =
+                Self::list_variants_with(mod_id, &mut *commit.transaction).await?;
+            let variant_ids = variants::reinstall_ids(&detected_variants, &previous_variants);
+            let active_variant_id = match previous_active.as_ref() {
+                Some(id) if variant_ids.contains(id) => Some(id),
+                // NULL on an existing multi-Variant Mod is a root selection.
+                None if !previous_variants.is_empty() => None,
+                _ => variant_ids.first(),
+            };
 
             let quarantined = self.quarantine_library_directory_with_token(
                 witness.library_path(),
@@ -1500,13 +1510,41 @@ impl Core {
             drop(installed);
             self.crash_point(crash_points::REINSTALL_AFTER_REPLACEMENT_MOVE);
 
-            let first_variant_id = detected_variants.first().map(|_| Ulid::new().to_string());
-            let new_target = detected_variants
-                .first()
-                .map(|variant| witness.library_path().join(&variant.subpath))
-                .unwrap_or_else(|| witness.library_path().to_path_buf());
+            sqlx::query("UPDATE mods SET active_variant_id = NULL WHERE id = ?")
+                .bind(mod_id)
+                .execute(&mut *commit.transaction)
+                .await?;
+            sqlx::query("DELETE FROM mod_variants WHERE mod_id = ?")
+                .bind(mod_id)
+                .execute(&mut *commit.transaction)
+                .await?;
+            for (variant, id) in detected_variants.iter().zip(&variant_ids) {
+                variants::insert(&mut commit.transaction, mod_id, id, variant).await?;
+            }
+            sqlx::query(
+                "UPDATE mods
+               SET active_variant_id = ?, name = ?, author = ?, version = ?,
+                   upstream_version = ?, screenshot_url = ?
+             WHERE id = ?",
+            )
+            .bind(active_variant_id)
+            .bind(&submission.name)
+            .bind(&submission.author)
+            .bind(&submission.version)
+            .bind(&submission.version)
+            .bind(&submission.screenshot_url)
+            .bind(mod_id)
+            .execute(&mut *commit.transaction)
+            .await?;
             if enabled {
                 if let Some(mods_dir) = mods_dir.as_ref() {
+                    let new_target = self
+                        .junction_target_for(
+                            mod_id,
+                            witness.library_path(),
+                            &mut *commit.transaction,
+                        )
+                        .await?;
                     std::fs::create_dir_all(mods_dir).map_err(|source| Error::Io {
                         path: mods_dir.clone(),
                         source,
@@ -1519,46 +1557,6 @@ impl Core {
                     junction::create(&link, &new_target)?;
                 }
             }
-
-            sqlx::query("UPDATE mods SET active_variant_id = NULL WHERE id = ?")
-                .bind(mod_id)
-                .execute(&mut *commit.transaction)
-                .await?;
-            sqlx::query("DELETE FROM mod_variants WHERE mod_id = ?")
-                .bind(mod_id)
-                .execute(&mut *commit.transaction)
-                .await?;
-            for (index, variant) in detected_variants.iter().enumerate() {
-                let variant_id = if index == 0 {
-                    first_variant_id.clone().expect("first Variant ID")
-                } else {
-                    Ulid::new().to_string()
-                };
-                sqlx::query(
-                    "INSERT INTO mod_variants (id, mod_id, name, subpath) VALUES (?, ?, ?, ?)",
-                )
-                .bind(&variant_id)
-                .bind(mod_id)
-                .bind(&variant.name)
-                .bind(variant.subpath.to_string_lossy().as_ref())
-                .execute(&mut *commit.transaction)
-                .await?;
-            }
-            sqlx::query(
-                "UPDATE mods
-               SET active_variant_id = ?, name = ?, author = ?, version = ?,
-                   upstream_version = ?, screenshot_url = ?
-             WHERE id = ?",
-            )
-            .bind(&first_variant_id)
-            .bind(&submission.name)
-            .bind(&submission.author)
-            .bind(&submission.version)
-            .bind(&submission.version)
-            .bind(&submission.screenshot_url)
-            .bind(mod_id)
-            .execute(&mut *commit.transaction)
-            .await?;
             library_mutation::delete_reinstall_swap_witness(&mut commit.transaction, token).await?;
             commit.commit().await?;
             Ok(quarantined)
@@ -3379,13 +3377,7 @@ impl Core {
         let mut first_variant_id: Option<String> = None;
         for v in detected {
             let variant_id = Ulid::new().to_string();
-            sqlx::query("INSERT INTO mod_variants (id, mod_id, name, subpath) VALUES (?, ?, ?, ?)")
-                .bind(&variant_id)
-                .bind(mod_id)
-                .bind(&v.name)
-                .bind(v.subpath.to_string_lossy().as_ref())
-                .execute(&mut **transaction)
-                .await?;
+            variants::insert(transaction, mod_id, &variant_id, &v).await?;
             if first_variant_id.is_none() {
                 first_variant_id = Some(variant_id);
             }
@@ -3401,11 +3393,18 @@ impl Core {
 
     /// List the Variants stored for `mod_id` (empty when none).
     pub async fn list_variants(&self, mod_id: &str) -> Result<Vec<variants::Variant>> {
+        Self::list_variants_with(mod_id, &self.pool).await
+    }
+
+    async fn list_variants_with<'e>(
+        mod_id: &str,
+        executor: impl Executor<'e, Database = Sqlite>,
+    ) -> Result<Vec<variants::Variant>> {
         let rows = sqlx::query(
             "SELECT id, mod_id, name, subpath FROM mod_variants WHERE mod_id = ? ORDER BY name ASC",
         )
         .bind(mod_id)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await?;
         rows.into_iter()
             .map(|row| {
