@@ -86,7 +86,9 @@ const ESTABLISHED_MUTATION_CONTRACTS: &[EstablishedMutationContract] = &[
     },
     EstablishedMutationContract {
         source: "core/mod.rs",
-        function: "import_zip",
+        // Local ZIP and GameBanana import share this body; `import_zip` is the
+        // local-provenance wrapper around it.
+        function: "import_zip_with_provenance",
         markers: &[
             "create_staged_library_directory",
             "commit_staged_mod",

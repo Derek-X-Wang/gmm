@@ -100,6 +100,31 @@ enum ManifestRedirects {
 /// [`crash_points`].
 pub type CrashHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Where a newly staged Mod came from, written by the INSERT that creates its
+/// row so the row never commits under a provisional Source.
+struct StagedModProvenance {
+    source: Source,
+    gamebanana_id: Option<u64>,
+    source_url: Option<String>,
+    author: Option<String>,
+    version: Option<String>,
+    screenshot_url: Option<String>,
+}
+
+impl StagedModProvenance {
+    /// A local or manual Mod: no upstream submission or metadata.
+    fn without_upstream(source: Source) -> Self {
+        Self {
+            source,
+            gamebanana_id: None,
+            source_url: None,
+            author: None,
+            version: None,
+            screenshot_url: None,
+        }
+    }
+}
+
 pub(super) enum SessionBlocker {
     Active {
         game: String,
@@ -969,7 +994,7 @@ impl Core {
             game,
             &id,
             display_name,
-            Source::Manual,
+            &StagedModProvenance::without_upstream(Source::Manual),
             &library_path,
             detected_variants,
             library_mutation::LibraryMutation::AdoptFolder,
@@ -3100,9 +3125,9 @@ impl Core {
     /// Resolve a GameBanana submission (URL or bare ID), download its
     /// first `.zip` asset, ingest it through the slice-1b zip path, and
     /// persist `source = gamebanana` plus the upstream metadata
-    /// (author, version, screenshot URL, source URL) on the new mod
-    /// row. The async HTTP path uses [`Core::http_client`] so the
-    /// network goes through the user's proxy.
+    /// (submission ID, author, version, screenshot URL, source URL) in the
+    /// INSERT that creates the new mod row. The async HTTP path uses
+    /// [`Core::http_client`] so the network goes through the user's proxy.
     pub async fn import_gamebanana(&self, game: GameCode, url_or_id: &str) -> Result<Mod> {
         self.import_gamebanana_with_endpoints(game, url_or_id, &gamebanana::Endpoints::default())
             .await
@@ -3152,45 +3177,25 @@ impl Core {
 
         // Reuse the slice-1b ingest path verbatim; that gives us
         // zip-slip protection, junk-file drop, single-root
-        // normalisation, plus the variant detection from slice 5.
-        let mut imported = self
-            .import_zip(
-                game,
-                &zip_path,
-                &submission.name,
-                ImportZipOptions::default(),
-            )
-            .await?;
-
-        // Rewrite the row to GameBanana provenance.
-        sqlx::query(
-            "UPDATE mods
-               SET source = ?,
-                   gamebanana_id = ?,
-                   source_url = ?,
-                   author = ?,
-                   version = ?,
-                   screenshot_url = ?
-             WHERE id = ?",
+        // normalisation, plus the variant detection from slice 5. The
+        // GameBanana provenance rides on the Mod row's first insert, so the
+        // row never commits as `local` and then waits for a second write
+        // that a failure or process death could skip.
+        self.import_zip_with_provenance(
+            game,
+            &zip_path,
+            &submission.name,
+            ImportZipOptions::default(),
+            StagedModProvenance {
+                source: Source::Gamebanana,
+                gamebanana_id: Some(id),
+                source_url: Some(submission.profile_url),
+                author: submission.author,
+                version: submission.version,
+                screenshot_url: submission.screenshot_url,
+            },
         )
-        .bind(Source::Gamebanana.as_str())
-        .bind(id as i64)
-        .bind(&submission.profile_url)
-        .bind(&submission.author)
-        .bind(&submission.version)
-        .bind(&submission.screenshot_url)
-        .bind(&imported.id)
-        .execute(&self.pool)
-        .await?;
-
-        imported.source = Source::Gamebanana;
-        imported.gamebanana_id = Some(id);
-        imported.source_url = Some(submission.profile_url);
-        imported.author = submission.author;
-        imported.version = submission.version;
-        imported.screenshot_url = submission.screenshot_url;
-
-        Ok(imported)
+        .await
     }
 
     /// Import a local ZIP into the Library as a Mod with `source = local`.
@@ -3209,6 +3214,27 @@ impl Core {
         zip_path: &Path,
         display_name: &str,
         opts: ImportZipOptions,
+    ) -> Result<Mod> {
+        self.import_zip_with_provenance(
+            game,
+            zip_path,
+            display_name,
+            opts,
+            StagedModProvenance::without_upstream(Source::Local),
+        )
+        .await
+    }
+
+    /// The ZIP ingest shared by local and GameBanana import. `provenance` is
+    /// written by the same INSERT that creates the Mod row, inside the
+    /// transaction that also records its Variants and retires the stage.
+    async fn import_zip_with_provenance(
+        &self,
+        game: GameCode,
+        zip_path: &Path,
+        display_name: &str,
+        opts: ImportZipOptions,
+        provenance: StagedModProvenance,
     ) -> Result<Mod> {
         let id = Ulid::new().to_string();
         let (root, staged) = self
@@ -3256,7 +3282,7 @@ impl Core {
             game,
             &id,
             display_name,
-            Source::Local,
+            &provenance,
             &library_path,
             detected_variants,
             library_mutation::LibraryMutation::ImportZip,
@@ -3265,18 +3291,26 @@ impl Core {
         )
         .await?;
 
+        let StagedModProvenance {
+            source,
+            gamebanana_id,
+            source_url,
+            author,
+            version,
+            screenshot_url,
+        } = provenance;
         Ok(Mod {
             id,
             game,
             name: display_name.to_string(),
-            source: Source::Local,
+            source,
             library_path,
             enabled: false,
-            gamebanana_id: None,
-            source_url: None,
-            author: None,
-            version: None,
-            screenshot_url: None,
+            gamebanana_id,
+            source_url,
+            author,
+            version,
+            screenshot_url,
             reinstall_recovery: None,
             enabled_transition_recovery: None,
         })
@@ -3294,7 +3328,7 @@ impl Core {
         game: GameCode,
         id: &str,
         display_name: &str,
-        source: Source,
+        provenance: &StagedModProvenance,
         library_path: &Path,
         detected_variants: Vec<variants::DetectedVariant>,
         mutation: library_mutation::LibraryMutation,
@@ -3320,17 +3354,23 @@ impl Core {
             sqlx::query(
                 "INSERT INTO mods (
                     id, game_code, name, source, library_path,
-                    junction_dir_name, enabled, created_at
+                    junction_dir_name, enabled, created_at,
+                    gamebanana_id, source_url, author, version, screenshot_url
                  )
-                 VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id)
             .bind(game.as_str())
             .bind(display_name)
-            .bind(source.as_str())
+            .bind(provenance.source.as_str())
             .bind(library_path.to_string_lossy().as_ref())
             .bind(&junction_dir_name)
             .bind(Utc::now().to_rfc3339())
+            .bind(provenance.gamebanana_id.map(|id| id as i64))
+            .bind(&provenance.source_url)
+            .bind(&provenance.author)
+            .bind(&provenance.version)
+            .bind(&provenance.screenshot_url)
             .execute(&mut *fence.transaction)
             .await?;
 

@@ -67,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use gmm_lib::core::{crash_points, Core, GameCode};
+use gmm_lib::core::{crash_points, Core, GameCode, Source};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
@@ -285,7 +285,7 @@ fn durable_directory_key(path: &Path) -> String {
 /// Variant shape and initial active selection. This is intentionally stronger
 /// than merely observing the Mod row: it catches a refactor that commits the
 /// row first and records Variants in a later transaction.
-async fn assert_committed_import_shape(env: &TestEnv, context: &str) {
+async fn assert_committed_import_shape(env: &TestEnv, context: &str) -> Core {
     let core = recover_and_assert(env, context).await;
     let mods = core.list_mods(GameCode::Gimi).await.expect("list Mods");
     assert_eq!(
@@ -320,6 +320,50 @@ async fn assert_committed_import_shape(env: &TestEnv, context: &str) {
         active_name,
         Some("Blue"),
         "{context}: the commit must already include the initial active selection",
+    );
+    core
+}
+
+/// The one listed Mod must carry the GameBanana provenance the mocked
+/// submission supplied, read back from the database rather than from the
+/// import's return value, and must be on the Mod-update list that selects
+/// by that Source.
+async fn assert_gamebanana_provenance(core: &Core, id: u64, context: &str) {
+    let mods = core.list_mods(GameCode::Gimi).await.expect("list Mods");
+    assert_eq!(mods.len(), 1, "{context}: exactly one Mod row: {mods:?}");
+    let imported = &mods[0];
+    assert_eq!(
+        imported.source,
+        Source::Gamebanana,
+        "{context}: the committed row must already be a GameBanana Mod",
+    );
+    assert_eq!(imported.gamebanana_id, Some(id), "{context}: submission ID");
+    assert_eq!(
+        imported.version.as_deref(),
+        Some("1.0.0"),
+        "{context}: installed version",
+    );
+    assert_eq!(
+        imported.source_url,
+        Some(format!("https://gamebanana.com/mods/{id}")),
+        "{context}: source URL",
+    );
+    assert_eq!(
+        imported.author.as_deref(),
+        Some("Author"),
+        "{context}: author"
+    );
+    let updates = core
+        .list_mod_updates(GameCode::Gimi)
+        .await
+        .expect("list Mod updates");
+    assert_eq!(
+        updates
+            .iter()
+            .map(|row| row.mod_id.as_str())
+            .collect::<Vec<_>>(),
+        [imported.id.as_str()],
+        "{context}: the Mod must be eligible for update checks",
     );
 }
 
@@ -1178,7 +1222,19 @@ async fn import_zip_crashing_after_commit_preserves_complete_variant_state() {
         ],
     );
 
-    assert_committed_import_shape(&env, "ZIP import crashed immediately after commit").await;
+    let core =
+        assert_committed_import_shape(&env, "ZIP import crashed immediately after commit").await;
+    let mods = core.list_mods(GameCode::Gimi).await.expect("list Mods");
+    assert_eq!(mods[0].source, Source::Local, "a local ZIP stays local");
+    assert_eq!(mods[0].gamebanana_id, None);
+    assert_eq!(mods[0].version, None);
+    assert!(
+        core.list_mod_updates(GameCode::Gimi)
+            .await
+            .expect("list Mod updates")
+            .is_empty(),
+        "a local ZIP is not eligible for GameBanana update checks",
+    );
 }
 
 /// GameBanana ingest delegates its downloaded archive to `import_zip`. Drive
@@ -1205,17 +1261,46 @@ async fn gamebanana_import_crashing_before_variant_recording_rolls_back_the_mod_
         "the downloaded Mod stays actionable"
     );
     assert!(report.unreferenced[0].path.join("Red/merged.ini").exists());
+    let orphan = report.unreferenced[0].path.clone();
+
+    // A stop before commit leaves nothing that blocks a retry: importing the
+    // same submission again commits one complete GameBanana Mod, while the
+    // first attempt's directory stays unreferenced for the user to inspect.
+    import_gamebanana_fixture(&env, &core, 186_001).await;
+    assert_gamebanana_provenance(&core, 186_001, "GameBanana import retried after crash").await;
+    let report = core
+        .audit_library(GameCode::Gimi)
+        .await
+        .expect("audit after GameBanana retry");
+    assert_eq!(
+        report
+            .unreferenced
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>(),
+        [orphan],
+        "the retry must not adopt or remove the earlier attempt's directory",
+    );
 }
 
 /// GameBanana delegates its downloaded archive to `import_zip`; crashing at
-/// the delegated post-commit seam must expose the same complete durable shape.
+/// the delegated post-commit seam must expose the same complete durable shape,
+/// including its GameBanana provenance. Provenance written by a second
+/// statement after this commit would be lost here and leave a `local` Mod that
+/// update checks never select.
 #[tokio::test]
 async fn gamebanana_import_crashing_after_commit_preserves_complete_variant_state() {
     let env = TestEnv::new();
     crash_gamebanana_import(&env, crash_points::IMPORT_ZIP_AFTER_FENCE_COMMIT, 186_002).await;
 
-    assert_committed_import_shape(
+    let core = assert_committed_import_shape(
         &env,
+        "GameBanana import crashed immediately after delegated commit",
+    )
+    .await;
+    assert_gamebanana_provenance(
+        &core,
+        186_002,
         "GameBanana import crashed immediately after delegated commit",
     )
     .await;
