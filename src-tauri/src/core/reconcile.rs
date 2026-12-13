@@ -104,26 +104,97 @@ pub struct StartupReconcileReport {
     pub failures: Vec<StartupReconcileFailure>,
 }
 
+/// One link the startup pass found but deliberately left alone, named by its
+/// Game and Mod so the user can find it. `mod_name` is `None` only when the
+/// Mod row could not be read back; the link's folder name still identifies it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupReconcileConflict {
+    pub game: GameCode,
+    pub mod_id: String,
+    pub mod_name: Option<String>,
+    pub link: PathBuf,
+    pub expected_target: PathBuf,
+}
+
+/// Where the startup pass is. Only `Completed` says which games were checked;
+/// the other terminal phases say why the pass produced no per-game answer, so
+/// an absent check can never read as an all-clear.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupReconcilePhase {
+    #[default]
+    Checking,
+    /// Every Game with an install path was attempted. Per-game `failures`
+    /// and `conflicts` say what did not come back healthy.
+    Completed,
+    /// A Game Session was running, so no link was checked or changed.
+    SkippedForSession,
+    /// The pass stopped before reaching every Game; `error` says why.
+    Failed,
+}
+
 /// In-memory bridge between the pre-window startup worker and React. It starts
 /// unfinished so the frontend can poll without racing the background pass.
 #[derive(Clone, Default)]
 pub struct StartupReconcileState(Arc<RwLock<StartupReconcileStatus>>);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct StartupReconcileStatus {
+    /// True in every phase but `Checking`; React polls until it is set.
     pub finished: bool,
+    pub phase: StartupReconcilePhase,
     pub failures: Vec<StartupReconcileFailure>,
+    pub conflicts: Vec<StartupReconcileConflict>,
+    /// The Game whose session caused `SkippedForSession`.
+    pub skipped_for_game: Option<GameCode>,
+    /// Why a `Failed` pass stopped.
+    pub error: Option<String>,
 }
 
 impl StartupReconcileState {
-    pub fn finish(&self, failures: Vec<StartupReconcileFailure>) {
+    fn publish(&self, next: StartupReconcileStatus) {
         let mut status = self
             .0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        status.finished = true;
-        status.failures = failures;
+        *status = next;
+    }
+
+    /// Publish a pass that attempted every Game with an install path.
+    pub fn complete(
+        &self,
+        failures: Vec<StartupReconcileFailure>,
+        conflicts: Vec<StartupReconcileConflict>,
+    ) {
+        self.publish(StartupReconcileStatus {
+            finished: true,
+            phase: StartupReconcilePhase::Completed,
+            failures,
+            conflicts,
+            ..Default::default()
+        });
+    }
+
+    /// Publish that the pass did not run because `game` has a live session.
+    pub fn skip_for_session(&self, game: GameCode) {
+        self.publish(StartupReconcileStatus {
+            finished: true,
+            phase: StartupReconcilePhase::SkippedForSession,
+            skipped_for_game: Some(game),
+            ..Default::default()
+        });
+    }
+
+    /// Publish that the pass stopped before every Game was attempted.
+    pub fn fail(&self, error: String) {
+        self.publish(StartupReconcileStatus {
+            finished: true,
+            phase: StartupReconcilePhase::Failed,
+            error: Some(error),
+            ..Default::default()
+        });
     }
 
     pub fn snapshot(&self) -> StartupReconcileStatus {
