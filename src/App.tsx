@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { GameHeader } from "./GameHeader";
 import { GlobalHeaderLine } from "./GlobalHeaderLine";
 import { ModList } from "./ModList";
-import { ModUpdateBatchAction } from "./ModUpdateBatchAction";
+import { ModUpdateBatchAction, useModUpdateBatches, type ModUpdateBatches } from "./ModUpdateBatchAction";
 import { GamePresets } from "./GamePresets";
 import { SessionCheckNotice, useSessionCheck } from "./SessionCheckNotice";
 import { useRecoveryOutcomes } from "./RecoveryOutcome";
@@ -234,6 +234,8 @@ function MainApp({
   const { staleSession, dismissStaleSession } = useSessionLifecycle();
   const sessionSurface = useSessionPresentation({ games: list, staleSession, onDismiss: dismissStaleSession });
   const launchSurface = useLaunchGame({ game: activeGame, displayName: active.displayName });
+  // Outside the keyed panel: switching tabs must not drop a running batch.
+  const modUpdateBatches = useModUpdateBatches(activeGame);
   // An available GMM update is a reading in the status bar, not a card
   // floating over it (#357). The bar carries it, so the bar exists while
   // there is something to read even when no Game is configured yet; the
@@ -401,8 +403,9 @@ function MainApp({
         </div>
         {hasActiveGame ? <>
           <ModList game={activeGame} displayName={active.displayName} />
-          <ModUpdatesPanel key={activeGame} game={activeGame} mods={mods.data ?? []} />
-          <GamePresets key={activeGame} game={activeGame} />
+          {/* Sibling keys must differ: a shared key left the old Game's panel mounted. */}
+          <ModUpdatesPanel key={`mod-updates-${activeGame}`} game={activeGame} mods={mods.data ?? []} batches={modUpdateBatches} />
+          <GamePresets key={`presets-${activeGame}`} game={activeGame} />
         </> : null}
       </main>
       {/*
@@ -845,7 +848,7 @@ function WeeklyCheckReadNotice({ evidence }: { evidence: Evidence<boolean> }) {
  * status line showing how many mods have upstream updates available.
  * Per-mod badges live in each Mod row (see ModUpdateBadge).
  */
-function ModUpdatesPanel({ game, mods }: { game: ApiGameCode; mods: Mod[] }) {
+function ModUpdatesPanel({ game, mods, batches }: { game: ApiGameCode; mods: Mod[]; batches: ModUpdateBatches }) {
   const qc = useQueryClient();
   const global = useQuery({
     queryKey: ["modUpdates", "globalEnabled"],
@@ -904,7 +907,7 @@ function ModUpdatesPanel({ game, mods }: { game: ApiGameCode; mods: Mod[] }) {
         ) : null}
       </div>
       <WeeklyCheckReadNotice evidence={globalEvidence} />
-      <ModUpdateBatchAction game={game} mods={mods} rows={rows.data ?? []} verified={rows.isSuccess} checking={check.isPending} />
+      <ModUpdateBatchAction game={game} mods={mods} rows={rows.data ?? []} verified={rows.isSuccess} checking={check.isPending} batches={batches} />
       {unchecked.length > 0 ? (
         <div className="error" role="alert">
           <p>
