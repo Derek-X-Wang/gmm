@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { QueryClient, useQuery } from "@tanstack/react-query";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithQuery } from "./test/harness";
-import { ModUpdateBatchAction } from "./ModUpdateBatchAction";
+import { OwnedModUpdateBatchAction as ModUpdateBatchAction } from "./test/modUpdateBatchHarness";
 import type { ConflictReport, ModUpdateBatchReport, ModUpdateProgress, ModUpdateRow } from "./api";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));

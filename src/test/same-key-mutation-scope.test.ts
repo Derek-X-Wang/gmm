@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { renderWithQuery } from "./harness";
-import { ModUpdateBatchAction } from "../ModUpdateBatchAction";
+import { OwnedModUpdateBatchAction as ModUpdateBatchAction } from "./modUpdateBatchHarness";
 import type { GameCode, ModUpdateBatchReport, ModUpdateRow } from "../api";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
