@@ -2,7 +2,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithQuery } from "./test/harness";
-import type { GameCode, GameSummary, ModUpdateBatchReport, ModUpdateProgress, ModUpdateRow } from "./api";
+import type { GameCode, GameSummary, ModUpdateBatchReport, ModUpdateProgress, ModUpdateRow, Preset, PresetApplyReport } from "./api";
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: class { onmessage?: (event: ModUpdateProgress) => void } }));
@@ -33,9 +33,17 @@ const updates: Record<string, ModUpdateRow[]> = {
 };
 let progress: ((event: ModUpdateProgress) => void) | undefined;
 let finish: (report: ModUpdateBatchReport) => void;
+let fail: (error: Error) => void;
+const preset = (game: GameCode, id: string, name: string): Preset => ({ id, game, name, createdAt: "2026-12-13T00:00:00Z", modCount: 1 });
+const presets: Record<string, Preset[]> = {
+  gimi: [preset("gimi", "genshin-set", "Genshin set")],
+  srmi: [preset("srmi", "rail-a", "Rail A"), preset("srmi", "rail-b", "Rail B")],
+};
+let presetRuns: Record<string, (report: PresetApplyReport) => void>;
 
 beforeEach(() => {
   progress = undefined;
+  presetRuns = {};
   vi.stubGlobal("scrollTo", vi.fn());
   invoke.mockReset().mockImplementation(async (command: string, args?: {
     game: GameCode; batchId: string; onProgress: { onmessage: (event: ModUpdateProgress) => void };
@@ -48,12 +56,15 @@ beforeEach(() => {
       case "detect_conflicts": return { conflicts: [], omitted: [], per_mod_count: {} };
       case "mod_updates_globally_enabled": return true;
       case "list_mod_updates": return updates[args!.game];
-      case "list_presets":
+      case "list_presets": return presets[args!.game];
+      case "apply_preset": return new Promise<PresetApplyReport>((resolve) => {
+        presetRuns[(args as unknown as { presetId: string }).presetId] = resolve;
+      });
       case "list_mods":
       case "interrupted_session_launches": return [];
       case "apply_all_mod_updates":
         progress = args!.onProgress.onmessage;
-        return new Promise<ModUpdateBatchReport>((resolve) => { finish = resolve; });
+        return new Promise<ModUpdateBatchReport>((resolve, reject) => { finish = resolve; fail = reject; });
       case "stop_mod_update_batch": return null;
       default: return null;
     }
@@ -128,3 +139,76 @@ it("keeps a running batch visible and stoppable after switching Games through th
   await waitFor(() => expect(within(panel()).getByText(/^Batch stopped\./)).toBeVisible());
   expect(calls("apply_all_mod_updates")).toHaveLength(1);
 });
+
+const presetCalls = () => calls("apply_preset").map(([, args]) => (args as { presetId: string }).presetId);
+const presetReport: PresetApplyReport = { results: [], conflicts: { conflicts: [], omitted: [], per_mod_count: {} }, conflictError: null };
+const switchTo = async (name: string) => {
+  await userEvent.click(tab(name));
+  await waitFor(() => expect(tab(name)).toHaveAttribute("aria-selected", "true"));
+};
+
+// A pending TanStack mutation takes its observer's current options, scope
+// included. The batch must settle into the queue of the Game it started on.
+it.each(["finished", "stopped", "failed"] as const)(
+  "releases the batch's own Game queue when it settles %s on another Game's tab",
+  async (outcome) => {
+    renderWithQuery(<App />);
+    await waitFor(() => expect(tab("Genshin Impact")).toHaveAttribute("aria-selected", "true"));
+    const apply = await within(panel()).findByRole("button", { name: "Apply all Mod updates" });
+    await waitFor(() => expect(apply).toBeEnabled());
+    await userEvent.click(apply);
+    await waitFor(() => expect(progress).toBeTypeOf("function"));
+    act(() => {
+      progress!({ phase: "started", mods: updates.gimi });
+      progress!({ phase: "applying", item: updates.gimi[0] });
+    });
+    // A Genshin preset waits behind the Genshin batch.
+    await userEvent.click(await screen.findByRole("button", { name: "Apply Genshin set" }));
+    if (outcome === "stopped") await userEvent.click(within(panel()).getByRole("button", { name: "Stop after this Mod" }));
+
+    // Star Rail gets its own queue: Rail A runs, Rail B waits behind it.
+    await switchTo("Honkai: Star Rail");
+    await userEvent.click(await screen.findByRole("button", { name: "Apply Rail A" }));
+    await waitFor(() => expect(presetCalls()).toEqual(["rail-a"]));
+    await switchTo("Genshin Impact");
+    await switchTo("Honkai: Star Rail");
+    const railB = await screen.findByRole("button", { name: "Apply Rail B" });
+    await waitFor(() => expect(railB).toBeEnabled());
+    await userEvent.click(railB);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(presetCalls()).toEqual(["rail-a"]);
+
+    // The batch settles while Star Rail is shown.
+    await act(async () => {
+      if (outcome === "failed") fail(new Error("batch IPC lost"));
+      else finish({
+        stopped: outcome === "stopped",
+        results: updates.gimi.map((item, index) => index === 0 || outcome === "finished"
+          ? { ...item, status: "updated" as const }
+          : { ...item, status: "skipped" as const, reason: "Not started because you stopped the batch." }),
+        conflicts: { conflicts: [], omitted: [], per_mod_count: {} },
+        conflictError: null,
+      });
+    });
+    await waitFor(() => expect(presetCalls()).toEqual(["rail-a", "genshin-set"]));
+    expect(calls("apply_preset")[1][1]).toMatchObject({ game: "gimi", presetId: "genshin-set" });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    // Rail B still waits for Rail A; the Genshin batch did not release it.
+    expect(presetCalls()).toEqual(["rail-a", "genshin-set"]);
+
+    await act(async () => presetRuns["rail-a"](presetReport));
+    await waitFor(() => expect(presetCalls()).toEqual(["rail-a", "genshin-set", "rail-b"]));
+    await act(async () => { presetRuns["genshin-set"](presetReport); presetRuns["rail-b"](presetReport); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(presetCalls()).toEqual(["rail-a", "genshin-set", "rail-b"]);
+    expect(calls("apply_all_mod_updates")).toHaveLength(1);
+    expect(calls("stop_mod_update_batch")).toHaveLength(outcome === "stopped" ? 1 : 0);
+
+    // The next batch on the shown Game starts in that Game's queue.
+    const next = within(panel()).getByRole("button", { name: "Apply all Mod updates" });
+    await waitFor(() => expect(next).toBeEnabled());
+    await userEvent.click(next);
+    await waitFor(() => expect(calls("apply_all_mod_updates")).toHaveLength(2));
+    expect(calls("apply_all_mod_updates")[1][1]).toMatchObject({ game: "srmi" });
+  },
+);

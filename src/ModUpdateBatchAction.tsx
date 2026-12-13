@@ -24,12 +24,17 @@ type BatchView = {
 /**
  * A batch outlives the per-Game Mod updates panel, which remounts on every
  * Game tab switch, so its id, progress and Stop live in the main screen.
- * `game` is the Game being viewed, which is the Game a Start click targets.
+ * `viewedGame` is the Game being viewed, which is the Game a Start click targets.
  */
-export function useModUpdateBatches(game: GameCode) {
+export function useModUpdateBatches(viewedGame: GameCode) {
   const qc = useQueryClient();
   const requestedStops = useRef(new Set<string>());
   const [batches, setBatches] = useState<Partial<Record<GameCode, BatchView>>>({});
+  // TanStack copies the observer's options, scope included, onto a pending
+  // mutation, and settlement releases the queue its scope then names. Hold the
+  // scope on the running batch's Game until the batch has released its queue.
+  const [runningGame, setRunningGame] = useState<GameCode | null>(null);
+  const game = runningGame ?? viewedGame;
   // Long-lived state needs a batch guard: a late event from an earlier batch
   // must never overwrite the Game's newer batch.
   const change = (selected: GameCode, batchId: string, update: (old: BatchView) => BatchView) => {
@@ -98,7 +103,10 @@ export function useModUpdateBatches(game: GameCode) {
     setBatches((old) => ({ ...old, [selected]: {
       batchId, mods, results: [], reading: "Starting updates…",
     } }));
-    apply.mutate({ selected, batchId });
+    setRunningGame(selected);
+    // Outcomes are rendered by onSuccess/onError; this only ends the hold,
+    // after the mutation has settled and released its queue.
+    void apply.mutateAsync({ selected, batchId }).catch(() => undefined).finally(() => setRunningGame(null));
   };
   return { batches, apply, start, stop };
 }
