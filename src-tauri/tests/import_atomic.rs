@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use gmm_lib::core::{crash_points, Error};
-use gmm_lib::core::{Core, GameCode, Mod};
+use gmm_lib::core::{Core, GameCode, Mod, Source};
 use tempfile::TempDir;
 use ulid::Ulid;
 use zip::write::SimpleFileOptions;
@@ -57,6 +57,25 @@ async fn import_gamebanana_archive(
     archive_path: &Path,
     id: u64,
 ) -> gmm_lib::core::Result<Mod> {
+    import_gamebanana_submission(
+        core,
+        archive_path,
+        id,
+        r#""_sVersion": "1.0.0", "_aSubmitter": { "_sName": "Author" },
+           "_aPreviewMedia": { "_aImages": [] },"#,
+    )
+    .await
+}
+
+/// Serve one synthetic submission from a local mock server. `metadata` is
+/// spliced into the payload so a test can supply or omit the optional
+/// upstream fields (version, submitter, preview images).
+async fn import_gamebanana_submission(
+    core: &Core,
+    archive_path: &Path,
+    id: u64,
+    metadata: &str,
+) -> gmm_lib::core::Result<Mod> {
     let archive_bytes = fs::read(archive_path).expect("GameBanana ZIP bytes");
     let api_path = format!("/apiv11/Mod/{id}");
     let file_path = format!("/file/{id}/mod.zip");
@@ -68,9 +87,7 @@ async fn import_gamebanana_archive(
         .with_body(format!(
             r#"{{
                 "_idRow": {id}, "_sName": "Equivalent GameBanana",
-                "_sProfileUrl": "https://gamebanana.com/mods/{id}", "_sVersion": "1.0.0",
-                "_aSubmitter": {{ "_sName": "Author" }},
-                "_aPreviewMedia": {{ "_aImages": [] }},
+                "_sProfileUrl": "https://gamebanana.com/mods/{id}", {metadata}
                 "_aFiles": [{{ "_sFile": "mod.zip", "_sDownloadUrl": "{base}{file_path}" }}]
             }}"#,
             base = server.url(),
@@ -392,4 +409,238 @@ async fn gamebanana_variant_detection_error_leaves_no_referenced_mod() {
     let result = import_gamebanana_archive(&hooked, &archive, 186_200).await;
     restore_detection_fixture(&inaccessible);
     assert_detection_error_left_no_mod(&core, result, &inaccessible).await;
+}
+
+/// A second connection to the Core's database, so a test can install
+/// triggers that make SQLite itself witness or refuse a write.
+async fn side_pool(tmp: &TempDir) -> sqlx::SqlitePool {
+    let db_url = format!("sqlite://{}/gmm.db", tmp.path().display());
+    sqlx::SqlitePool::connect(&db_url)
+        .await
+        .expect("open side connection to the Core database")
+}
+
+/// The provenance columns a GameBanana import records.
+const PROVENANCE_COLUMNS: &str =
+    "source, gamebanana_id, source_url, author, version, screenshot_url";
+
+/// GameBanana provenance is part of the INSERT that creates the Mod row. A
+/// trigger refuses any later UPDATE of a provenance column, so an import that
+/// still committed the row as `local` and then rewrote it would fail here.
+/// Known and absent upstream metadata keep their meaning, and local ZIP and
+/// folder imports keep their own Sources in the same database.
+#[tokio::test]
+async fn gamebanana_import_records_provenance_without_a_follow_up_update() {
+    let tmp = TempDir::new().expect("tmp");
+    let core = fresh_core(&tmp).await;
+    let side = side_pool(&tmp).await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER forbid_provenance_rewrite
+         BEFORE UPDATE OF {PROVENANCE_COLUMNS} ON mods
+         BEGIN SELECT RAISE(ABORT, 'provenance rewritten after insert'); END"
+    ))
+    .execute(&side)
+    .await
+    .expect("install provenance witness trigger");
+
+    let files: &[(&str, &[u8])] = &[
+        ("Blue/merged.ini", b"hash=Blue\n"),
+        ("Red/merged.ini", b"hash=Red\n"),
+    ];
+    let archive = tmp.path().join("provenance.zip");
+    build_zip(&archive, files);
+
+    let known = import_gamebanana_submission(
+        &core,
+        &archive,
+        186_300,
+        r#""_sVersion": "2.1.0", "_aSubmitter": { "_sName": "Known Author" },
+           "_aPreviewMedia": { "_aImages": [
+               { "_sBaseUrl": "https://images.example/ss", "_sFile": "shot.jpg" }
+           ] },"#,
+    )
+    .await
+    .expect("GameBanana import with known metadata");
+    let absent = import_gamebanana_submission(&core, &archive, 186_301, "")
+        .await
+        .expect("GameBanana import with absent metadata");
+    let local = core
+        .import_zip(GameCode::Gimi, &archive, "Local ZIP", Default::default())
+        .await
+        .expect("local ZIP import");
+    let folder = tmp.path().join("adopt-provenance");
+    write_tree(&folder, files);
+    let adopted = core
+        .adopt_folder(GameCode::Gimi, &folder, "Local Folder")
+        .await
+        .expect("folder adopt");
+
+    let stored = core.list_mods(GameCode::Gimi).await.expect("list Mods");
+    let row = |id: &str| {
+        stored
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("Mod {id} was not persisted: {stored:?}"))
+    };
+    for (returned, persisted) in [
+        (&known, row(&known.id)),
+        (&absent, row(&absent.id)),
+        (&local, row(&local.id)),
+        (&adopted, row(&adopted.id)),
+    ] {
+        assert_eq!(
+            (
+                &persisted.source,
+                persisted.gamebanana_id,
+                &persisted.source_url,
+                &persisted.author,
+                &persisted.version,
+                &persisted.screenshot_url,
+            ),
+            (
+                &returned.source,
+                returned.gamebanana_id,
+                &returned.source_url,
+                &returned.author,
+                &returned.version,
+                &returned.screenshot_url,
+            ),
+            "the returned Mod must match what was committed for {}",
+            returned.name,
+        );
+    }
+
+    let known = row(&known.id);
+    assert_eq!(known.source, Source::Gamebanana);
+    assert_eq!(known.gamebanana_id, Some(186_300));
+    assert_eq!(
+        known.source_url.as_deref(),
+        Some("https://gamebanana.com/mods/186300")
+    );
+    assert_eq!(known.author.as_deref(), Some("Known Author"));
+    assert_eq!(known.version.as_deref(), Some("2.1.0"));
+    assert_eq!(
+        known.screenshot_url.as_deref(),
+        Some("https://images.example/ss/shot.jpg")
+    );
+
+    let absent = row(&absent.id);
+    assert_eq!(absent.source, Source::Gamebanana);
+    assert_eq!(absent.gamebanana_id, Some(186_301));
+    assert_eq!(
+        absent.source_url.as_deref(),
+        Some("https://gamebanana.com/mods/186301")
+    );
+    assert_eq!(absent.author, None, "an absent submitter stays unknown");
+    assert_eq!(absent.version, None, "an absent version stays unknown");
+    assert_eq!(absent.screenshot_url, None);
+
+    for (local, source) in [
+        (row(&local.id), Source::Local),
+        (row(&adopted.id), Source::Manual),
+    ] {
+        assert_eq!(local.source, source, "{} keeps its own Source", local.name);
+        assert_eq!(local.gamebanana_id, None);
+        assert_eq!(local.source_url, None);
+        assert_eq!(local.author, None);
+        assert_eq!(local.version, None);
+        assert_eq!(local.screenshot_url, None);
+    }
+
+    let mut eligible = core
+        .list_mod_updates(GameCode::Gimi)
+        .await
+        .expect("list Mod updates")
+        .into_iter()
+        .map(|update| (update.mod_id, update.installed_version))
+        .collect::<Vec<_>>();
+    eligible.sort();
+    let mut expected = vec![
+        (known.id.clone(), Some("2.1.0".to_string())),
+        (absent.id.clone(), None),
+    ];
+    expected.sort();
+    assert_eq!(
+        eligible, expected,
+        "exactly the GameBanana imports are eligible for update checks",
+    );
+}
+
+/// A database failure at the provenance write rolls the whole import back:
+/// no Mod row, Variant rows, or staged Library directory survive, and once the
+/// fault is gone the same submission imports cleanly. An import that committed
+/// a `local` row before writing provenance would leave that row behind.
+#[tokio::test]
+async fn gamebanana_provenance_write_failure_rolls_back_and_retry_succeeds() {
+    let tmp = TempDir::new().expect("tmp");
+    let core = fresh_core(&tmp).await;
+    let side = side_pool(&tmp).await;
+    for trigger in [
+        "CREATE TRIGGER refuse_gamebanana_insert
+         BEFORE INSERT ON mods WHEN NEW.source = 'gamebanana'
+         BEGIN SELECT RAISE(ABORT, 'synthetic provenance refusal'); END",
+        "CREATE TRIGGER refuse_gamebanana_update
+         BEFORE UPDATE OF source ON mods WHEN NEW.source = 'gamebanana'
+         BEGIN SELECT RAISE(ABORT, 'synthetic provenance refusal'); END",
+    ] {
+        sqlx::query(trigger)
+            .execute(&side)
+            .await
+            .expect("install synthetic fault");
+    }
+    let archive = tmp.path().join("provenance-fault.zip");
+    build_zip(
+        &archive,
+        &[
+            ("Blue/merged.ini", b"hash=Blue\n"),
+            ("Red/merged.ini", b"hash=Red\n"),
+        ],
+    );
+
+    let refused = import_gamebanana_archive(&core, &archive, 186_310).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("synthetic provenance refusal")),
+        "the provenance write failure must surface, got {refused:?}",
+    );
+    let mods = core.list_mods(GameCode::Gimi).await.expect("list Mods");
+    assert!(
+        mods.is_empty(),
+        "a refused provenance write must not leave a Mod behind: {mods:?}",
+    );
+    let (variant_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mod_variants")
+        .fetch_one(&side)
+        .await
+        .expect("count Variant rows");
+    assert_eq!(variant_rows, 0, "no Variant rows survive the rollback");
+    let report = core
+        .audit_library(GameCode::Gimi)
+        .await
+        .expect("audit after refused import");
+    assert!(
+        report.unreferenced.is_empty(),
+        "the rolled-back stage is cleaned up: {:?}",
+        report.unreferenced,
+    );
+
+    for trigger in ["refuse_gamebanana_insert", "refuse_gamebanana_update"] {
+        sqlx::query(&format!("DROP TRIGGER {trigger}"))
+            .execute(&side)
+            .await
+            .expect("remove synthetic fault");
+    }
+    let retried = import_gamebanana_archive(&core, &archive, 186_310)
+        .await
+        .expect("retry after the fault clears");
+    let mods = core.list_mods(GameCode::Gimi).await.expect("list Mods");
+    assert_eq!(mods.len(), 1, "the retry commits exactly one Mod: {mods:?}");
+    assert_eq!(mods[0].id, retried.id);
+    assert_eq!(mods[0].source, Source::Gamebanana);
+    assert_eq!(mods[0].gamebanana_id, Some(186_310));
+    assert_eq!(mods[0].version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        recorded_shape(&core, &retried).await.active_name.as_deref(),
+        Some("Blue"),
+    );
 }

@@ -185,7 +185,8 @@ pub const IMPORT_ZIP_AFTER_ROW_INSERT: &str = "import_zip.after_row_insert";
 
 /// `import_zip`: the Mod row, every detected Variant row, and the initial
 /// active selection have committed together. GameBanana import delegates to
-/// this path, so it inherits the same completed-transaction seam.
+/// this path, so it inherits the same completed-transaction seam, and its
+/// Source and upstream metadata are already part of that commit.
 pub const IMPORT_ZIP_AFTER_FENCE_COMMIT: &str = "import_zip.after_fence_commit";
 
 /// `reinstall_gamebanana_mod`: the empty same-root stage and its durable
