@@ -482,32 +482,64 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
     refetchInterval: (query) => (query.state.data?.finished ? false : 250),
   });
   const evidence = readEvidence(status);
-  const failures = evidenceValue(evidence)?.failures ?? [];
-  if (failures.length > 0) {
+  const value = evidenceValue(evidence);
+  const gameLabel = (code: ApiGameCode) =>
+    `${games.find((game) => game.code === code)?.displayName ?? code.toUpperCase()} (${code.toUpperCase()})`;
+
+  if (!value?.finished) {
+    // A read that says the pass is still running is not a passed check, and
+    // neither is a pass whose progress can no longer be read.
     return (
       <section className="card" aria-label="Startup game link check">
-        <OperationFailureNotice
-          heading="GMM could not finish checking your game links at startup."
-          detail="The affected game was left unchanged; other games were checked independently."
-          errors={failures.map(
-            (failure) => `${games.find((game) => game.code === failure.game)?.displayName ?? failure.game.toUpperCase()} (${failure.game.toUpperCase()}): ${failure.error}`,
-          )}
-        />
+        <p className="muted small" role="status">
+          {evidence.kind === "pending" || evidence.kind === "fresh"
+            ? "Checking your game links at startup…"
+            : `GMM could not confirm that your game links were checked at startup. ${evidenceDetail(evidence)}`}
+        </p>
       </section>
     );
   }
-  // Silence says the check passed. It may say so only for a read that
-  // established zero failures, or a finished check whose refresh failed later.
-  if (evidence.kind === "fresh" || (evidence.kind === "stale" && evidence.value.finished)) return null;
+
+  const { phase, failures, conflicts, skippedForGame, error } = value;
+  // Silence says the check passed: only a completed pass with nothing to report.
+  if (phase === "completed" && failures.length === 0 && conflicts.length === 0) return null;
   return (
     <section className="card" aria-label="Startup game link check">
-      <p className="muted small">
-        {evidence.kind === "pending"
-          ? "Checking your game links at startup…"
-          : `GMM could not confirm that your game links were checked at startup. ${evidenceDetail(evidence)}`}
-      </p>
+      {phase === "skippedForSession" ? (
+        <p className="muted small" role="status">
+          {`GMM skipped the startup game link check because ${skippedForGame ? gameLabel(skippedForGame) : "a game"} was running. No game links were checked or changed. They are checked the next time GMM starts while no game is running.`}
+        </p>
+      ) : null}
+      {phase === "failed" ? (
+        <OperationFailureNotice
+          heading="GMM could not check your game links at startup."
+          detail="The check stopped before reaching every game. Games it reached first may already have had links repaired; the rest were not checked. GMM checks again the next time it starts."
+          errors={[error ?? "No reason was reported."]}
+        />
+      ) : null}
+      {failures.length > 0 ? (
+        <OperationFailureNotice
+          heading="GMM could not finish checking your game links at startup."
+          detail="In each game below, links checked before the error may already have been repaired; the rest of that game was not checked. Other games were checked independently."
+          errors={failures.map((failure) => `${gameLabel(failure.game)}: ${failure.error}`)}
+        />
+      ) : null}
+      {conflicts.length > 0 ? (
+        <OperationFailureNotice
+          heading="GMM found game links it did not change."
+          detail="Each link below is in the game's Mods folder but points somewhere other than that Mod's Library folder, or that folder is missing. GMM never replaces a link that points to another folder, so the game may not load these Mods the way GMM shows them."
+          errors={conflicts.map(
+            (conflict) => `${gameLabel(conflict.game)}: ${conflict.modName ?? linkFolderName(conflict.link)} — ${conflict.link}`,
+          )}
+        />
+      ) : null}
     </section>
   );
+}
+
+/** The Mod's folder name inside the game's Mods folder, from a link path. */
+function linkFolderName(link: string): string {
+  return link.split(/[\\/]/).filter(Boolean).pop() ?? link;
 }
 
 /**

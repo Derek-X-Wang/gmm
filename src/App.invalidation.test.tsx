@@ -101,7 +101,7 @@ beforeEach(() => {
     interrupted_session_launches: [],
     get_game_install_path: "C:/Game",
     get_game_path_status: { game: "gimi", savedPath: "C:/Game", gamePath: { status: "readable" }, modelImporter: { status: "installed" } },
-    get_startup_reconcile_status: { finished: true, failures: [] },
+    get_startup_reconcile_status: { finished: true, phase: "completed", failures: [], conflicts: [], skippedForGame: null, error: null },
     check_importer_update: { available: false, installedVersion: null, pinned: false },
     get_importer_evacuation_recovery: null,
     get_proxy_config: { url: null, username: null, passwordSet: false },

@@ -150,7 +150,7 @@ function ipcResult(command: string) {
       if (importerReleaseError) throw importerReleaseError;
       return null;
     case "get_startup_reconcile_status":
-      return { finished: true, failures: startupFailures };
+      return { finished: true, phase: "completed", failures: startupFailures, conflicts: [], skippedForGame: null, error: null };
     case "get_proxy_config":
       return { url: null, username: null, passwordSet: false };
     case "list_mod_updates":

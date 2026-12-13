@@ -82,13 +82,11 @@ pub fn run() {
     };
 
     // Best-effort startup reconcile across every game whose install path is
-    // set. It is never fatal, but per-game failures are retained for React so
-    // "could not determine" cannot become an apparently healthy screen.
-    //
-    // Pre-pass: clear any orphan active_session row left by a crashed
-    // GMM. If after cleanup a session is STILL marked active (meaning
-    // the PID happens to be alive), skip reconcile — yanking junctions
-    // out from under a running game corrupts it.
+    // set. It is never fatal, but its outcome is retained for React —
+    // checking, skipped for a live Game Session, failed outright, or
+    // completed with per-game failures and links left alone — so "could not
+    // determine" cannot become an apparently healthy screen. See
+    // `Core::run_startup_reconcile` for the session pre-pass.
     let startup_reconcile_state = StartupReconcileState::default();
     {
         let core_for_pass = core.clone();
@@ -98,36 +96,7 @@ pub fn run() {
                 .enable_all()
                 .build()
                 .expect("build reconcile runtime");
-            rt.block_on(async move {
-                if let Err(e) = core_for_pass.clean_stale_session().await {
-                    tracing::warn!(error = %e, "startup clean_stale_session errored");
-                }
-                match core_for_pass.session_info().await {
-                    Ok(Some(info)) => {
-                        tracing::warn!(
-                            game = %info.game.as_str(),
-                            pid = info.pid,
-                            "skipping startup reconcile — a game session is active",
-                        );
-                        state_for_pass.finish(Vec::new());
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "startup session_info errored");
-                    }
-                }
-                match core_for_pass
-                    .reconcile_all_set_games_at_startup(&state_for_pass)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "startup reconcile pass errored");
-                        state_for_pass.finish(Vec::new());
-                    }
-                }
-            });
+            rt.block_on(core_for_pass.run_startup_reconcile(&state_for_pass));
         });
     }
 

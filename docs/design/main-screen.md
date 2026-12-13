@@ -363,7 +363,14 @@ configuration and recovery controls belong with `ImporterPanel` in Settings.
 Existing `StartupReconcileNotice`, interrupted-launch notices, and skipped-setup
 resume controls remain available (#282). A healthy completed startup needs no
 recovery card. A reconcile failure names the affected Game and the error and
-must not claim its Junctions were repaired.
+must not claim its Junctions were repaired, nor that the Game was left
+unchanged: the pass commits per Mod, so links checked before the error may
+have been repaired. The notice keeps four outcomes apart: still checking,
+skipped because a Game Session was running (nothing checked or changed),
+failed before reaching every Game, and completed. A completed pass names each
+Game and Mod whose link it left alone because it points somewhere other than
+the Mod's Library folder; it never replaces such a link. Only a completed pass
+with no failures and no such links is silent.
 
 ### Per-Game status bar
 

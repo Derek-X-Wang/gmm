@@ -327,6 +327,11 @@ async fn startup_reconcile_reports_a_corrupt_variant_selection_for_the_affected_
         .expect("startup reconcile pass");
     let status = state.snapshot();
     assert_eq!(
+        status.phase,
+        gmm_lib::core::reconcile::StartupReconcilePhase::Completed,
+        "a per-game failure is a completed pass with that game unfinished, got: {status:?}",
+    );
+    assert_eq!(
         status.failures.len(),
         1,
         "startup reconcile must publish the affected game's failure to the UI, got: {status:?}",
