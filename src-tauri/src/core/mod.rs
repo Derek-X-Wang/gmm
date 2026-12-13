@@ -3696,24 +3696,23 @@ impl Core {
             for conflict in result.conflicting {
                 // Only a label: the link and its folder name still identify
                 // the Mod if its row cannot be read back.
-                let mod_name = match sqlx::query_scalar::<_, String>(
-                    "SELECT name FROM mods WHERE id = ?",
-                )
-                .bind(&conflict.mod_id)
-                .fetch_optional(&self.pool)
-                .await
-                {
-                    Ok(name) => name,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "gmm::reconcile",
-                            mod_id = conflict.mod_id.as_str(),
-                            error = %e,
-                            "could not read Mod name for a startup link conflict",
-                        );
-                        None
-                    }
-                };
+                let mod_name =
+                    match sqlx::query_scalar::<_, String>("SELECT name FROM mods WHERE id = ?")
+                        .bind(&conflict.mod_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                    {
+                        Ok(name) => name,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "gmm::reconcile",
+                                mod_id = conflict.mod_id.as_str(),
+                                error = %e,
+                                "could not read Mod name for a startup link conflict",
+                            );
+                            None
+                        }
+                    };
                 conflicts.push(reconcile::StartupReconcileConflict {
                     game,
                     mod_id: conflict.mod_id,

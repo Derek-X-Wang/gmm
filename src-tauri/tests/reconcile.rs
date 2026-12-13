@@ -575,7 +575,11 @@ async fn startup_check_names_the_game_and_mod_of_a_link_it_left_alone() {
     assert!(status.finished, "{status:?}");
     assert_eq!(status.phase, StartupReconcilePhase::Completed);
     assert!(status.failures.is_empty(), "{status:?}");
-    assert_eq!(status.conflicts.len(), 1, "the conflict must reach React: {status:?}");
+    assert_eq!(
+        status.conflicts.len(),
+        1,
+        "the conflict must reach React: {status:?}"
+    );
     let conflict = &status.conflicts[0];
     assert_eq!(conflict.game, GameCode::Gimi);
     assert_eq!(conflict.mod_id, m.id);
@@ -613,7 +617,10 @@ async fn startup_check_reports_a_skip_for_a_live_game_session_and_changes_nothin
     assert!(status.finished, "{status:?}");
     assert_eq!(status.phase, StartupReconcilePhase::SkippedForSession);
     assert_eq!(status.skipped_for_game, Some(GameCode::Srmi));
-    assert!(status.failures.is_empty() && status.conflicts.is_empty(), "{status:?}");
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
+    );
     assert!(
         matches!(fs::symlink_metadata(&link), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         "a skipped pass must not recreate links under a running game",
@@ -643,5 +650,8 @@ async fn startup_check_reports_a_whole_round_failure_instead_of_an_empty_pass() 
         status.error.as_deref().is_some_and(|e| !e.is_empty()),
         "the failure must carry its reason: {status:?}",
     );
-    assert!(status.failures.is_empty() && status.conflicts.is_empty(), "{status:?}");
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
+    );
 }
