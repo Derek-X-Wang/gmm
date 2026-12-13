@@ -7,9 +7,12 @@
 
 use std::fs;
 
+use gmm_lib::core::reconcile::{StartupReconcilePhase, StartupReconcileState};
 use gmm_lib::core::{Core, Error, GameCode};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
+
+mod support;
 
 async fn fresh_core(tmp: &TempDir) -> (Core, std::path::PathBuf, std::path::PathBuf) {
     let library_root = tmp.path().join("library");
@@ -523,5 +526,158 @@ async fn reconcile_repoints_a_junction_left_on_a_stale_variant() {
         resolved.ends_with(&other.name),
         "the Junction must now resolve into {:?}, got {resolved:?}",
         other.name,
+    );
+}
+
+// --- Startup link check, through the same entry point the app's startup
+// worker runs (`Core::run_startup_reconcile`). Disposable temp directories
+// only; on non-Windows hosts junctions are directory symlinks.
+
+/// A startup Core whose Genshin install path is saved, so the startup pass
+/// reaches `tmp/Genshin/Mods` (the directory `fresh_core` creates).
+async fn startup_core(tmp: &TempDir) -> (Core, std::path::PathBuf) {
+    let (core, _, game_mods) = fresh_core(tmp).await;
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &tmp.path().join("Genshin")),
+    )
+    .await
+    .expect("install path");
+    (core, game_mods)
+}
+
+#[tokio::test]
+async fn startup_check_starts_as_checking_not_as_finished() {
+    let status = StartupReconcileState::default().snapshot();
+    assert!(!status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::Checking);
+}
+
+#[tokio::test]
+async fn startup_check_completes_with_nothing_to_report_on_healthy_links() {
+    let tmp = TempDir::new().expect("tmp");
+    let (core, game_mods) = startup_core(&tmp).await;
+    let fixture = tmp.path().join("fixture/Mod1");
+    let m = adopt_and_enable(&core, &game_mods, &fixture, "Healthy Mod").await;
+
+    let state = StartupReconcileState::default();
+    core.run_startup_reconcile(&state).await;
+    let status = state.snapshot();
+
+    assert!(status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::Completed);
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
+    );
+    assert_eq!(status.skipped_for_game, None);
+    assert_eq!(status.error, None);
+    assert!(
+        fs::read(game_mods.join("Healthy Mod").join("merged.ini")).is_ok(),
+        "the healthy link for {} still resolves",
+        m.id,
+    );
+}
+
+#[tokio::test]
+async fn startup_check_names_the_game_and_mod_of_a_link_it_left_alone() {
+    let tmp = TempDir::new().expect("tmp");
+    let (core, game_mods) = startup_core(&tmp).await;
+    let fixture = tmp.path().join("fixture/Mod1");
+    let m = adopt_and_enable(&core, &game_mods, &fixture, "Conflict Mod").await;
+
+    // The user re-aims the link at a folder of their own.
+    let link = game_mods.join("Conflict Mod");
+    gmm_lib::core::junction::remove(&link).expect("remove original");
+    let users_folder = tmp.path().join("users-own-folder");
+    fs::create_dir_all(&users_folder).expect("user's folder");
+    fs::write(users_folder.join("users-file.txt"), b"mine").expect("user's file");
+    gmm_lib::core::junction::create(&link, &users_folder).expect("user's link");
+
+    let state = StartupReconcileState::default();
+    core.run_startup_reconcile(&state).await;
+    let status = state.snapshot();
+
+    assert!(status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::Completed);
+    assert!(status.failures.is_empty(), "{status:?}");
+    assert_eq!(
+        status.conflicts.len(),
+        1,
+        "the conflict must reach React: {status:?}"
+    );
+    let conflict = &status.conflicts[0];
+    assert_eq!(conflict.game, GameCode::Gimi);
+    assert_eq!(conflict.mod_id, m.id);
+    assert_eq!(conflict.mod_name.as_deref(), Some("Conflict Mod"));
+    assert_eq!(conflict.link, link);
+    assert_eq!(
+        fs::read(link.join("users-file.txt")).expect("read through the user's link"),
+        b"mine",
+        "the link to the user's own folder must survive the startup check",
+    );
+}
+
+#[tokio::test]
+async fn startup_check_reports_a_skip_for_a_live_game_session_and_changes_nothing() {
+    let tmp = TempDir::new().expect("tmp");
+    let (core, game_mods) = startup_core(&tmp).await;
+    let fixture = tmp.path().join("fixture/Mod1");
+    adopt_and_enable(&core, &game_mods, &fixture, "Missing Link Mod").await;
+    let link = game_mods.join("Missing Link Mod");
+    gmm_lib::core::junction::remove(&link).expect("drop the link");
+
+    // This test process is the live game.
+    core.start_session(&gmm_lib::core::SessionInfo {
+        game: GameCode::Srmi,
+        pid: std::process::id(),
+        started_at: chrono::Utc::now(),
+    })
+    .await
+    .expect("start session");
+
+    let state = StartupReconcileState::default();
+    core.run_startup_reconcile(&state).await;
+    let status = state.snapshot();
+
+    assert!(status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::SkippedForSession);
+    assert_eq!(status.skipped_for_game, Some(GameCode::Srmi));
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
+    );
+    assert!(
+        matches!(fs::symlink_metadata(&link), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "a skipped pass must not recreate links under a running game",
+    );
+}
+
+#[tokio::test]
+async fn startup_check_reports_a_whole_round_failure_instead_of_an_empty_pass() {
+    let tmp = TempDir::new().expect("tmp");
+    let (core, _) = startup_core(&tmp).await;
+    let db_url = format!("sqlite://{}/gmm.db", tmp.path().display());
+    let pool = SqlitePool::connect(&db_url).await.expect("open fixture DB");
+    // A game row the app cannot interpret aborts the whole round.
+    sqlx::query("INSERT INTO games (code, install_path) VALUES ('zzzz', ?)")
+        .bind(tmp.path().join("Other").to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("plant unreadable game row");
+
+    let state = StartupReconcileState::default();
+    core.run_startup_reconcile(&state).await;
+    let status = state.snapshot();
+
+    assert!(status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::Failed);
+    assert!(
+        status.error.as_deref().is_some_and(|e| !e.is_empty()),
+        "the failure must carry its reason: {status:?}",
+    );
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
     );
 }

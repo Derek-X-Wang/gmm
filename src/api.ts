@@ -327,9 +327,31 @@ export interface StartupReconcileFailure {
   error: string;
 }
 
+/** A link the startup check found but deliberately left alone. */
+export interface StartupReconcileConflict {
+  game: GameCode;
+  modId: string;
+  /** Null only when the Mod row could not be read back; `link` still names it. */
+  modName: string | null;
+  link: string;
+  expectedTarget: string;
+}
+
+/**
+ * `checking` until the pass ends. Only `completed` says games were checked;
+ * `skippedForSession` and `failed` say why no per-game answer exists.
+ */
+export type StartupReconcilePhase = "checking" | "completed" | "skippedForSession" | "failed";
+
 export interface StartupReconcileStatus {
   finished: boolean;
+  phase: StartupReconcilePhase;
   failures: StartupReconcileFailure[];
+  conflicts: StartupReconcileConflict[];
+  /** The Game whose running session caused `skippedForSession`. */
+  skippedForGame: GameCode | null;
+  /** Why a `failed` pass stopped. */
+  error: string | null;
 }
 
 export async function getStartupReconcileStatus(): Promise<StartupReconcileStatus> {

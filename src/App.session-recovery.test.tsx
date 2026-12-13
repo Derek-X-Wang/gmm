@@ -58,7 +58,7 @@ beforeEach(() => {
       case "detect_conflicts": return { conflicts: [], omitted: [], per_mod_count: {} };
       case "list_variants": return { variants: [], activeVariantId: null };
       case "list_mod_updates": return [];
-      case "get_startup_reconcile_status": return { finished: true, failures: [] };
+      case "get_startup_reconcile_status": return { finished: true, phase: "completed", failures: [], conflicts: [], skippedForGame: null, error: null };
       case "attention_status": return {
         safeToProceed: true, reinstalls: [], enabledTransitions: [], importerEvacuations: [],
         stagedLibraryOperations: [], sessionLaunches: [], activeSession: null,

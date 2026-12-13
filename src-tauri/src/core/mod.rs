@@ -3650,16 +3650,79 @@ impl Core {
         Ok(report)
     }
 
-    /// Run the startup pass and publish every per-game failure to the
-    /// in-memory bridge read by React. Keeping report production and
-    /// publication together makes the user-visible handoff testable without a
-    /// Tauri window or a timing-sensitive event listener.
+    /// The whole startup link check, as the app's startup worker runs it:
+    /// clear an orphan session row, skip the pass while a Game Session is
+    /// still live (moving Junctions under a running game corrupts it), and
+    /// otherwise reconcile every Game with an install path. Every outcome is
+    /// published to `state`, so React can tell a skipped or failed pass from
+    /// a completed one instead of reading all three as an empty all-clear.
+    pub async fn run_startup_reconcile(&self, state: &reconcile::StartupReconcileState) {
+        if let Err(e) = self.clean_stale_session().await {
+            tracing::warn!(error = %e, "startup clean_stale_session errored");
+        }
+        match self.session_info().await {
+            Ok(Some(info)) => {
+                tracing::warn!(
+                    game = %info.game.as_str(),
+                    pid = info.pid,
+                    "skipping startup reconcile — a game session is active",
+                );
+                state.skip_for_session(info.game);
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "startup session_info errored");
+            }
+        }
+        if let Err(e) = self.reconcile_all_set_games_at_startup(state).await {
+            tracing::warn!(error = %e, "startup reconcile pass errored");
+            state.fail(e.to_string());
+        }
+    }
+
+    /// Run the startup pass and publish every per-game failure and every
+    /// link it left alone to the in-memory bridge read by React. Keeping
+    /// report production and publication together makes the user-visible
+    /// handoff testable without a Tauri window or a timing-sensitive event
+    /// listener.
     pub async fn reconcile_all_set_games_at_startup(
         &self,
         state: &reconcile::StartupReconcileState,
     ) -> Result<()> {
         let report = self.reconcile_all_set_games().await?;
-        state.finish(report.failures);
+        let mut conflicts = Vec::new();
+        for (game, result) in report.reconciled {
+            for conflict in result.conflicting {
+                // Only a label: the link and its folder name still identify
+                // the Mod if its row cannot be read back.
+                let mod_name =
+                    match sqlx::query_scalar::<_, String>("SELECT name FROM mods WHERE id = ?")
+                        .bind(&conflict.mod_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                    {
+                        Ok(name) => name,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "gmm::reconcile",
+                                mod_id = conflict.mod_id.as_str(),
+                                error = %e,
+                                "could not read Mod name for a startup link conflict",
+                            );
+                            None
+                        }
+                    };
+                conflicts.push(reconcile::StartupReconcileConflict {
+                    game,
+                    mod_id: conflict.mod_id,
+                    mod_name,
+                    link: conflict.link,
+                    expected_target: conflict.expected_target,
+                });
+            }
+        }
+        state.complete(report.failures, conflicts);
         Ok(())
     }
 

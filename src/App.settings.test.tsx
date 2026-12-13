@@ -149,7 +149,7 @@ beforeEach(() => {
       case "set_game_install_path": paths[args!.game] = args!.path; return;
       case "get_proxy_config": return { url: null, username: null, passwordSet: false };
       case "attention_status": return { safeToProceed: true, reinstalls: [], enabledTransitions: [], importerEvacuations: [], stagedLibraryOperations: [], sessionLaunches: [], activeSession: null, libraryAudits: [], libraryRootOverlaps: [], modPathOverlaps: [] };
-      case "get_startup_reconcile_status": return { finished: true, failures: [] };
+      case "get_startup_reconcile_status": return { finished: true, phase: "completed", failures: [], conflicts: [], skippedForGame: null, error: null };
       case "check_importer_update": return { available: false, installedVersion: null, pinned: false };
       case "get_library_paths": return { defaultRoot: "C:\\GMM\\library", effectiveRoot: "C:\\GMM\\library", rootOverride: null, perGameOverrides: {}, perGameEffective: {} };
       case "current_session": return session;
