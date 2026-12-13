@@ -164,3 +164,34 @@ it("shows a partial failure and another game's link conflicts together, without 
   expect(panel).toHaveTextContent("GMM found game links it did not change.");
   expect(panel).toHaveTextContent("Honkai: Star Rail (SRMI): Kafka Hair");
 });
+
+it("fails closed instead of crashing on a finished reply without a phase or lists", async () => {
+  // The shape before phases existed: no `phase`, no `conflicts`.
+  startupStatuses = [{ finished: true, failures: [{ game: "gimi", kind: "other", error: "Access is denied." }] } as unknown as StartupReconcileStatus];
+  renderWithQuery(<App />);
+
+  const panel = await region();
+  await waitFor(() => expect(panel).toHaveTextContent(/could not confirm that your game links were checked/));
+  expect(panel).toHaveTextContent("Genshin Impact (GIMI): Access is denied.");
+  expect(screen.getByRole("tab", { name: "Genshin Impact" })).toBeVisible();
+});
+
+it("does not read a finished reply with an unknown phase as all clear", async () => {
+  startupStatuses = [{ ...completed(), phase: "somethingNew" as StartupReconcileStatus["phase"] }];
+  renderWithQuery(<App />);
+
+  const panel = await region();
+  await waitFor(() => expect(panel).toHaveTextContent(/could not confirm that your game links were checked/));
+});
+
+it("falls back to the link folder and a stated reason when names or reasons are blank", async () => {
+  startupStatuses = [completed({
+    phase: "failed", error: "  ",
+    conflicts: [{ game: "gimi", modId: "01A", modName: "", link: "C:\\Games\\GIMI\\Mods\\Raiden Outfit", expectedTarget: "C:\\GMM\\library\\gimi\\01A" }],
+  })];
+  renderWithQuery(<App />);
+
+  const panel = await region();
+  await waitFor(() => expect(panel).toHaveTextContent("No reason was reported."));
+  expect(panel).toHaveTextContent("Genshin Impact (GIMI): Raiden Outfit — C:\\Games\\GIMI\\Mods\\Raiden Outfit");
+});

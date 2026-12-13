@@ -140,7 +140,7 @@ pub enum StartupReconcilePhase {
 pub struct StartupReconcileState(Arc<RwLock<StartupReconcileStatus>>);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct StartupReconcileStatus {
     /// True in every phase but `Checking`; React polls until it is set.
     pub finished: bool,

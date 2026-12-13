@@ -500,11 +500,22 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
     );
   }
 
-  const { phase, failures, conflicts, skippedForGame, error } = value;
+  const { phase, skippedForGame, error } = value;
+  // A reply without these lists (an older or mismatched backend) has not
+  // reported them; it must not crash the screen or read as an empty list.
+  const failures = value.failures ?? [];
+  const conflicts = value.conflicts ?? [];
   // Silence says the check passed: only a completed pass with nothing to report.
   if (phase === "completed" && failures.length === 0 && conflicts.length === 0) return null;
+  const knownPhase = phase === "completed" || phase === "skippedForSession" || phase === "failed";
   return (
     <section className="card" aria-label="Startup game link check">
+      {!knownPhase ? (
+        <p className="muted small" role="status">
+          GMM could not confirm that your game links were checked at startup. The check finished without
+          saying whether it completed, was skipped or failed.
+        </p>
+      ) : null}
       {phase === "skippedForSession" ? (
         <p className="muted small" role="status">
           {`GMM skipped the startup game link check because ${skippedForGame ? gameLabel(skippedForGame) : "a game"} was running. No game links were checked or changed. They are checked the next time GMM starts while no game is running.`}
@@ -514,7 +525,7 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
         <OperationFailureNotice
           heading="GMM could not check your game links at startup."
           detail="The check stopped before reaching every game. Games it reached first may already have had links repaired; the rest were not checked. GMM checks again the next time it starts."
-          errors={[error ?? "No reason was reported."]}
+          errors={[error?.trim() || "No reason was reported."]}
         />
       ) : null}
       {failures.length > 0 ? (
@@ -529,7 +540,7 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
           heading="GMM found game links it did not change."
           detail="Each link below is in the game's Mods folder but points somewhere other than that Mod's Library folder, or that folder is missing. GMM never replaces a link that points to another folder, so the game may not load these Mods the way GMM shows them."
           errors={conflicts.map(
-            (conflict) => `${gameLabel(conflict.game)}: ${conflict.modName ?? linkFolderName(conflict.link)} — ${conflict.link}`,
+            (conflict) => `${gameLabel(conflict.game)}: ${conflict.modName?.trim() || linkFolderName(conflict.link)} — ${conflict.link}`,
           )}
         />
       ) : null}

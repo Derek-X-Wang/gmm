@@ -370,7 +370,8 @@ skipped because a Game Session was running (nothing checked or changed),
 failed before reaching every Game, and completed. A completed pass names each
 Game and Mod whose link it left alone because it points somewhere other than
 the Mod's Library folder; it never replaces such a link. Only a completed pass
-with no failures and no such links is silent.
+with no failures and no such links is silent; a finished reply that does not
+say which outcome it is says the check could not be confirmed.
 
 ### Per-Game status bar
 

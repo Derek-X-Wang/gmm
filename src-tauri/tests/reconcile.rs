@@ -554,6 +554,32 @@ async fn startup_check_starts_as_checking_not_as_finished() {
 }
 
 #[tokio::test]
+async fn startup_check_completes_with_nothing_to_report_on_healthy_links() {
+    let tmp = TempDir::new().expect("tmp");
+    let (core, game_mods) = startup_core(&tmp).await;
+    let fixture = tmp.path().join("fixture/Mod1");
+    let m = adopt_and_enable(&core, &game_mods, &fixture, "Healthy Mod").await;
+
+    let state = StartupReconcileState::default();
+    core.run_startup_reconcile(&state).await;
+    let status = state.snapshot();
+
+    assert!(status.finished, "{status:?}");
+    assert_eq!(status.phase, StartupReconcilePhase::Completed);
+    assert!(
+        status.failures.is_empty() && status.conflicts.is_empty(),
+        "{status:?}"
+    );
+    assert_eq!(status.skipped_for_game, None);
+    assert_eq!(status.error, None);
+    assert!(
+        fs::read(game_mods.join("Healthy Mod").join("merged.ini")).is_ok(),
+        "the healthy link for {} still resolves",
+        m.id,
+    );
+}
+
+#[tokio::test]
 async fn startup_check_names_the_game_and_mod_of_a_link_it_left_alone() {
     let tmp = TempDir::new().expect("tmp");
     let (core, game_mods) = startup_core(&tmp).await;
