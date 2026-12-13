@@ -505,8 +505,10 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
   // reported them; it must not crash the screen or read as an empty list.
   const failures = value.failures ?? [];
   const conflicts = value.conflicts ?? [];
-  // Silence says the check passed: only a completed pass with nothing to report.
-  if (phase === "completed" && failures.length === 0 && conflicts.length === 0) return null;
+  // Silence says the check passed: only a completed pass that reported both
+  // lists, and both empty, proves that.
+  const listsReported = Array.isArray(value.failures) && Array.isArray(value.conflicts);
+  if (phase === "completed" && listsReported && failures.length === 0 && conflicts.length === 0) return null;
   const knownPhase = phase === "completed" || phase === "skippedForSession" || phase === "failed";
   return (
     <section className="card" aria-label="Startup game link check">
@@ -514,6 +516,12 @@ function StartupReconcileNotice({ games }: { games: GameSummary[] }) {
         <p className="muted small" role="status">
           GMM could not confirm that your game links were checked at startup. The check finished without
           saying whether it completed, was skipped or failed.
+        </p>
+      ) : null}
+      {phase === "completed" && !listsReported ? (
+        <p className="muted small" role="status">
+          GMM could not confirm that your game links were checked at startup. The check finished without
+          reporting all of its results.
         </p>
       ) : null}
       {phase === "skippedForSession" ? (

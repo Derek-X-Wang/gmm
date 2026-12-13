@@ -195,3 +195,61 @@ it("falls back to the link folder and a stated reason when names or reasons are 
   await waitFor(() => expect(panel).toHaveTextContent("No reason was reported."));
   expect(panel).toHaveTextContent("Genshin Impact (GIMI): Raiden Outfit — C:\\Games\\GIMI\\Mods\\Raiden Outfit");
 });
+
+// A `completed` reply proves a clean check only when it reports both lists.
+// `failures` and `conflicts` are left out by deleting them from a real reply.
+function completedWithout(lists: Array<"failures" | "conflicts">, over: Partial<StartupReconcileStatus> = {}) {
+  const reply: Partial<StartupReconcileStatus> = completed(over);
+  for (const list of lists) delete reply[list];
+  return reply as StartupReconcileStatus;
+}
+const raidenConflict = {
+  game: "gimi" as const, modId: "01A", modName: "Raiden Outfit",
+  link: "C:\\Games\\GIMI\\Mods\\Raiden Outfit", expectedTarget: "C:\\GMM\\library\\gimi\\01A",
+};
+
+for (const [label, missing] of [
+  ["both lists", ["failures", "conflicts"]],
+  ["the failures list", ["failures"]],
+  ["the conflicts list", ["conflicts"]],
+] as const) {
+  it(`does not read a completed reply without ${label} as all clear`, async () => {
+    startupStatuses = [completedWithout([...missing])];
+    renderWithQuery(<App />);
+
+    const panel = await region();
+    await waitFor(() => expect(panel).toHaveTextContent(/could not confirm that your game links were checked/));
+    expect(panel).toHaveTextContent("The check finished without reporting all of its results.");
+  });
+}
+
+it("keeps the conflicts a completed reply did report when its failures list is missing", async () => {
+  startupStatuses = [completedWithout(["failures"], { conflicts: [raidenConflict] })];
+  renderWithQuery(<App />);
+
+  const panel = await region();
+  await waitFor(() => expect(panel).toHaveTextContent(/could not confirm that your game links were checked/));
+  expect(panel).toHaveTextContent("GMM found game links it did not change.");
+  expect(panel).toHaveTextContent("Genshin Impact (GIMI): Raiden Outfit — C:\\Games\\GIMI\\Mods\\Raiden Outfit");
+});
+
+it("keeps the failures a completed reply did report when its conflicts list is missing", async () => {
+  startupStatuses = [completedWithout(["conflicts"], { failures: [{ game: "gimi", kind: "other", error: "Access is denied." }] })];
+  renderWithQuery(<App />);
+
+  const panel = await region();
+  await waitFor(() => expect(panel).toHaveTextContent(/could not confirm that your game links were checked/));
+  expect(panel).toHaveTextContent("GMM could not finish checking your game links at startup.");
+  expect(panel).toHaveTextContent("Genshin Impact (GIMI): Access is denied.");
+});
+
+it("stays silent on a completed reply with both lists present and empty", async () => {
+  startupStatuses = [completed()];
+  renderWithQuery(<App />);
+
+  await screen.findAllByRole("tab");
+  await waitFor(() => expect(statusReads()).toBeGreaterThanOrEqual(1));
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Startup game link check" })).not.toBeInTheDocument(),
+  );
+});
