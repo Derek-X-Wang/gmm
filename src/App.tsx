@@ -622,6 +622,15 @@ function useSessionLifecycle() {
  * every Game's update rows are re-read one time: anything written before is
  * picked up by that read, anything after by an event.
  *
+ * A refresh must read after the write. A plain invalidation does not promise
+ * that: a query with no data yet that is already fetching reuses that fetch,
+ * which may have read the database before the write, and its late answer then
+ * lands as fresh. A switched-away Game's pending read does the same once it
+ * answers. So any read of these keys already in flight is cancelled first. A
+ * cancelled fetch's answer is discarded whenever it arrives, and the
+ * invalidation then sends a read that starts after the event. Both calls run
+ * in the same tick, so nothing can start a fetch between them.
+ *
  * Every re-read is the local `list_mod_updates` query; none reaches
  * GameBanana. The weekly-check preference is a different read and is left
  * alone, as are a running batch's own state and a "Check now" report, which
@@ -631,10 +640,14 @@ function useScheduledModUpdateRefresh() {
   const queryClient = useQueryClient();
   useEffect(() => {
     let active = true;
-    const refreshRows = (game?: string) => queryClient.invalidateQueries({
-      predicate: ({ queryKey: [head, key] }) =>
-        head === "modUpdates" && key !== "globalEnabled" && (game === undefined || key === game),
-    });
+    const refreshRows = (game?: string) => {
+      const rows = {
+        predicate: ({ queryKey: [head, key] }: { queryKey: readonly unknown[] }) =>
+          head === "modUpdates" && key !== "globalEnabled" && (game === undefined || key === game),
+      };
+      void queryClient.cancelQueries(rows);
+      return queryClient.invalidateQueries(rows);
+    };
     const subscription = listen<unknown>(MOD_UPDATES_CHANGED_EVENT, (event) => {
       void refreshRows(typeof event.payload === "string" ? event.payload : undefined);
     });
