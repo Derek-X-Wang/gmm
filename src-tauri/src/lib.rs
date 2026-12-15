@@ -100,10 +100,6 @@ pub fn run() {
         });
     }
 
-    // Weekly Mod update check (ADR 0004, #461). Its own thread, nothing
-    // waits on it, and it can only refresh badges, never apply an update.
-    crate::core::mod_update_schedule::spawn(core.clone());
-
     // Refresh GMM's curated `recommended-importers.json` once per launch
     // (ADR 0005 / #96). Its own thread, and nothing waits on it: the
     // cached manifest is already in force, a refresh only applies when it
@@ -151,6 +147,7 @@ pub fn run() {
         });
     }
 
+    let core_for_schedule = core.clone();
     diagnostics::record_startup_handoff();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -162,7 +159,29 @@ pub fn run() {
         // The native File/Help menu (#351). It is attached app-wide in
         // `setup` rather than per window, and every clickable GMM item is
         // forwarded to React — the handlers already live there.
-        .setup(|app| {
+        .setup(move |app| {
+            // Weekly Mod update check (ADR 0004, #461). Its own thread,
+            // nothing waits on it, and it can only refresh badges, never
+            // apply an update. It starts here, where the app handle
+            // exists, so each Game it checks can tell an open window to
+            // re-read that Game's rows. A window that subscribes after an
+            // event was sent re-reads once on subscribing, so an early
+            // check is not lost.
+            let handle = app.handle().clone();
+            crate::core::mod_update_schedule::spawn(core_for_schedule, move |game| {
+                use tauri::Emitter;
+                if let Err(error) = handle.emit(
+                    crate::core::mod_update_schedule::MOD_UPDATES_CHANGED_EVENT,
+                    game,
+                ) {
+                    tracing::warn!(
+                        target: "gmm::mod_updates",
+                        game = game.as_str(),
+                        error = %error,
+                        "could not tell the window a scheduled check finished",
+                    );
+                }
+            });
             let menu = crate::menu::build_menu(app.handle())?;
             app.set_menu(menu)?;
             // Match the fixed dark page palette in native Windows chrome

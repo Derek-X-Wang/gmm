@@ -40,6 +40,7 @@ import {
   listMods,
   listModUpdates,
   MENU_ACTION_EVENT,
+  MOD_UPDATES_CHANGED_EVENT,
   modUpdatesGloballyEnabled,
   setModUpdatesGloballyEnabled,
   type GameCode as ApiGameCode,
@@ -232,6 +233,7 @@ function MainApp({
   // visit must not evict it and clamp the return scroll to an empty screen.
   const mods = useQuery({ queryKey: ["mods", activeGame], queryFn: () => listMods(activeGame) });
   const { staleSession, dismissStaleSession } = useSessionLifecycle();
+  useScheduledModUpdateRefresh();
   const sessionSurface = useSessionPresentation({ games: list, staleSession, onDismiss: dismissStaleSession });
   const launchSurface = useLaunchGame({ game: activeGame, displayName: active.displayName });
   // Outside the keyed panel: switching tabs must not drop a running batch.
@@ -604,6 +606,63 @@ function useSessionLifecycle() {
   }, [queryClient]);
 
   return { staleSession, dismissStaleSession: () => setStaleSession(null) };
+}
+
+/**
+ * Keep update badges current after the weekly background Mod check.
+ *
+ * Nothing in the window asks for that check, so without this its results sat
+ * in the database while an open Mod list kept showing the badges it read
+ * before. The backend sends `MOD_UPDATES_CHANGED_EVENT` with a Game's code
+ * after each Game it tries, including a check that reached only some Mods,
+ * and only that Game's update rows are re-read.
+ *
+ * The check also runs at launch, possibly before this subscription exists,
+ * and an event sent then is simply lost. So once the subscription is in place
+ * every Game's update rows are re-read one time: anything written before is
+ * picked up by that read, anything after by an event.
+ *
+ * A refresh must read after the write. A plain invalidation does not promise
+ * that: a query with no data yet that is already fetching reuses that fetch,
+ * which may have read the database before the write, and its late answer then
+ * lands as fresh. A switched-away Game's pending read does the same once it
+ * answers. So any read of these keys already in flight is cancelled first. A
+ * cancelled fetch's answer is discarded whenever it arrives, and the
+ * invalidation then sends a read that starts after the event. Both calls run
+ * in the same tick, so nothing can start a fetch between them.
+ *
+ * Every re-read is the local `list_mod_updates` query; none reaches
+ * GameBanana. The weekly-check preference is a different read and is left
+ * alone, as are a running batch's own state and a "Check now" report, which
+ * do not live in these queries.
+ */
+function useScheduledModUpdateRefresh() {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    let active = true;
+    const refreshRows = (game?: string) => {
+      const rows = {
+        predicate: ({ queryKey: [head, key] }: { queryKey: readonly unknown[] }) =>
+          head === "modUpdates" && key !== "globalEnabled" && (game === undefined || key === game),
+      };
+      void queryClient.cancelQueries(rows);
+      return queryClient.invalidateQueries(rows);
+    };
+    const subscription = listen<unknown>(MOD_UPDATES_CHANGED_EVENT, (event) => {
+      void refreshRows(typeof event.payload === "string" ? event.payload : undefined);
+    });
+    subscription
+      .then(() => {
+        if (active) void refreshRows();
+      })
+      .catch(() => {
+        /* No subscription: badges refresh on the next read, as before. */
+      });
+    return () => {
+      active = false;
+      subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, [queryClient]);
 }
 
 /**
