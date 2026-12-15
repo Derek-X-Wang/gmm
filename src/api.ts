@@ -888,6 +888,14 @@ export async function launchGame(game: GameCode): Promise<SessionInfo> {
 export const SESSION_STARTED_EVENT = "session-started";
 export const SESSION_ENDED_EVENT = "session-ended";
 
+/**
+ * Sent after the weekly background Mod update check has tried one Game; the
+ * payload is that Game's code. The check wrote that Game's update rows, so
+ * the window re-reads them. Declared in
+ * `src-tauri/src/core/mod_update_schedule.rs`.
+ */
+export const MOD_UPDATES_CHANGED_EVENT = "mod-updates-changed";
+
 // ---- #351 — native File/Help menu ----
 
 /**

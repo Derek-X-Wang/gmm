@@ -697,3 +697,84 @@ async fn a_retried_check_flags_the_update_but_never_applies_it() {
         gb.other_requests.lock().unwrap()
     );
 }
+
+/// The window learns about a scheduled check only through the notifier
+/// (`MOD_UPDATES_CHANGED_EVENT`). A Game whose check reached only some of
+/// its Mods still wrote rows, so it must be reported like a full check; a
+/// Game that was not due wrote nothing and is not reported.
+#[tokio::test]
+async fn every_attempted_game_is_reported_even_when_its_check_is_partial() {
+    let fx = fixture().await;
+    seed(&fx, GameCode::Gimi, "Reached", 11).await;
+    seed(&fx, GameCode::Gimi, "Unreached", 12).await;
+    seed(&fx, GameCode::Zzmi, "Zzmi Mod", 22).await;
+    seed(&fx, GameCode::Srmi, "Srmi Mod", 33).await;
+    let mut server = mockito::Server::new_async().await;
+    let reached = upstream(&mut server, 11, "2", 1).await;
+    // 12 has no mock, so mockito answers 501: Gimi's check is partial.
+    let zzmi = upstream(&mut server, 22, "2", 1).await;
+    let srmi = upstream(&mut server, 33, "1", 1).await;
+    let ep = endpoints(&server);
+    // Srmi was answered a day ago, so the pass below must skip it.
+    fx.core
+        .check_mod_updates_at(GameCode::Srmi, &ep, t0() - Duration::days(1))
+        .await
+        .unwrap();
+
+    let mut reported = Vec::new();
+    let attempted = fx
+        .core
+        .run_due_mod_update_checks_notifying(&ep, t0(), |game| reported.push(game))
+        .await
+        .unwrap();
+
+    assert_eq!(attempted, vec![GameCode::Gimi, GameCode::Zzmi]);
+    assert_eq!(
+        reported, attempted,
+        "one notice per attempted Game, in order"
+    );
+    let gimi_rows = fx.core.list_mod_updates(GameCode::Gimi).await.unwrap();
+    assert!(
+        gimi_rows.iter().any(|r| r.upstream_ahead),
+        "the partial check wrote the Mod it reached, which is why it is reported"
+    );
+    reached.assert_async().await;
+    zzmi.assert_async().await;
+    srmi.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_pass_with_the_global_toggle_off_reports_nothing() {
+    let fx = fixture().await;
+    seed(&fx, GameCode::Gimi, "Gimi Mod", 11).await;
+    fx.core
+        .set_mod_updates_globally_enabled(false)
+        .await
+        .unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let api = upstream(&mut server, 11, "2", 0).await;
+
+    let mut reported = Vec::new();
+    fx.core
+        .run_due_mod_update_checks_notifying(&endpoints(&server), t0(), |game| reported.push(game))
+        .await
+        .unwrap();
+
+    assert!(reported.is_empty());
+    api.assert_async().await;
+}
+
+#[test]
+fn the_frontend_listens_on_the_same_event_name() {
+    // Nothing in either language checks the other, so a rename on one side
+    // would silently leave open Mod lists with stale badges again.
+    use gmm_lib::core::mod_update_schedule::MOD_UPDATES_CHANGED_EVENT;
+    let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/api.ts");
+    let api = std::fs::read_to_string(api).expect("read src/api.ts");
+    assert!(
+        api.contains(&format!(
+            "export const MOD_UPDATES_CHANGED_EVENT = \"{MOD_UPDATES_CHANGED_EVENT}\";"
+        )),
+        "src/api.ts must declare the {MOD_UPDATES_CHANGED_EVENT:?} event",
+    );
+}

@@ -416,9 +416,10 @@ it("refreshes Game Session events while Settings is open without repeating stale
   await screen.findByRole("tab", { name: "Honkai: Star Rail" });
   const removed = unlisten.mock.calls.length;
   await openGame();
-  // session-started, session-ended and the native menu channel (#351) — one
-  // subscription each, and a Settings visit must not re-subscribe any of them.
-  expect(listen).toHaveBeenCalledTimes(3);
+  // session-started, session-ended, the native menu channel (#351) and the
+  // background Mod update check's mod-updates-changed — one subscription
+  // each, and a Settings visit must not re-subscribe any of them.
+  expect(listen).toHaveBeenCalledTimes(4);
   expect(unlisten).toHaveBeenCalledTimes(removed);
   session = { game: "zzmi", pid: 123, startedAt: "2026-10-11T00:00:00Z" } as SessionInfo;
   const reads = invoke.mock.calls.filter(([command]) => command === "current_session").length;
@@ -433,7 +434,7 @@ it("refreshes Game Session events while Settings is open without repeating stale
   await act(async () => events["session-ended"]());
   await userEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByText("ZZMI is running")).not.toBeInTheDocument());
-  expect(listen).toHaveBeenCalledTimes(3);
+  expect(listen).toHaveBeenCalledTimes(4);
 });
 
 it.each(["button", "escape"])("restores the user's Mod-list scroll position on %s return", async (route) => {

@@ -36,6 +36,17 @@ pub const CADENCE: Duration = Duration::days(7);
 /// spacing for a Mod upstream did not answer about.
 const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+/// Sent to the window after a scheduled pass has tried one Game, with that
+/// Game's code as the payload. The check wrote the database, but nothing
+/// asked for it, so nothing on screen would otherwise re-read the Game's
+/// update rows and an open Mod list would keep its old badges.
+///
+/// It is sent for every Game attempted, whether its check finished,
+/// reached only some Mods, or stopped with an error part way: any of those
+/// may have written rows. It only prompts a local re-read; it carries no
+/// rows and causes no request to GameBanana.
+pub const MOD_UPDATES_CHANGED_EVENT: &str = "mod-updates-changed";
+
 /// Whether a Mod that upstream last answered about at `reached_at` is due
 /// at `now`.
 ///
@@ -81,6 +92,20 @@ impl Core {
         endpoints: &Endpoints,
         now: DateTime<Utc>,
     ) -> Result<Vec<GameCode>> {
+        self.run_due_mod_update_checks_notifying(endpoints, now, |_| {})
+            .await
+    }
+
+    /// [`Self::run_due_mod_update_checks`], calling `checked` with each
+    /// Game right after its check was attempted, whatever its outcome, so
+    /// a watcher can re-read it (see [`MOD_UPDATES_CHANGED_EVENT`]). A
+    /// Game that was not due is not reported.
+    pub async fn run_due_mod_update_checks_notifying(
+        &self,
+        endpoints: &Endpoints,
+        now: DateTime<Utc>,
+        mut checked: impl FnMut(GameCode),
+    ) -> Result<Vec<GameCode>> {
         if !self.mod_updates_globally_enabled().await? {
             return Ok(Vec::new());
         }
@@ -110,6 +135,8 @@ impl Core {
                     "scheduled mod update check could not run",
                 ),
             }
+            // Even a check that errored may have written some Mods first.
+            checked(game);
             attempted.push(game);
         }
         Ok(attempted)
@@ -122,7 +149,10 @@ impl Core {
 /// thread or runtime that cannot be created is logged and dropped, as is
 /// a pass that errors. The loop checks on launch and then every
 /// [`RECHECK_EVERY`], so a GMM left open for weeks still checks weekly.
-pub fn spawn(core: Core) {
+///
+/// `checked` is called on this thread with each Game a pass attempted; the
+/// app uses it to send [`MOD_UPDATES_CHANGED_EVENT`].
+pub fn spawn(core: Core, checked: impl FnMut(GameCode) + Send + 'static) {
     let started = std::thread::Builder::new()
         .name("mod-update-schedule".into())
         .spawn(move || {
@@ -142,8 +172,12 @@ pub fn spawn(core: Core) {
             };
             rt.block_on(async move {
                 let endpoints = Endpoints::default();
+                let mut checked = checked;
                 loop {
-                    if let Err(e) = core.run_due_mod_update_checks(&endpoints, Utc::now()).await {
+                    if let Err(e) = core
+                        .run_due_mod_update_checks_notifying(&endpoints, Utc::now(), &mut checked)
+                        .await
+                    {
                         tracing::warn!(
                             target: "gmm::mod_updates",
                             error = %e,
