@@ -243,8 +243,9 @@ function DetectStep() {
                     ? "Skipped"
                     : effective
                       ? effective
-                      : "Not found"}
+                      : row.error ? "Could not save detected path" : "Not found"}
                 </span>
+                {!skipped && !override && row.error ? <CommandErrorNotice error={row.error} /> : null}
               </div>
               <div className="row">
                 {!skipped ? (

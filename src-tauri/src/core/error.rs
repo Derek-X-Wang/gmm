@@ -97,6 +97,9 @@ pub enum Error {
         expected: String,
     },
 
+    #[error("Cannot finish changing the game installation at {path:?}: {reason}")]
+    GameInstallPathChange { path: PathBuf, reason: String },
+
     #[error("invalid mod source: {0}")]
     InvalidSource(String),
 
