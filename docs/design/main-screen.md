@@ -294,13 +294,19 @@ detail uses the Library-audit definition-list convention. No row controls move
 or acquire copies here; those moves belong to #418.
 
 The Gacha Setup first decision allows permanent Library and Game navigation.
-The Mod inspector remains selection-driven and dismissible. Its requested width is remembered in
-`settings` under `mods.panelWidthCssPx`, in CSS pixels, independently of native
-window geometry. The list keeps room for names and quick actions; within the narrower Game
-context the inspector can wrap below the list, and can be closed when space is tight.
-#414 check 8 will validate usable list width at the 900x600 window minimum;
-any need for an overlay is a follow-up. Do not reopen the Settings presentation
-to reclaim this panel.
+The Mod inspector remains selection-driven and dismissible. Its requested docked
+width is remembered in `settings` under `mods.panelWidthCssPx`, in CSS pixels,
+independently of native window geometry. At the 1100x760 default, the list keeps
+at least 400 CSS pixels and the inspector stays beside it, sticky while the list
+scrolls. At the 900x600 minimum, a readable non-modal drawer occupies the lower
+part of the navigation columns, with the Game selector independently scrollable
+above it. The drawer leaves the full-width Mod list and all its row controls
+reachable. Its width follows the available space without changing the remembered
+docked width. The drawer and docked panel scroll internally below the native
+menu and above the status bar. F6 from a Mod row moves focus to the inspector,
+and Escape or Close returns focus to the selected row. The inspector does not
+take layout space when closed. Do not reopen the Settings presentation to
+reclaim this panel.
 
 ### Open shell decisions
 

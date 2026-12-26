@@ -205,6 +205,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
   const rowRefs = useRef(new Map<string, HTMLLIElement>());
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [focusInspector, setFocusInspector] = useState(false);
+  const inspectorCloseRef = useRef<HTMLButtonElement>(null);
   const inspectorId = React.useId();
   const selectionHintId = React.useId();
   const selectRow = (id: string) => {
@@ -212,9 +213,25 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
     setFocusInspector(false);
     setInspectorOpen(true);
   };
+  const closeInspector = () => {
+    setInspectorOpen(false);
+    (selectedId ? rowRefs.current.get(selectedId) : sectionRef.current)?.focus();
+  };
   const navigateRows = (event: React.KeyboardEvent<HTMLLIElement>, id: string) => {
     // Inner controls keep their native keys, including Variant radio arrows.
     if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "F6") {
+      event.preventDefault();
+      selectRow(id);
+      if (inspectorOpen) inspectorCloseRef.current?.focus();
+      else setFocusInspector(true);
+      return;
+    }
+    if (event.key === "Escape" && inspectorOpen) {
+      event.preventDefault();
+      closeInspector();
+      return;
+    }
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       selectRow(id);
@@ -405,7 +422,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       <div className="mod-workspace">
       <div className="mod-workspace__list">
       <p id={selectionHintId} className="muted small">
-        Select a Mod to show its details. Use Up and Down to move between Mods, or Enter or Space to select.
+        Select a Mod to show its details. Use Up and Down to move between Mods, Enter or Space to select, F6 to focus details, and Escape to close them.
       </p>
       {renderedMods.length > 0 ? <ul className="mods" aria-describedby={selectionHintId}>
         {renderedMods.map((m) => (
@@ -545,11 +562,9 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
         id={inspectorId}
         open={inspectorOpen}
         focusOnOpen={focusInspector}
+        closeButtonRef={inspectorCloseRef}
         mod={renderedMods.find((mod) => mod.id === selectedId) ?? null}
-        onClose={() => {
-          setInspectorOpen(false);
-          (selectedId ? rowRefs.current.get(selectedId) : sectionRef.current)?.focus();
-        }}
+        onClose={closeInspector}
       />
       </div>
       {!inspectorOpen && renderedMods.length > 0 ? <button type="button" className="mod-details-open" aria-controls={inspectorId}

@@ -930,7 +930,9 @@ code {
 
 /* Desktop Library: stable category, Game selector, selected Game workspace. */
 .app[data-main-screen] {
-  grid-template-columns: 114px minmax(172px, 20%) minmax(0, 1fr);
+  --library-column: 114px;
+  --game-column: max(172px, 20vw);
+  grid-template-columns: var(--library-column) var(--game-column) minmax(0, 1fr);
   align-items: start;
   gap: 0;
   padding: 0 0 8rem;
@@ -1041,10 +1043,51 @@ code {
   max-width: 100%;
 }
 
-.game-context .mod-workspace {
-  flex-wrap: wrap;
+/* Keep long-list selection visible while the document scrolls. The detail
+ * surface has its own scroll and stays clear of the fixed status bar. */
+.game-context .mod-detail-panel {
+  position: sticky;
+  top: 8px;
+  min-width: 240px;
+  max-height: calc(100vh - 8rem - 16px);
+  overflow: auto;
+  padding: 8px;
+  background: #23232a;
 }
 
-.game-context .mod-detail-panel {
-  max-width: 100%;
+.game-context .mod-detail-panel > .row:first-child {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #23232a;
+}
+
+/* Below the width needed for a 400px list and a readable inspector, dock
+ * the detail drawer over the lower part of the navigation columns. The
+ * Game selector remains scrollable above it and every Mod control stays
+ * reachable; opening the drawer never changes the Mod list's geometry. */
+@media (max-width: 1060px) {
+  .app[data-main-screen]:has(.mod-detail-panel) .game-navigation {
+    max-height: 9rem;
+  }
+
+  .game-context .mod-detail-panel {
+    position: fixed;
+    z-index: 15;
+    inset-inline-start: 8px;
+    top: 9rem;
+    bottom: 8rem;
+    width: calc(var(--library-column) + var(--game-column) - 16px);
+    max-height: none;
+    max-width: 320px;
+    border: 1px solid #71717a;
+    border-radius: 8px;
+    align-content: start;
+  }
+
+  /* The slider remembers the preferred docked width; the drawer has a
+     fixed available width while the window is narrow. */
+  .game-context .mod-detail-panel__width {
+    display: none;
+  }
 }
