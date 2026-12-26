@@ -3145,23 +3145,71 @@ impl Core {
             return Ok(None);
         };
 
-        // Read the provenance before the restore: it sits beside the
-        // backup rather than inside it, but reading first keeps the
-        // ordering obvious.
-        let provenance = importer::read_backup_provenance(&latest);
-
-        let backup_for_blocking = latest.clone();
-        tokio::task::spawn_blocking(move || importer::rollback_to(&backup_for_blocking, &install))
+        let metadata = importer::read_backup_metadata(&latest);
+        let provenance = metadata.provenance;
+        let absence_known_for = metadata.absence_known_for;
+        let token = Ulid::new();
+        let game_dir = install.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            importer::prepare_rollback_backup(&game_dir, &backups_root, token)
+        })
+        .await
+        .map_err(|e| Error::Importer(format!("rollback preparation task join error: {e}")))??;
+        if let Err(error) = self
+            .commit_importer_backup_witness(token, game, &install, &plan)
+            .await
+        {
+            if let Err(cleanup_error) = plan.cleanup_unstarted_backup() {
+                tracing::warn!(%cleanup_error, "could not remove empty unstarted rollback backup");
+            }
+            return Err(error);
+        }
+        // The witness now prevents another importer change from starting.
+        // Capture exactly the record of the live importer being evacuated.
+        let operation = async {
+            let replacing = importer::BackupProvenance {
+                version: self.installed_importer_version(game).await?,
+                origin: match self.installed_importer_origin(game).await? {
+                    importer_origin::InstalledOrigin::Known(origin) => Some(origin),
+                    importer_origin::InstalledOrigin::Unknown
+                    | importer_origin::InstalledOrigin::Unreadable { .. } => None,
+                },
+            };
+            let backup_plan = plan.clone();
+            let backup_for_blocking = latest.clone();
+            let game_dir = install.clone();
+            let crash_hook = self.crash_hook.clone();
+            tokio::task::spawn_blocking(move || {
+                importer::execute_prepared_rollback(
+                    &backup_plan,
+                    &backup_for_blocking,
+                    &game_dir,
+                    token,
+                    &replacing,
+                    &absence_known_for,
+                    crash_hook.as_ref(),
+                )
+            })
             .await
             .map_err(|e| Error::Importer(format!("rollback task join error: {e}")))??;
 
-        self.restore_install_record(game, provenance.as_ref())
-            .await
-            .map_err(|e| Error::RollbackNotRecorded {
-                game: game.profile().display_name.to_string(),
-                backup: latest.display().to_string(),
-                message: e.to_string(),
-            })?;
+            self.restore_install_record(game, provenance.as_ref(), token)
+                .await
+                .map_err(|e| Error::RollbackNotRecorded {
+                    game: game.profile().display_name.to_string(),
+                    backup: latest.display().to_string(),
+                    message: e.to_string(),
+                })
+        }
+        .await;
+        if let Err(error) = operation {
+            if let Err(record_error) = self.record_importer_evacuation_failure(token, &error).await
+            {
+                tracing::error!(target: "gmm::importer", %record_error, "could not annotate the durable rollback witness");
+            }
+            return Err(error);
+        }
+        importer::cleanup_committed_rollback(&install, &plan.destination, token);
 
         Ok(Some(latest))
     }
@@ -3177,6 +3225,7 @@ impl Core {
         &self,
         game: GameCode,
         provenance: Option<&importer::BackupProvenance>,
+        token: Ulid,
     ) -> Result<()> {
         let version = provenance.and_then(|p| p.version.clone());
         let origin = provenance.and_then(|p| p.origin.clone());
@@ -3188,7 +3237,7 @@ impl Core {
                 None => None,
             };
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         match origin.as_ref() {
             // A rollback is an origin move like any other, so the same
             // reconciliation decides what the previous origin's state
@@ -3214,6 +3263,7 @@ impl Core {
             version.as_deref(),
         )
         .await?;
+        Self::retire_rollback_witness(&mut tx, game, token).await?;
         tx.commit().await?;
         Ok(())
     }
