@@ -88,6 +88,15 @@ struct Restore {
     external_stage: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EditedSave {
+    restore: Restore,
+    directory: Identity,
+    name: String,
+    live: Fingerprint,
+    bytes: Fingerprint,
+}
+
 pub struct Store {
     root: Dir,
     owner: Owner,
@@ -474,6 +483,30 @@ impl Store {
         Ok(current)
     }
 
+    fn witness(&self, generation: &str, save: &SaveDir, bytes: &[u8]) -> Result<(Dir, Restore)> {
+        let transaction = self
+            .root
+            .child(Path::new(&format!("restore-{generation}")))?;
+        transaction.private()?;
+        let restore: Restore = json(&transaction, RECEIPT)?;
+        if restore.save != *save
+            || restore.directory != transaction.identity()?
+            || restore.generation != generation
+            || restore.new.sha256 != disk::digest(bytes)
+            || restore.pre_copy.sha256 != restore.old.sha256
+        {
+            return Err("restore witness changed".into());
+        }
+        canonical_id(
+            restore
+                .external_stage
+                .strip_prefix(".indie-restore-")
+                .ok_or("invalid restore stage name")?,
+        )?;
+        restore.pre_copy.matches(&transaction, SLOT, SAVE_LIMIT)?;
+        Ok((transaction, restore))
+    }
+
     pub fn restore(&self, generation: &str) -> Result<()> {
         backup_id(generation)?;
         let (save, dir) = self.save()?;
@@ -514,24 +547,8 @@ impl Store {
             restore.old.matches(&dir, SLOT, SAVE_LIMIT)?;
             self.publish(&stage_name, &stage, &transaction_name)?;
         }
-        let transaction = self.root.child(Path::new(&transaction_name))?;
-        transaction.private()?;
-        let restore: Restore = json(&transaction, RECEIPT)?;
-        if restore.save != save
-            || restore.directory != transaction.identity()?
-            || restore.generation != generation
-            || restore.new.sha256 != disk::digest(&bytes)
-            || restore.pre_copy.sha256 != restore.old.sha256
-        {
-            return Err("restore witness changed".into());
-        }
+        let (transaction, restore) = self.witness(generation, &save, &bytes)?;
         let external_stage = &restore.external_stage;
-        canonical_id(
-            external_stage
-                .strip_prefix(".indie-restore-")
-                .ok_or("invalid restore stage name")?,
-        )?;
-        restore.pre_copy.matches(&transaction, SLOT, SAVE_LIMIT)?;
         self.check_save(&save, &dir)?;
         let live = Fingerprint::of(&dir, SLOT, SAVE_LIMIT)?;
         let staged = Fingerprint::of(&dir, external_stage, SAVE_LIMIT)?;
@@ -568,6 +585,68 @@ impl Store {
             self.record(&transaction, "complete.json", &restore)?;
         }
         println!("restored and verified {generation}; pre-restore bytes retained");
+        Ok(())
+    }
+
+    // Accept only a witnessed exchange without a completion record, where the
+    // restored file is still live but its content was edited in place.
+    fn edited_live(&self, generation: &str) -> Result<(Restore, Fingerprint, Vec<u8>)> {
+        backup_id(generation)?;
+        let (save, dir) = self.save()?;
+        let expected = self.live_identity(&save, Some(generation))?;
+        let backup = self.read_backup(generation, &save)?;
+        let (transaction, restore) = self.witness(generation, &save, &backup)?;
+        if completed(&transaction, &restore)? || expected != restore.old.identity {
+            return Err("no unfinished restore of this backup to preserve an edit from".into());
+        }
+        restore
+            .old
+            .matches(&dir, &restore.external_stage, SAVE_LIMIT)?;
+        let (live, bytes) = read_slot(&dir)?;
+        if live.identity != restore.new.identity {
+            return Err("live save file was replaced or not yet exchanged".into());
+        }
+        if live.sha256 == restore.new.sha256 {
+            return Err("live save was not edited; retry the restore instead".into());
+        }
+        self.check_save(&save, &dir)?;
+        Ok((restore, live, bytes))
+    }
+
+    /// Add a verified copy of the edited live save to the owned state. The
+    /// restore stays unfinished, and no existing file is changed.
+    pub fn preserve_edited_save(&self, generation: &str) -> Result<()> {
+        let (restore, live, contents) = self.edited_live(generation)?;
+        let (stage_name, stage) = self.stage()?;
+        stage.write(SLOT, &contents)?;
+        let bytes = Fingerprint::of(&stage, SLOT, SAVE_LIMIT)?;
+        if bytes.sha256 != live.sha256 {
+            return Err("edited save copy mismatch".into());
+        }
+        let name = format!("edited-{}", Ulid::new());
+        let receipt = EditedSave {
+            restore,
+            directory: stage.identity()?,
+            name: name.clone(),
+            live,
+            bytes,
+        };
+        write_json(&stage, RECEIPT, &receipt)?;
+        // Repeat every check, including the live bytes, before publication.
+        let (restore, live, _) = self.edited_live(generation)?;
+        if restore != receipt.restore || live != receipt.live {
+            return Err("live save or restore witness changed while copying".into());
+        }
+        self.publish(&stage_name, &stage, &name)?;
+        let copy = self.root.child(Path::new(&name))?;
+        copy.private()?;
+        if json::<EditedSave>(&copy, RECEIPT)? != receipt || read_slot(&copy)?.0 != receipt.bytes {
+            return Err("edited save copy readback mismatch".into());
+        }
+        println!(
+            "saved verified copy {name}/{SLOT} sha256 {}; restore still unfinished",
+            receipt.bytes.sha256
+        );
         Ok(())
     }
 }
