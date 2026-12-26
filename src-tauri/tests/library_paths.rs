@@ -345,17 +345,67 @@ async fn global_relocation_retry_repairs_mods_after_a_partial_move() {
         make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "First").await;
     let (second, second_link) =
         make_enabled_relocation_mod(&core, &root, GameCode::Srmi, "Second").await;
-    fs::create_dir_all(&new).unwrap();
-    fs::write(new.join("srmi"), b"generated obstruction").unwrap();
+    let first_destination = new.join("gimi").join(&first.id);
+    let second_destination = new.join("srmi").join(&second.id);
+    // A single file at `srmi` can be replaced by a directory rename on
+    // Windows. A nonempty destination directory prevents that rename, and
+    // the file at the second Mod's name prevents the copy fallback from
+    // creating that Mod's directory on either platform.
+    fs::create_dir_all(new.join("srmi")).unwrap();
+    fs::write(&second_destination, b"generated obstruction").unwrap();
 
-    core.set_library_root(Some(&new))
+    let error = core
+        .set_library_root(Some(&new))
         .await
         .expect_err("second game obstruction must interrupt the move");
+    assert!(
+        matches!(error, Error::Io { ref path, .. } if path == &second_destination),
+        "copy fallback must fail at the second Mod's obstructed directory: {error}"
+    );
     assert!(!first.library_path.exists());
-    assert!(new.join("gimi").join(&first.id).is_dir());
+    assert!(first_destination.is_dir());
     assert!(second.library_path.is_dir());
+    for path in [&first_destination, &second.library_path] {
+        assert_eq!(
+            fs::read(path.join("merged.ini")).unwrap(),
+            b"[TextureOverride]\r\nhash=1\r\n"
+        );
+        assert_eq!(
+            fs::read(path.join("nested/文件.bin")).unwrap(),
+            [0, 255, 3, 7]
+        );
+        assert!(path.join("nested/empty").is_dir());
+    }
+    assert_eq!(
+        fs::read(&second_destination).unwrap(),
+        b"generated obstruction"
+    );
     assert_eq!(core.resolved_library_root().await.unwrap(), old);
-    fs::rename(new.join("srmi"), root.join("obstruction")).unwrap();
+    for installed in [&first, &second] {
+        assert_eq!(
+            core.resolved_library_root_for(installed.game)
+                .await
+                .unwrap(),
+            old.join(installed.game.as_str())
+        );
+        let rows = core.list_mods(installed.game).await.unwrap();
+        let row = rows.iter().find(|row| row.id == installed.id).unwrap();
+        assert_eq!(
+            row.library_path, installed.library_path,
+            "failed move must leave the recorded path uncommitted"
+        );
+        assert!(
+            row.enabled,
+            "failed move must preserve the recorded enabled flag"
+        );
+    }
+    for link in [&first_link, &second_link] {
+        assert!(
+            matches!(fs::symlink_metadata(link), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "the interrupted move must have withdrawn its deployment links"
+        );
+    }
+    fs::rename(&second_destination, root.join("obstruction")).unwrap();
 
     let report = core
         .set_library_root(Some(&new))
