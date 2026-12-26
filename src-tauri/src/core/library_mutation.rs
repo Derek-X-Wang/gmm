@@ -1444,9 +1444,13 @@ impl Core {
         mutation: LibraryMutation,
     ) -> Result<LibraryMutationFence> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !matches!(
+        if matches!(
             mutation,
-            LibraryMutation::ChangeGameInstallPath | LibraryMutation::AuditLibrary
+            LibraryMutation::SetLibraryRoot
+                | LibraryMutation::SetLibraryPathForGame
+                | LibraryMutation::ReinstallGamebananaMod
+                | LibraryMutation::ResolveDuplicateMods
+                | LibraryMutation::DeleteUnreferencedLibraryDir
         ) {
             super::install_path_change::ensure_no_pending_change(&mut transaction).await?;
         }
@@ -2478,7 +2482,8 @@ impl Core {
             ))
         })?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        super::install_path_change::ensure_no_pending_change(&mut transaction).await?;
+        super::install_path_change::ensure_no_pending_change_for_game(&mut transaction, game)
+            .await?;
         let saved: Option<String> =
             sqlx::query_scalar("SELECT install_path FROM games WHERE code = ?")
                 .bind(game.as_str())
@@ -2775,7 +2780,8 @@ impl Core {
 
     pub(super) async fn ensure_no_importer_evacuation(&self, game: GameCode) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
-        super::install_path_change::ensure_no_pending_change(&mut connection).await?;
+        super::install_path_change::ensure_no_pending_change_for_game(&mut connection, game)
+            .await?;
         ensure_no_importer_evacuation_in(&mut connection, game).await
     }
 

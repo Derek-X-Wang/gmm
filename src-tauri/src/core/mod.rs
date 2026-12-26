@@ -216,7 +216,6 @@ impl Core {
         }
         if let Err(recovery) = core.recover_install_path_change().await {
             tracing::warn!(error = %recovery, "could not finish interrupted installation path change; retry in Settings");
-            return Ok(core);
         }
         if let Err(recovery) = core.resolve_interrupted_staging_at_startup().await {
             tracing::warn!(
@@ -4348,7 +4347,6 @@ impl Core {
     /// bounded injection wait. The committed row is the durable bridge across
     /// that unbounded work; every ordinary Library fence observes it.
     pub async fn begin_session_launch(&self, game: GameCode) -> Result<SessionLaunchClaim> {
-        self.ensure_no_importer_evacuation(game).await?;
         let claim = SessionLaunchClaim {
             token: Ulid::new().to_string(),
             game,
@@ -4356,7 +4354,8 @@ impl Core {
         };
         let owner_started_at = session::process_started_at(std::process::id());
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        install_path_change::ensure_no_pending_change(&mut transaction).await?;
+        library_mutation::ensure_no_importer_evacuation_in(&mut transaction, game).await?;
+        install_path_change::ensure_launch_available(&mut transaction, game).await?;
         self.prune_stale_session_launch_claims(&mut transaction)
             .await?;
         if let Some(mod_id) =

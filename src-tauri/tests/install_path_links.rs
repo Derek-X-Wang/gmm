@@ -311,6 +311,7 @@ async fn retry_after_interruption_preserves_replacement_external_link() {
         .await
         .unwrap();
     let old = fixture.old.join("Mods/Managed");
+    junction::remove(&old).unwrap();
     junction::create(&old, &fixture.external).unwrap();
     let new = fixture.new.join("Mods/Managed");
     junction::remove(&new).unwrap();
@@ -324,7 +325,8 @@ async fn retry_after_interruption_preserves_replacement_external_link() {
     );
     assert_eq!(fs::read(&new).unwrap(), b"user obstruction");
     assert_link(&old, &fixture.external);
-    assert!(reopened.begin_session_launch(GameCode::Gimi).await.is_err());
+    let launch = reopened.begin_session_launch(GameCode::Gimi).await.unwrap();
+    reopened.abandon_session_launch(&launch).await.unwrap();
     fs::rename(&new, fixture.new.join("Mods/obstruction-saved")).unwrap();
     reopened
         .set_game_install_path(GameCode::Gimi, &fixture.new)
@@ -354,5 +356,471 @@ async fn older_missing_configuration_and_command_wrapper_use_the_same_deployment
     assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
     // The older saved path provides no authority over an unrelated location.
     assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+    fixture.assert_unrelated();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unwritable_destination_does_not_lock_restart_or_other_games() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    let mods = fixture.new.join("Mods");
+    fs::set_permissions(&mods, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(fs::write(mods.join("write-probe"), b"probe").is_err());
+    let failed = fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await;
+    let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key LIKE 'game.install_path_change%' AND value IS NOT NULL")
+        .fetch_one(&pool).await.unwrap();
+    let reopened = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    let other = fixture._tmp.path().join("srmi");
+    support::seed_game_install(GameCode::Srmi, &other);
+    let other_result = reopened.set_game_install_path(GameCode::Srmi, &other).await;
+    let back = reopened
+        .set_game_install_path(GameCode::Gimi, &fixture.old)
+        .await;
+    let third = fixture._tmp.path().join("third");
+    support::seed_game_install(GameCode::Gimi, &third);
+    let switched = reopened.set_game_install_path(GameCode::Gimi, &third).await;
+    fs::set_permissions(&mods, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        pending, 0,
+        "a plain write failure must leave no blocking plan"
+    );
+    assert!(failed.is_err());
+    assert!(
+        other_result.is_ok(),
+        "unrelated game must remain available: {other_result:?}"
+    );
+    assert!(
+        back.is_ok(),
+        "the original path must remain selectable: {back:?}"
+    );
+    assert!(
+        switched.is_ok(),
+        "a third valid path must remain selectable: {switched:?}"
+    );
+    assert_link(&third.join("Mods/Managed"), &fixture.target);
+    assert!(fs::symlink_metadata(fixture.old.join("Mods/Managed")).is_err());
+    assert!(fs::symlink_metadata(fixture.new.join("Mods/Managed")).is_err());
+    fixture.assert_unrelated();
+}
+
+#[tokio::test]
+async fn linked_mods_at_both_installations_can_share_the_same_effective_directory() {
+    let fixture = Fixture::new().await;
+    let shared = fixture._tmp.path().join("shared-mods");
+    fs::rename(fixture.old.join("Mods"), &shared).unwrap();
+    fs::rename(
+        fixture.new.join("Mods"),
+        fixture._tmp.path().join("original-new-mods"),
+    )
+    .unwrap();
+    junction::create(&fixture.old.join("Mods"), &shared).unwrap();
+    junction::create(&fixture.new.join("Mods"), &shared).unwrap();
+    let original = fs::read_link(shared.join("Managed")).unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_link(shared.join("Managed")).unwrap(), original);
+    assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+    fixture.assert_unrelated();
+}
+
+#[tokio::test]
+async fn missing_mod_target_does_not_prevent_other_mods_from_switching() {
+    let fixture = Fixture::new().await;
+    let source = fixture._tmp.path().join("second-source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("second.ini"), b"healthy bytes").unwrap();
+    let healthy = fixture
+        .core
+        .adopt_folder(GameCode::Gimi, &source, "Healthy")
+        .await
+        .unwrap();
+    fixture
+        .core
+        .set_enabled(&healthy.id, true, &fixture.old.join("Mods"))
+        .await
+        .unwrap();
+    fs::remove_dir_all(&fixture.target).unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap();
+    assert_link(&fixture.new.join("Mods/Healthy"), &healthy.library_path);
+    assert!(fs::symlink_metadata(fixture.old.join("Mods/Healthy")).is_err());
+    assert!(fs::symlink_metadata(fixture.old.join("Mods/Managed")).is_ok());
+    let records = fixture.core.list_mods(GameCode::Gimi).await.unwrap();
+    assert!(records
+        .iter()
+        .any(|m| m.id == fixture.mod_id && m.enabled && m.library_path == fixture.target));
+    assert_eq!(
+        fs::read(healthy.library_path.join("second.ini")).unwrap(),
+        b"healthy bytes"
+    );
+}
+
+#[tokio::test]
+async fn pending_before_authority_can_cancel_to_a_or_choose_c_preserving_preexisting_link() {
+    for choose_original in [true, false] {
+        let fixture = Fixture::new().await;
+        let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+        // A committed creation witness for Managed will exist; the second
+        // Mod already has a matching user-created link at the destination.
+        let source = fixture._tmp.path().join("second-source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("second.ini"), b"second bytes").unwrap();
+        let second = fixture
+            .core
+            .adopt_folder(GameCode::Gimi, &source, "Second")
+            .await
+            .unwrap();
+        fixture
+            .core
+            .set_enabled(&second.id, true, &fixture.old.join("Mods"))
+            .await
+            .unwrap();
+        let preexisting = fixture.new.join("Mods/Second");
+        junction::create(&preexisting, &second.library_path).unwrap();
+        sqlx::query("CREATE TRIGGER refuse_b BEFORE UPDATE OF install_path ON games WHEN NEW.code = 'gimi' AND NEW.install_path LIKE '%new' BEGIN SELECT RAISE(ABORT, 'synthetic interruption before authority'); END").execute(&pool).await.unwrap();
+        assert!(fixture
+            .core
+            .set_game_install_path(GameCode::Gimi, &fixture.new)
+            .await
+            .is_err());
+        assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+        assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+        if choose_original {
+            let other = fixture._tmp.path().join("srmi");
+            support::seed_game_install(GameCode::Srmi, &other);
+            fs::create_dir(other.join("Mods")).unwrap();
+            fixture
+                .core
+                .set_game_install_path(GameCode::Srmi, &other)
+                .await
+                .unwrap();
+            let other_mod = fixture
+                .core
+                .adopt_folder(GameCode::Srmi, &source, "Other")
+                .await
+                .unwrap();
+            fixture
+                .core
+                .set_enabled(&other_mod.id, true, &other.join("Mods"))
+                .await
+                .unwrap();
+            assert_link(&other.join("Mods/Other"), &other_mod.library_path);
+            let launch = fixture
+                .core
+                .begin_session_launch(GameCode::Srmi)
+                .await
+                .unwrap();
+            fixture.core.abandon_session_launch(&launch).await.unwrap();
+            fixture
+                .core
+                .set_enabled(&other_mod.id, false, &other.join("Mods"))
+                .await
+                .unwrap();
+            assert!(fs::symlink_metadata(other.join("Mods/Other")).is_err());
+        }
+        let reopened = Core::new(fixture.library.clone(), &fixture.db)
+            .await
+            .unwrap();
+        let third = fixture._tmp.path().join("third");
+        support::seed_game_install(GameCode::Gimi, &third);
+        let selected = if choose_original {
+            &fixture.old
+        } else {
+            &third
+        };
+        reopened
+            .set_game_install_path(GameCode::Gimi, selected)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.game_install_path(GameCode::Gimi).await.unwrap(),
+            Some(selected.clone())
+        );
+        assert!(fs::symlink_metadata(fixture.new.join("Mods/Managed")).is_err());
+        assert_link(&preexisting, &second.library_path);
+        assert_link(&selected.join("Mods/Managed"), &fixture.target);
+        assert_link(&selected.join("Mods/Second"), &second.library_path);
+        assert_eq!(
+            fs::read(second.library_path.join("second.ini")).unwrap(),
+            b"second bytes"
+        );
+        fixture.assert_unrelated();
+    }
+}
+
+#[tokio::test]
+async fn old_installation_and_missing_mod_can_disappear_during_preparation() {
+    let fixture = Fixture::new().await;
+    let source = fixture._tmp.path().join("healthy-source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("healthy.ini"), b"healthy bytes").unwrap();
+    let healthy = fixture
+        .core
+        .adopt_folder(GameCode::Gimi, &source, "Healthy")
+        .await
+        .unwrap();
+    fixture
+        .core
+        .set_enabled(&healthy.id, true, &fixture.old.join("Mods"))
+        .await
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_b BEFORE UPDATE OF install_path ON games BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END").execute(&pool).await.unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap_err();
+    // Simulate the user deleting the old *generated* installation. Remove
+    // link entries explicitly so this fixture never traverses their targets.
+    for name in ["Managed", "Healthy", "preexisting", "external"] {
+        junction::remove(&fixture.old.join("Mods").join(name)).unwrap();
+    }
+    fs::remove_dir_all(&fixture.old).unwrap();
+    fs::remove_dir_all(&fixture.target).unwrap();
+    sqlx::query("DROP TRIGGER refuse_b")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reopened = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.game_install_path(GameCode::Gimi).await.unwrap(),
+        Some(fixture.new.clone())
+    );
+    assert_link(&fixture.new.join("Mods/Healthy"), &healthy.library_path);
+    assert_eq!(
+        fs::read(healthy.library_path.join("healthy.ini")).unwrap(),
+        b"healthy bytes"
+    );
+    assert!(reopened
+        .list_mods(GameCode::Gimi)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.id == fixture.mod_id && m.enabled));
+    assert_eq!(
+        fs::read(fixture.new.join("Mods/user-folder/user.ini")).unwrap(),
+        b"user bytes"
+    );
+    assert_link(&fixture.new.join("Mods/external"), &fixture.external);
+}
+
+#[tokio::test]
+async fn distinct_mods_aliases_transfer_only_owned_links_and_retargeted_alias_is_not_written() {
+    let fixture = Fixture::new().await;
+    let old_physical = fixture._tmp.path().join("old-physical");
+    let new_physical = fixture._tmp.path().join("new-physical");
+    for (game, physical) in [(&fixture.old, &old_physical), (&fixture.new, &new_physical)] {
+        fs::rename(game.join("Mods"), physical).unwrap();
+        junction::create(&game.join("Mods"), physical).unwrap();
+    }
+    let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_b BEFORE UPDATE OF install_path ON games BEGIN SELECT RAISE(ABORT, 'before authority'); END").execute(&pool).await.unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap_err();
+    assert_link(&old_physical.join("Managed"), &fixture.target);
+    assert_link(&new_physical.join("Managed"), &fixture.target);
+    sqlx::query("DROP TRIGGER refuse_b")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let changed = fixture._tmp.path().join("changed-physical");
+    fs::create_dir(&changed).unwrap();
+    fs::write(changed.join("user.ini"), b"changed bytes").unwrap();
+    junction::remove(&fixture.new.join("Mods")).unwrap();
+    junction::create(&fixture.new.join("Mods"), &changed).unwrap();
+    assert!(fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .is_err());
+    assert_link(&old_physical.join("Managed"), &fixture.target);
+    assert!(fs::symlink_metadata(changed.join("Managed")).is_err());
+    assert_eq!(
+        fs::read(changed.join("user.ini")).unwrap(),
+        b"changed bytes"
+    );
+    assert!(fs::symlink_metadata(new_physical.join("Managed")).is_err());
+    // Restore the intended alias and explicitly retry the valid switch.
+    junction::remove(&fixture.new.join("Mods")).unwrap();
+    junction::create(&fixture.new.join("Mods"), &new_physical).unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap();
+    assert!(fs::symlink_metadata(old_physical.join("Managed")).is_err());
+    assert_link(&new_physical.join("Managed"), &fixture.target);
+    fixture.assert_unrelated();
+}
+
+#[tokio::test]
+async fn auto_detect_batch_preserves_failed_game_and_saves_later_valid_games() {
+    let fixture = Fixture::new().await;
+    fs::write(fixture.new.join("Mods/Managed"), b"user obstruction").unwrap();
+    let other = fixture._tmp.path().join("srmi");
+    support::seed_game_install(GameCode::Srmi, &other);
+    let rows = gmm_lib::commands::persist_detected_games(
+        &fixture.core,
+        vec![
+            (GameCode::Gimi, Ok(Some(fixture.new.clone()))),
+            (GameCode::Srmi, Ok(Some(other.clone()))),
+        ],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]
+        .error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("obstructed"));
+    assert!(rows[0].detected_path.is_none());
+    assert_eq!(rows[1].detected_path, Some(other.clone()));
+    assert!(rows[1].error.is_none());
+    assert_eq!(
+        fixture
+            .core
+            .game_install_path(GameCode::Srmi)
+            .await
+            .unwrap(),
+        Some(other)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .game_install_path(GameCode::Gimi)
+            .await
+            .unwrap(),
+        Some(fixture.old.clone())
+    );
+    assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+    assert_eq!(
+        fs::read(fixture.new.join("Mods/Managed")).unwrap(),
+        b"user obstruction"
+    );
+    fixture.assert_unrelated();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_authority_cleanup_is_recoverable_and_other_games_stay_available() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    let old_mods = fixture.old.join("Mods");
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await;
+    let reopened = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    let other = fixture._tmp.path().join("srmi");
+    support::seed_game_install(GameCode::Srmi, &other);
+    let other_result = reopened.set_game_install_path(GameCode::Srmi, &other).await;
+    let other_launch = reopened.begin_session_launch(GameCode::Srmi).await;
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+    assert!(other_result.is_ok());
+    reopened
+        .abandon_session_launch(&other_launch.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.game_install_path(GameCode::Gimi).await.unwrap(),
+        Some(fixture.new.clone())
+    );
+    assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+    assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+    reopened
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap();
+    assert!(fs::symlink_metadata(fixture.old.join("Mods/Managed")).is_err());
+    fixture.assert_unrelated();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn obstructed_cancellation_stays_cancellation_across_restart_and_a_can_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+    sqlx::query("CREATE TRIGGER refuse_b BEFORE UPDATE OF install_path ON games BEGIN SELECT RAISE(ABORT, 'before authority'); END").execute(&pool).await.unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await
+        .unwrap_err();
+    sqlx::query("DROP TRIGGER refuse_b")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mods = fixture.new.join("Mods");
+    fs::set_permissions(&mods, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed_cancel = fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.old)
+        .await;
+    let reopened = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    let saved = reopened.game_install_path(GameCode::Gimi).await.unwrap();
+    let launch = reopened.begin_session_launch(GameCode::Gimi).await;
+    fs::set_permissions(&mods, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        failed_cancel.is_err(),
+        "the fixture must obstruct actual removal"
+    );
+    assert_eq!(saved, Some(fixture.old.clone()));
+    reopened
+        .abandon_session_launch(&launch.unwrap())
+        .await
+        .unwrap();
+    assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+    assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+    reopened
+        .set_game_install_path(GameCode::Gimi, &fixture.old)
+        .await
+        .unwrap();
+    assert!(fs::symlink_metadata(fixture.new.join("Mods/Managed")).is_err());
+    fixture.assert_unrelated();
+}
+
+#[tokio::test]
+async fn resaving_current_path_does_not_rebuild_an_obstructed_name() {
+    let fixture = Fixture::new().await;
+    let old = fixture.old.join("Mods/Managed");
+    junction::remove(&old).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("user.ini"), b"preexisting content").unwrap();
+    fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.old)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(old.join("user.ini")).unwrap(),
+        b"preexisting content"
+    );
     fixture.assert_unrelated();
 }

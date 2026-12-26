@@ -942,6 +942,7 @@ export interface GameDetection {
   code: GameCode;
   displayName: string;
   detectedPath: string | null;
+  error?: { kind: SurfaceFailureKind; message: string };
 }
 
 export async function detectAllGames(): Promise<GameDetection[]> {
