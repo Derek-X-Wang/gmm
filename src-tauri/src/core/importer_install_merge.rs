@@ -429,7 +429,7 @@ mod tests {
         let source = staging.join("file");
         fs::write(&source, b"shipped bytes").unwrap();
         platform::publish(&source, &destination.handle, name).expect("publish new file");
-        assert!(!source.exists());
+        assert!(!super::super::entry_present(&source).unwrap());
         assert_eq!(fs::read(mods.join(name)).unwrap(), b"shipped bytes");
         fs::write(&source, b"second file").unwrap();
         platform::publish(&source, &destination.handle, name).expect_err("refuse occupied file");
@@ -441,7 +441,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::write(source.join("shipped.ini"), b"example").unwrap();
         platform::publish(&source, &destination.handle, name).expect("publish new directory");
-        assert!(!source.exists());
+        assert!(!super::super::entry_present(&source).unwrap());
         assert_eq!(
             fs::read(mods.join(name).join("shipped.ini")).unwrap(),
             b"example"
@@ -458,7 +458,7 @@ mod tests {
             fs::read(mods.join(name).join("shipped.ini")).unwrap(),
             b"example"
         );
-        assert!(!mods.join(name).join("different.ini").exists());
+        assert!(!super::super::entry_present(&mods.join(name).join("different.ini")).unwrap());
     }
 
     #[test]
