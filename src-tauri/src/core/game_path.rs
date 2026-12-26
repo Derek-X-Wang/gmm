@@ -46,6 +46,10 @@ pub struct GamePathStatus {
     pub game_path: GamePathState,
     pub model_importer: ModelImporterState,
     /// User intent, not install evidence. A pin is never a receipt.
+    /// Previous link cleanup may be outstanding independently of the
+    /// currently selected installation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deployment_cleanup_warnings: Vec<String>,
     pub pinned_version: Option<String>,
 }
 
@@ -116,6 +120,7 @@ pub(super) fn inspect(
     saved_path: Option<PathBuf>,
     record: Option<ImporterInstallRecord>,
     pinned_version: Option<String>,
+    deployment_cleanup_warnings: Vec<String>,
 ) -> GamePathStatus {
     let game_path = match saved_path.as_deref() {
         None => GamePathState::NoSavedPath,
@@ -150,6 +155,7 @@ pub(super) fn inspect(
         saved_path,
         game_path,
         model_importer,
+        deployment_cleanup_warnings,
         pinned_version,
     }
 }
