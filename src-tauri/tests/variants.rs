@@ -348,7 +348,7 @@ async fn startup_reconcile_reports_a_corrupt_variant_selection_for_the_affected_
 }
 
 #[tokio::test]
-async fn relocation_classifies_a_corrupt_variant_as_selection_repair_not_rebuild() {
+async fn relocation_refuses_corrupt_variant_before_changing_authority() {
     let tmp = TempDir::new().expect("tmp");
     let library_root = tmp.path().join("library");
     let relocated_root = tmp.path().join("relocated-gimi");
@@ -402,27 +402,41 @@ async fn relocation_classifies_a_corrupt_variant_as_selection_repair_not_rebuild
         .await
         .expect("plant foreign active Variant ID");
 
-    let report = core
+    let link = game_mods.join("Relocated Variant Mod");
+    let old_target = fs::canonicalize(&link).expect("existing deployment");
+    let error = core
         .set_library_path_for_game(GameCode::Gimi, Some(&relocated_root))
         .await
-        .expect("the Library move itself still commits");
+        .expect_err(
+            "relocation must stop before changing authority when the intended Variant is invalid",
+        );
     assert_eq!(
-        report.failed_junction_restores.len(),
-        1,
-        "relocation must retain the failed restore for the UI, got: {report:?}",
+        error.surface_failure_kind(),
+        SurfaceFailureKind::InvalidActiveVariant
     );
-    let failure = &report.failed_junction_restores[0];
-    assert_eq!(
-        failure.kind,
-        SurfaceFailureKind::InvalidActiveVariant,
-        "relocation must select Variant repair guidance instead of Rebuild junctions, got: {failure:?}",
-    );
+    let message = error.to_string();
     assert!(
-        failure.error.contains("Relocated Variant Mod")
-            && failure.error.contains("Select a valid Variant")
-            && failure.error.contains("reinstall it"),
-        "relocation must preserve both user repair routes, got: {failure:?}",
+        message.contains("Relocated Variant Mod")
+            && message.contains("Select a valid Variant")
+            && message.contains("reinstall it")
     );
+    assert_eq!(fs::canonicalize(&link).unwrap(), old_target);
+    assert!(imported.library_path.is_dir());
+    assert!(!relocated_root.exists());
+    assert!(
+        core.pending_library_move().await.unwrap().is_none(),
+        "Variant repair must remain available"
+    );
+    let valid = core.list_variants(&imported.id).await.unwrap()[0]
+        .id
+        .clone();
+    core.set_active_variant(&imported.id, Some(&valid), &game_mods)
+        .await
+        .unwrap();
+    core.set_library_path_for_game(GameCode::Gimi, Some(&relocated_root))
+        .await
+        .expect("retry after repairing selection");
+    assert!(relocated_root.join(&imported.id).is_dir());
 }
 
 #[tokio::test]

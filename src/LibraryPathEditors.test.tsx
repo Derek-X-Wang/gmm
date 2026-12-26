@@ -59,6 +59,16 @@ beforeEach(() => {
   invoke.mockImplementation(async (command: string, args: { game?: string; path: string | null }) => {
     if (command === "get_library_paths") return read();
     if (command === "set_library_root" || command === "set_library_path_for_game") return move(command, args);
+    if (command === "retry_library_move") {
+      const pending = paths.pendingMove;
+      if (!pending || (args as { token?: string }).token !== pending.token) throw new Error("Stale Library move");
+      return move(pending.game ? "set_library_path_for_game" : "set_library_root", { game: pending.game ?? undefined, path: pending.path });
+    }
+    if (command === "cancel_library_move") {
+      if (!paths.pendingMove?.canCancel || (args as { token?: string }).token !== paths.pendingMove.token) throw new Error("Stale or committed Library move");
+      paths.pendingMove = null;
+      return null;
+    }
     if (command === "get_game_path_status") return { game: args.game, savedPath: null, gamePath: { status: "noSavedPath" }, modelImporter: { status: "unverified", record: null, path: null, error: "Not checked" } };
     if (command === "audit_library") return { unreferenced: [], duplicates: [], totalBytes: 0 };
     if (command === "get_proxy_config") return { url: null, username: null, passwordSet: false };
@@ -230,7 +240,7 @@ it.each(scopes)("reports each Junction failure and invalid Variant separately on
   expect(within(invalid).getAllByRole("listitem")).toHaveLength(1);
   expect(invalid).toHaveTextContent("Saved Variant invalid C");
   expect(invalid).not.toHaveTextContent(/Junction locked/);
-  const retryable = panel.getByText(/Use “Rebuild junctions”/).parentElement!;
+  const retryable = panel.getByText(/“Retry Library move”/).parentElement!;
   expect(retryable).toHaveTextContent(/2 enabled Mods/);
   expect(within(retryable).getAllByRole("listitem")).toHaveLength(2);
   expect(retryable).toHaveTextContent("Junction locked A");
@@ -425,4 +435,65 @@ it.each(["page", "back"])("keeps the sibling audit after the Library group and o
   else await userEvent.click(screen.getByRole("button", { name: "Open Settings again" }));
   expect(screen.getByRole("region", { name: "Unreferenced Library folders and duplicate Mod records" })).toBe(audit);
   expect(within(audit).getByRole("button", { name: "Inspect" })).toBeVisible();
+});
+
+it.each(scopes)("retries the recorded move in $page even when the path is unchanged", async ({ page, region: name, label }) => {
+  const target = "D:\\Library";
+  paths.pendingMove = { game: page === "gmm" ? null : page, path: target, token: "committed-test", canCancel: false };
+  if (page === "gmm") {
+    paths.rootOverride = target;
+    paths.effectiveRoot = target;
+  } else {
+    paths.perGameOverrides[page] = target;
+    paths.perGameEffective[page] = target;
+  }
+  const originalMove = move;
+  move = async (name, args) => {
+    paths.pendingMove = null;
+    return originalMove(name, args);
+  };
+  setup(page);
+  const panel = await region(name);
+  expect(await panel.findByRole("textbox", { name: label })).toBeDisabled();
+  await userEvent.click(panel.getByRole("button", { name: "Retry Library move" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("retry_library_move", { token: "committed-test" }));
+  expect(writes()).toHaveLength(0);
+  expect(await panel.findByText("Library move completed.")).toBeVisible();
+  await waitFor(() => expect(panel.queryByRole("button", { name: "Retry Library move" })).toBeNull());
+});
+
+it("offers explicit cancellation for a prepared move whose destination is unavailable", async () => {
+  const pending = { game: null, path: "D:\\Unavailable", token: "prepared-move", canCancel: true };
+  paths.pendingMove = pending;
+  setup("gmm");
+  const panel = await region(scopes[0].region);
+  expect(await panel.findByRole("button", { name: "Cancel Library move" })).toBeEnabled();
+  expect(panel.getByText(/Copied or partial files|copied or partial files/)).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Cancel Library move" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("cancel_library_move", { token: "prepared-move" }));
+  expect(await panel.findByText(/Library move cancelled/)).toBeVisible();
+  await waitFor(() => expect(panel.getByRole("textbox", { name: "Global Library root" })).toBeEnabled());
+  expect(panel.getByRole("textbox", { name: "Global Library root" })).toHaveValue(paths.defaultRoot);
+  expect(writes()).toHaveLength(0);
+});
+
+it("keeps cancellation unavailable after the authority switch", async () => {
+  paths.pendingMove = { game: null, path: "D:\\Library", token: "already-switched", canCancel: false };
+  setup("gmm");
+  const panel = await region(scopes[0].region);
+  expect(await panel.findByRole("button", { name: "Retry Library move" })).toBeEnabled();
+  expect(panel.queryByRole("button", { name: "Cancel Library move" })).toBeNull();
+});
+
+it("a stale cancel sends only the token displayed and cannot cancel the later request", async () => {
+  paths.pendingMove = { game: "gimi", path: "D:\\Unavailable", token: "old-token", canCancel: true };
+  setup("gimi");
+  const panel = await region(scopes[1].region);
+  const cancel = await panel.findByRole("button", { name: "Cancel Library move" });
+  paths.pendingMove = { game: "gimi", path: "E:\\Later", token: "later-token", canCancel: true };
+  await userEvent.click(cancel);
+  expect(invoke).toHaveBeenCalledWith("cancel_library_move", { token: "old-token" });
+  expect(await panel.findByText("Stale or committed Library move")).toBeVisible();
+  expect(paths.pendingMove?.token).toBe("later-token");
+  expect(writes()).toHaveLength(0);
 });
