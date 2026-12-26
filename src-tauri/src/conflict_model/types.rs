@@ -123,7 +123,8 @@ pub struct Snapshot {
     pub plugin_order: OrderEvidence,
     pub files: Vec<FileProvider>,
     pub archives: Vec<Archive>,
-    /// Evidence of effective mounted archive order, early to late.
+    /// Evidence of effective mounted archive order, early to late, independent
+    /// of plugin order. Each entry needs corresponding file and archive evidence.
     pub archive_order: OrderEvidence,
     pub ordered_archives: Vec<FileProvider>,
     pub ini: IniEvidence,

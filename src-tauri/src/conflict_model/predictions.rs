@@ -394,7 +394,7 @@ pub(super) fn archives(model: &mut Model<'_>) -> Vec<FileOverlap> {
             ArchiveIndex::Names(names) => {
                 let mut seen = BTreeSet::new();
                 for path in names {
-                    let normalized = path.to_ascii_lowercase();
+                    let normalized = comparison_path(path);
                     if !normalized_path(path) || !seen.insert(normalized.clone()) {
                         model.exception(path, Reason::AmbiguousName);
                         mount_problems.insert(archive.file.clone(), Some(Reason::AmbiguousName));
@@ -435,6 +435,18 @@ pub(super) fn archives(model: &mut Model<'_>) -> Vec<FileOverlap> {
     for (rank, archive) in snapshot.ordered_archives.iter().enumerate() {
         if archive_ranks.insert(archive, rank).is_some() {
             coverage.insert(Reason::ConflictingArchiveOrder);
+        }
+        // An ordered container with no inventory can cover any resource path.
+        if !mount_problems.contains_key(archive) {
+            coverage.insert(Reason::UnknownArchiveIndex);
+            model.exception(&archive.path, Reason::UnknownArchiveIndex);
+        } else if !model
+            .files
+            .get(&archive.path)
+            .is_some_and(|providers| providers.contains(archive))
+        {
+            coverage.insert(Reason::UnknownProvider);
+            model.exception(&archive.path, Reason::UnknownProvider);
         }
     }
     if let Some(reason) = order_reason(

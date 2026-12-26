@@ -30,6 +30,12 @@ fn normalized_path(path: &str) -> bool {
     })
 }
 
+// Compare separator aliases so a malformed spelling cannot disappear from
+// an overlap. The original spelling still has to pass normalized_path.
+fn comparison_path(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
 fn plugin_name(name: &str) -> bool {
     normalized_path(name)
         && !name.contains('/')
@@ -80,9 +86,10 @@ impl<'a> Model<'a> {
             }
         }
         for file in &snapshot.files {
+            let path = comparison_path(&file.path);
             if !normalized_path(&file.path) {
                 model.exception(&file.path, Reason::AmbiguousName);
-                model.ambiguous_paths.insert(file.path.to_ascii_lowercase());
+                model.ambiguous_paths.insert(path.clone());
             }
             if model.activity(file) == Activity::Unknown {
                 model.exception(&file.path, Reason::UnknownActivity);
@@ -90,13 +97,10 @@ impl<'a> Model<'a> {
             if model.activity(file) == Activity::Inactive {
                 continue;
             }
-            let providers = model
-                .files
-                .entry(file.path.to_ascii_lowercase())
-                .or_default();
+            let providers = model.files.entry(path.clone()).or_default();
             if !providers.insert(file.clone()) {
                 model.exception(&file.path, Reason::AmbiguousName);
-                model.ambiguous_paths.insert(file.path.to_ascii_lowercase());
+                model.ambiguous_paths.insert(path);
             }
         }
         // A path that is both a file and an ancestor of another file cannot

@@ -606,3 +606,67 @@ fn name_collisions_and_unsupported_inputs_are_reported_deterministically() {
     }
     assert_eq!(report, evaluate(input));
 }
+
+#[test]
+fn ordered_archive_missing_from_inventory_leaves_archive_prediction_unknown() {
+    let mut input = with_archive(Game::SkyrimSe);
+    input.ini = IniEvidence::LooseOverridesEnabled;
+    let absent = file("one", "absent.bsa");
+    input.ordered_archives.push(absent.clone());
+    let report = evaluate(input.clone());
+    assert_file_winner(&report, "two");
+    assert_record_winner(&report, "two.esp", "two");
+    let prediction = &report.archive_overlaps[0].prediction;
+    assert_eq!(prediction.candidate, None);
+    assert_eq!(prediction.confidence, Confidence::Uncertain);
+    assert!(prediction.reasons.contains(&Reason::UnknownArchiveIndex));
+    assert!(report.exceptions.contains(&Exception {
+        subject: "absent.bsa".into(),
+        reason: Reason::UnknownArchiveIndex,
+    }));
+
+    input.archives.push(Archive {
+        file: absent,
+        mount: ArchiveMount::Ini,
+        index: ArchiveIndex::Names(vec!["textures/other.dds".into()]),
+    });
+    let report = evaluate(input);
+    let prediction = &report.archive_overlaps[0].prediction;
+    assert_eq!(prediction.candidate, None);
+    assert_eq!(prediction.confidence, Confidence::Uncertain);
+    assert!(prediction.reasons.contains(&Reason::UnknownProvider));
+}
+
+#[test]
+fn nonnormalized_separator_aliases_leave_comparable_paths_uncertain() {
+    let mut input = with_archive(Game::SkyrimSe);
+    input.ini = IniEvidence::LooseOverridesEnabled;
+    let alternate = RESOURCE.replace('/', "\\");
+    let provider = input
+        .files
+        .iter_mut()
+        .find(|provider| **provider == file("one", RESOURCE))
+        .unwrap();
+    provider.path = alternate.clone();
+    let report = evaluate(input);
+    assert_eq!(report.loose_overlaps.len(), 1, "{report:?}");
+    assert_eq!(report.loose_overlaps[0].path, RESOURCE);
+    assert_eq!(report.loose_overlaps[0].providers.len(), 2);
+    for overlap in [&report.loose_overlaps[0], &report.archive_overlaps[0]] {
+        assert_eq!(overlap.prediction.candidate, None);
+        assert_eq!(overlap.prediction.confidence, Confidence::Uncertain);
+        assert!(overlap.prediction.reasons.contains(&Reason::AmbiguousName));
+    }
+
+    let mut input = with_archive(Game::SkyrimSe);
+    input.ini = IniEvidence::LooseOverridesEnabled;
+    input.archives[0].index = ArchiveIndex::Names(vec![alternate]);
+    let report = evaluate(input);
+    assert_file_winner(&report, "two");
+    assert_eq!(report.archive_overlaps.len(), 1);
+    assert_eq!(report.archive_overlaps[0].path, RESOURCE);
+    let prediction = &report.archive_overlaps[0].prediction;
+    assert_eq!(prediction.candidate, None);
+    assert_eq!(prediction.confidence, Confidence::Uncertain);
+    assert!(prediction.reasons.contains(&Reason::AmbiguousName));
+}
