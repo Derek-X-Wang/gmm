@@ -1366,6 +1366,8 @@ pub struct GameDetection {
     /// when the game has not been ported yet (its `GameProfile`
     /// `detect` field is `None`).
     pub detected_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<CommandError>,
 }
 
 #[tauri::command]
@@ -1381,27 +1383,48 @@ pub async fn detect_all_games(core: State<'_, Core>) -> CommandResult<Vec<GameDe
         tasks.push(tokio::task::spawn_blocking(detect));
     }
 
-    let mut out = Vec::with_capacity(profiles.len());
+    let mut candidates = Vec::with_capacity(profiles.len());
     for (p, t) in profiles.into_iter().zip(tasks) {
         let detected = t.await.map_err(|error| {
             CommandError::other(format!(
                 "detect task join error for {}: {error}",
                 p.code.as_str()
             ))
-        })?;
-        if let Some(path) = detected.as_ref() {
-            // Persist eagerly so subsequent wizard steps see the
-            // path without an extra round-trip.
-            core.set_game_install_path(p.code, path)
+        });
+        candidates.push((p.code, detected));
+    }
+    Ok(persist_detected_games(&core, candidates).await)
+}
+
+/// Save detected candidates independently. An error stays on its game row so
+/// the wizard can offer manual selection while processing other games. Tests
+/// use this same batch boundary with generated candidates.
+#[doc(hidden)]
+pub async fn persist_detected_games(
+    core: &Core,
+    candidates: Vec<(GameCode, CommandResult<Option<PathBuf>>)>,
+) -> Vec<GameDetection> {
+    let mut out = Vec::with_capacity(candidates.len());
+    for (game, detected) in candidates {
+        let (detected_path, error) = match detected {
+            Ok(Some(path)) => match core
+                .set_game_install_path(game, &path)
                 .await
-                .surface(&core)
-                .await?;
-        }
+                .surface(core)
+                .await
+            {
+                Ok(()) => (Some(path), None),
+                Err(error) => (None, Some(error)),
+            },
+            Ok(None) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
         out.push(GameDetection {
-            code: p.code,
-            display_name: p.display_name,
-            detected_path: detected,
+            code: game,
+            display_name: game.profile().display_name,
+            detected_path,
+            error,
         });
     }
-    Ok(out)
+    out
 }

@@ -264,6 +264,19 @@ describe("OnboardingWizard — detection step", () => {
     expect(await screen.findByText(/C:\\Games\\Genshin/)).toBeInTheDocument();
   });
 
+  it("keeps successful games visible when one detected path could not be saved", async () => {
+    detectAllGames.mockResolvedValue([
+      { code: "gimi", displayName: "Genshin Impact", detectedPath: null, error: structuredFailure },
+      { code: "srmi", displayName: "Star Rail", detectedPath: "C:\\Games\\StarRail" },
+    ]);
+    renderWithQuery(<OnboardingWizard onDone={vi.fn()} />);
+    await advanceToStep(2);
+    expect(await screen.findByText(structuredFailure.message)).toBeInTheDocument();
+    expect(await screen.findByText("C:\\Games\\StarRail")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /browse/i })).toBeEnabled();
+    expect(continueButton()).toBeEnabled();
+  });
+
   it("still renders rows when detection returns nothing at all", async () => {
     detectAllGames.mockResolvedValue([]);
     renderWithQuery(<OnboardingWizard onDone={vi.fn()} />);

@@ -283,6 +283,7 @@ export interface GamePathStatus {
   modelImporter: ModelImporterState;
   /** User intent, independent of the install receipt and filesystem evidence. */
   pinnedVersion: string | null;
+  deploymentCleanupWarnings?: string[];
 }
 
 export async function getGamePathStatus(game: GameCode): Promise<GamePathStatus> {
@@ -958,6 +959,7 @@ export interface GameDetection {
   code: GameCode;
   displayName: string;
   detectedPath: string | null;
+  error?: { kind: SurfaceFailureKind; message: string };
 }
 
 export async function detectAllGames(): Promise<GameDetection[]> {

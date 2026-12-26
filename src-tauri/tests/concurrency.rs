@@ -5272,6 +5272,33 @@ async fn partial_junction_restore_keeps_relocated_rows_and_bytes_in_agreement() 
         .is_empty());
 }
 
+/// Opening a Core without installation-path recovery work must not queue a
+/// writer claim for every game behind an unrelated Library mutation. The
+/// ready event is emitted after Core::new, before the requested operation.
+#[tokio::test]
+async fn empty_install_path_cleanup_does_not_delay_startup_acknowledgement() {
+    let env = TestEnv::new();
+    let _core = env.core().await;
+    let pool = sqlx::SqlitePool::connect(&env.db_url)
+        .await
+        .expect("open fixture DB");
+    let writer = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("hold unrelated writer claim");
+
+    let mut opening = probe(&env).ready_before_operation().op(["migrate"]).spawn();
+    opening.wait_until_ready_before_operation();
+    opening.resume();
+    opening
+        .wait_for_outcome()
+        .expect_ok("startup with no deferred installation cleanup");
+    writer
+        .rollback()
+        .await
+        .expect("release unrelated writer claim");
+}
+
 /// Startup cleanup must not classify an intent as stranded while the delete
 /// that owns it is paused immediately before its quarantine rename.
 ///
