@@ -574,6 +574,16 @@ impl Core {
     }
 
     async fn clean_deferred_deployments(&self, game: GameCode) -> Result<()> {
+        // Startup visits every game. With no cleanup record, taking a writer
+        // claim would needlessly wait on an unrelated Library operation.
+        // This read only decides whether to attempt cleanup; the writer fence
+        // still reloads the journal and verifies ownership before any action.
+        {
+            let mut connection = self.pool.acquire().await?;
+            if deferred_records(&mut connection, game).await?.is_empty() {
+                return Ok(());
+            }
+        }
         let mut fence = self
             .begin_library_mutation(LibraryMutation::ChangeGameInstallPath)
             .await?;
