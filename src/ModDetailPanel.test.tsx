@@ -195,7 +195,7 @@ it("opens beside the live list, follows selection, closes with row focus, and re
   const first = await screen.findByRole("listitem", { name: "March Outfit" });
   const second = screen.getByRole("listitem", { name: "Other Outfit" });
   expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
-  const hint = screen.getByText("Select a Mod to show its details. Use Up and Down to move between Mods, or Enter or Space to select.");
+  const hint = screen.getByText("Select a Mod to show its details. Use Up and Down to move between Mods, Enter or Space to select, F6 to focus details, and Escape to close them.");
   expect(hint).toBeVisible();
   expect(hint).toHaveClass("muted", "small");
   expect(hint).not.toHaveClass("visually-hidden");

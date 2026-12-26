@@ -11,6 +11,7 @@
     "tauri": "tauri",
     "icons:generate": "tauri icon src-tauri/icons/source.png --output src-tauri/icons",
     "test": "vitest run",
+    "test:viewport": "node src/test/viewport/inspector.mjs",
     "test:watch": "vitest"
   },
   "dependencies": {

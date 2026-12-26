@@ -473,7 +473,7 @@ it("keeps unrelated Game controls available when the aggregate needs attention",
 });
 
 
-it("renders the approved seven main-screen slots in order with scoped notices and no configuration", async () => {
+it("renders the approved three-column Setup first hierarchy with scoped notices", async () => {
   startupFailures = [{ game: "gimi", kind: "invalidActiveVariant", error: variantError }];
   const implementation = invoke.getMockImplementation()!;
   invoke.mockImplementation(async (command, args) => {
@@ -489,19 +489,20 @@ it("renders the approved seven main-screen slots in order with scoped notices an
   const header = screen.getByRole("region", { name: "Genshin Impact header" });
   const global = screen.getByRole("region", { name: "Global status" });
   const notices = screen.getByRole("region", { name: "Game and operation notices" });
-  // Six since #352: the window bar went in #351 — its wordmark duplicated the
-  // OS title bar and both its actions are native menu items — and the
-  // per-Game status is no longer a slot in the page at all. It is window
-  // chrome now, pinned to the bottom in the `contentinfo` bar below.
-  // #428 added the per-Game preset slot last, bringing the count to seven.
+  const context = screen.getByRole("region", { name: "Selected Game" });
   expect(Array.from(main.children)).toEqual([
+    screen.getByRole("navigation", { name: "Library" }),
+    screen.getByRole("region", { name: "Games" }),
+    context,
+  ]);
+  expect(Array.from(context.children)).toEqual([
     header,
     global,
-    screen.getByRole("tablist", { name: "Game" }).parentElement!.parentElement,
     notices,
+    screen.getByRole("region", { name: "Current setup" }),
+    screen.getByRole("region", { name: "Saved presets" }),
     screen.getByRole("heading", { name: "Add Mods for Genshin Impact" }).closest("section"),
     screen.getByRole("heading", { name: "Mod updates" }).closest("section"),
-    screen.getByRole("heading", { name: "Saved presets" }).closest("section"),
   ]);
   const statusBar = screen.getByRole("contentinfo");
   const status = screen.getByRole("region", { name: "Genshin Impact status" });

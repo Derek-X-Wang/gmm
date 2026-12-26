@@ -537,3 +537,64 @@ it("clears the preset success notice and name draft when the active Game changes
   expect(within(starRailPanel).queryByRole("status")).not.toBeInTheDocument();
   expect(within(starRailPanel).getByRole("textbox", { name: "Preset name" })).toHaveValue("");
 });
+
+it("keeps delayed Game status readings and keyboard focus scoped to the selected Game", async () => {
+  paths = { gimi: "C:\\Genshin", srmi: "C:\\StarRail" };
+  const original = invoke.getMockImplementation()!;
+  let finish!: (value: unknown) => void;
+  const previous = new Promise((resolve) => { finish = resolve; });
+  invoke.mockImplementation(async (command, args?: { game: GameCode }) => {
+    if (command === "get_game_path_status" && args?.game === "gimi") return previous;
+    return original(command, args);
+  });
+  const { client } = renderCachedApp();
+  const genshin = await screen.findByRole("tab", { name: "Genshin Impact" });
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_game_path_status", { game: "gimi" }));
+  expect(screen.getByRole("contentinfo")).toHaveTextContent("Checking Game install path");
+  genshin.focus();
+  await userEvent.keyboard("{ArrowDown}");
+  const starRail = screen.getByRole("tab", { name: "Honkai: Star Rail" });
+  expect(starRail).toHaveFocus();
+  expect(starRail).toHaveAttribute("aria-selected", "true");
+  const footer = screen.getByRole("contentinfo");
+  await waitFor(() => expect(footer).toHaveTextContent("no GMM install recorded"));
+  await act(async () => {
+    finish({
+      game: "gimi", savedPath: paths.gimi, gamePath: { status: "readable" },
+      modelImporter: { status: "installed", record: { installedVersion: "8.1", origin: { state: "unknown" } } },
+    });
+    await previous;
+  });
+  await waitFor(() => expect(client.getQueryData(["gamePathStatus", "gimi"])).toBeDefined());
+  expect(footer).toHaveTextContent("SRMI");
+  expect(footer).not.toHaveTextContent(/GIMI|Genshin|8\.1|healthy/);
+  expect(starRail).toHaveFocus();
+  await userEvent.keyboard("{ArrowUp}");
+  expect(genshin).toHaveFocus();
+  await waitFor(() => expect(footer).toHaveTextContent("8.1"));
+  expect(footer).toHaveTextContent("GIMI");
+});
+
+it("keeps Launch explicit and globally gated while a previous Game's request is pending", async () => {
+  paths = { gimi: "C:\\Genshin", srmi: "C:\\StarRail" };
+  const original = invoke.getMockImplementation()!;
+  let fail!: (error: Error) => void;
+  invoke.mockImplementation(async (command, args?: { game: GameCode }) => {
+    if (command === "launch_game") return new Promise((_, reject) => { fail = reject; });
+    return original(command, args);
+  });
+  renderCachedApp();
+  const launch = await screen.findByRole("button", { name: "Launch Genshin Impact" });
+  await waitFor(() => expect(launch).toBeEnabled());
+  expect(invoke).not.toHaveBeenCalledWith("launch_game", expect.anything());
+  await userEvent.click(launch);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("launch_game", { game: "gimi" }));
+  await userEvent.click(screen.getByRole("tab", { name: "Honkai: Star Rail" }));
+  expect(screen.getByRole("button", { name: "Launch Honkai: Star Rail" })).toBeDisabled();
+  await act(async () => fail(new Error("Genshin launch failure")));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Launch Honkai: Star Rail" })).toBeEnabled());
+  expect(screen.queryByText(/Genshin launch failure/)).not.toBeInTheDocument();
+  expect(invoke.mock.calls.filter(([command]) => command === "launch_game")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("tab", { name: "Genshin Impact" }));
+  expect(await screen.findByText(/Genshin launch failure/)).toBeVisible();
+});

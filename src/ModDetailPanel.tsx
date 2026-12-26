@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getModPanelWidth, getModScreenshot, listModUpdates, setModPanelWidth, type Mod } from "./api";
 import { CommandErrorNotice } from "./CommandErrorNotice";
@@ -35,17 +35,19 @@ function ModScreenshotFigure({ mod }: { mod: Mod }) {
   );
 }
 
-export function ModDetailPanel({ id, open, mod, onClose, focusOnOpen = false }: {
+export function ModDetailPanel({ id, open, mod, onClose, focusOnOpen = false, closeButtonRef }: {
   id: string;
   open: boolean;
   mod: Mod | null;
   onClose: () => void;
   focusOnOpen?: boolean;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const ownCloseRef = useRef<HTMLButtonElement>(null);
+  const closeRef = closeButtonRef ?? ownCloseRef;
   useEffect(() => {
     if (open && focusOnOpen) closeRef.current?.focus();
-  }, [open, focusOnOpen]);
+  }, [open, focusOnOpen, closeRef]);
   const client = useQueryClient();
   const remembered = useQuery({ queryKey: widthKey, queryFn: getModPanelWidth, enabled: open });
   const [requestedWidth, setRequestedWidth] = useState<number | null>(null);
@@ -92,7 +94,14 @@ export function ModDetailPanel({ id, open, mod, onClose, focusOnOpen = false }: 
 
   return (
     <aside id={id} className="mod-detail-panel" aria-labelledby={`${id}-heading`}
-      style={{ flexBasis: `${width}px` }}>
+      style={{ flexBasis: `${width}px` }}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        commitWidth();
+        onClose();
+      }}>
       <div className="row row--between">
         <h2 id={`${id}-heading`}>{mod ? mod.name : "Mod details"}</h2>
         <button ref={closeRef} type="button" onClick={() => { commitWidth(); onClose(); }} aria-label="Close Mod details">Close</button>

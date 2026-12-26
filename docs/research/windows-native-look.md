@@ -883,7 +883,12 @@ Windows 11 silhouette centres a column at any width** (§1.1), and Fluent 2's la
 publish a maximum content width at all (Verified). A wider cap is the same mistake with a larger
 number.
 
-### 5.3 Why a two-pane layout is the wrong answer *now*
+### 5.3 Why a two-pane layout was deferred in #365
+
+The 2026-12-25 Gacha Setup first decision supersedes the navigation restriction
+in this historical research. The accepted three-column Library, Game selector
+and Game context are specified in [Main screen](../design/main-screen.md).
+The Windows metrics and native Settings guidance below continue to apply.
 
 It is the most tempting answer — a left nav pane is the most recognisably Windows 11 shape there is,
 and Microsoft's own example of the left-navigation silhouette is Settings. But it is foreclosed in
@@ -1043,7 +1048,7 @@ theme and dark.
 - **No window material.** No `transparent: true`, no Mica, no Acrylic, no `window-vibrancy`. `:root`'s
   background stays, so #326's dark status bar is untouched.
 - **No bundled font.** Segoe UI Variable is referenced by name and nothing else. No Selawik.
-- **No two-pane layout and no nav rail.** #282/#283's no-sidebar rule stands and #327 owns the panel.
+- **Navigation scope at the time of #365.** The original no-sidebar rule was superseded by the 2026-12-25 Gacha Setup first decision. #327 still owns the selected-Mod inspector.
 - **No change to the Settings dialog's geometry, sizing, inertness, focus cycle or retention.** #353's
   decisions stand; only the dialog's `border-radius` moves, 12px → 8px.
 - **No accent-colour following.** One fixed accent on Launch. Reading the user's Windows accent is a

@@ -613,6 +613,21 @@ pnpm test                     # vitest
 pnpm build
 ```
 
+The focused Mod inspector viewport regression runs the actual React main screen
+and production CSS in headless Chrome with 40 generated Mods and mocked Tauri
+IPC. It drives mouse and keyboard input via Chrome DevTools and verifies actual
+panel geometry, visibility, selection, focus return and Game switching at
+1100x760 and 900x600 CSS pixels. It uses an isolated temporary Chrome profile and
+a loopback Vite server. Run it separately with an installed Chrome:
+
+```bash
+pnpm test:viewport
+```
+
+Set `GMM_TEST_CHROME` to the Chrome executable if it is outside the default
+location. This is browser viewport coverage; Windows native window and DPI
+evidence are collected separately.
+
 CI scripts (PowerShell 7, PSScriptAnalyzer 1.25.0, ShellCheck, and
 actionlint 1.7.12):
 

@@ -362,11 +362,10 @@ function MainApp({
         onBack={closeSettings}
       />
       <main className="app" data-main-screen tabIndex={-1} inert={behind} aria-hidden={behind || undefined}>
-        {hasActiveGame ? <GameHeader displayName={active.displayName} action={launchSurface.action} /> : null}
-        <GlobalHeaderLine>
-          <AttentionView />
-          {sessionSurface.context}
-        </GlobalHeaderLine>
+        <nav className="library-navigation" aria-label="Library">
+          <h2>Library</h2>
+          <div aria-current="page" className="library-navigation__selected">Gacha</div>
+        </nav>
         <GameTabs
           games={installed.map((game) => unverifiedPaths.has(game.code)
             ? { ...game, displayName: `${game.displayName} (path unverified)` }
@@ -375,40 +374,51 @@ function MainApp({
           pending={pathsPending}
           pathsUnavailable={pathErrors.length > 0}
           active={activeGame}
-          onChange={setActiveGame}
+          onChange={(game) => {
+            setActiveGame(game);
+            if (window.scrollY !== 0) window.scrollTo(0, 0);
+          }}
           onAddGame={(game) => openSettings(game, "add")}
         />
-        <div className="main-screen__notices" role="region" aria-label="Game and operation notices">
-          {skipped ? (
-            <section className="card finish-setup-banner" role="status">
-              <div>
-                <strong>Setup isn't finished yet.</strong>
-                <span className="muted small">
-                  {" "}You skipped one or more steps. Resume any time.
-                </span>
-              </div>
-              <button onClick={onResumeWizard}>Resume setup</button>
-            </section>
-          ) : null}
-          <StartupReconcileNotice games={list} />
-          {sessionSurface.notices}
-          {hasActiveGame ? launchSurface.notice : null}
-          {hasActiveGame ? <GameRecoveryNotice game={activeGame} displayName={active.displayName}
-            onSettings={() => openSettings(activeGame)} /> : null}
-          {pathErrors.length > 0 ? (
-            <OperationFailureNotice
-              heading="GMM could not read some game install paths."
-              detail="Use a game tab or Add game to check the affected paths in Settings."
-              errors={pathErrors}
-            />
-          ) : null}
-        </div>
-        {hasActiveGame ? <>
-          <ModList game={activeGame} displayName={active.displayName} />
-          {/* Sibling keys must differ: a shared key left the old Game's panel mounted. */}
-          <ModUpdatesPanel key={`mod-updates-${activeGame}`} game={activeGame} mods={mods.data ?? []} batches={modUpdateBatches} />
-          <GamePresets key={`presets-${activeGame}`} game={activeGame} />
-        </> : null}
+        <section className="game-context" aria-label="Selected Game">
+          {hasActiveGame ? <GameHeader displayName={active.displayName} action={launchSurface.action} /> : null}
+          <GlobalHeaderLine>
+            <AttentionView />
+            {sessionSurface.context}
+          </GlobalHeaderLine>
+          <div className="main-screen__notices" role="region" aria-label="Game and operation notices">
+            {skipped ? (
+              <section className="card finish-setup-banner" role="status">
+                <div>
+                  <strong>Setup isn't finished yet.</strong>
+                  <span className="muted small">
+                    {" "}You skipped one or more steps. Resume any time.
+                  </span>
+                </div>
+                <button onClick={onResumeWizard}>Resume setup</button>
+              </section>
+            ) : null}
+            <StartupReconcileNotice games={list} />
+            {sessionSurface.notices}
+            {hasActiveGame ? launchSurface.notice : null}
+            {hasActiveGame ? <GameRecoveryNotice game={activeGame} displayName={active.displayName}
+              onSettings={() => openSettings(activeGame)} /> : null}
+            {pathErrors.length > 0 ? (
+              <OperationFailureNotice
+                heading="GMM could not read some game install paths."
+                detail="Use a game tab or Add game to check the affected paths in Settings."
+                errors={pathErrors}
+              />
+            ) : null}
+          </div>
+          {hasActiveGame ? <>
+            <CurrentSetup mods={readEvidence(mods)} />
+            <GamePresets key={`presets-${activeGame}`} game={activeGame} />
+            <ModList game={activeGame} displayName={active.displayName} />
+            {/* Sibling keys must differ: a shared key left the old Game's panel mounted. */}
+            <ModUpdatesPanel key={`mod-updates-${activeGame}`} game={activeGame} mods={mods.data ?? []} batches={modUpdateBatches} />
+          </> : null}
+        </section>
       </main>
       {/*
         The per-Game status is window chrome, not a slot in the page, so it is
@@ -431,6 +441,7 @@ function MainApp({
         <footer className="status-bar" inert={behind} aria-hidden={behind || undefined}>
           {hasActiveGame ? (
             <GameStatusStrip
+              key={activeGame}
               game={activeGame}
               displayName={active.displayName}
               savedPath={activePath.data ?? null}
@@ -766,6 +777,19 @@ function useSessionPresentation({ games, staleSession, onDismiss }: {
   };
 }
 
+function CurrentSetup({ mods }: { mods: Evidence<Mod[]> }) {
+  const current = evidenceValue(mods);
+  const uncertain = current?.filter((mod) => mod.enabledTransitionRecovery || mod.reinstallRecovery).length ?? 0;
+  return <section className="card current-setup" aria-label="Current setup">
+    <h2>Current setup</h2>
+    {mods.kind === "fresh" && current ? <>
+      <p>{current.filter((mod) => mod.enabled).length} Mods marked enabled · {current.length} Mods in Library</p>
+      {uncertain > 0 && <p className="muted small">{uncertain} Mods have recovery warnings and their deployment may be uncertain. Review the Mod warnings below.</p>}
+      <p className="muted small">Changes to Mods define this setup. Apply a saved preset explicitly to replace it.</p>
+    </> : <p className="muted small">{mods.kind === "pending" ? "Reading current setup…" : "Current setup unknown. Review the Library reading below."}</p>}
+  </section>;
+}
+
 /** Per-game Launch button. Available only after a verified inactive session check. */
 function useLaunchGame({
   game,
@@ -790,7 +814,7 @@ function useLaunchGame({
   });
 
   const launch = useMutation({
-    mutationFn: () => launchGame(game),
+    mutationFn: (target: ApiGameCode) => launchGame(target),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["session"] });
       queryClient.invalidateQueries({ queryKey: ["interruptedSessionLaunches"] });
@@ -803,17 +827,18 @@ function useLaunchGame({
     },
   });
 
-  const partitioned = launch.isError
+  const ownLaunch = launch.variables === game;
+  const partitioned = ownLaunch && launch.isError
     ? partitionLaunchError(launch.error, guidance.data?.sentinel ?? "AV-PATTERN: ")
     : null;
 
   return {
     action: <button
       className="game-header__launch"
-      onClick={() => launch.mutate()}
+      onClick={() => launch.mutate(game)}
       disabled={sessionBlocked || launch.isPending}
     >
-      {session.isSuccess && session.data ? "Game running…" : launch.isPending ? "Launching…" : `Launch ${displayName}`}
+      {session.isSuccess && session.data ? "Game running…" : ownLaunch && launch.isPending ? "Launching…" : `Launch ${displayName}`}
     </button>,
     notice: <>
       <SessionCheckNotice check={check} />
