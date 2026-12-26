@@ -335,7 +335,16 @@ async fn collision_appearing_after_backup_starts_preserves_user_bytes_on_retry()
         .await
         .unwrap();
     fixture.assert_old_importer();
-    fixture.assert_refused_before_mutation("README.txt").await;
+    // Failed publication leaves staging intact. A retry is still refused
+    // before changing any live importer bytes or the conflicting user file.
+    let retry = fixture
+        .install()
+        .await
+        .expect_err("still occupied")
+        .to_string();
+    assert!(retry.contains("README.txt") && retry.contains("move or rename"));
+    fixture.assert_old_importer();
+    assert_eq!(fs::read(&readme).unwrap(), b"late user bytes");
     let saved = fixture.game.join("saved-notes.txt");
     fs::rename(&readme, &saved).unwrap();
     fixture.install().await.unwrap();
@@ -475,4 +484,323 @@ async fn archive_cannot_replace_the_install_staging_root() {
         b"existing staging bytes"
     );
     assert!(!staging.join("new.ini").exists());
+}
+
+#[tokio::test]
+async fn repeated_normal_installs_of_all_recorded_layouts_keep_live_optional_readmes() {
+    #[derive(serde::Deserialize)]
+    struct Layout {
+        game: String,
+        entries: Vec<String>,
+    }
+    let layouts: Vec<Layout> =
+        serde_json::from_str(include_str!("fixtures/importer_package_layouts.json")).unwrap();
+    assert_eq!(layouts.len(), 6);
+    for layout in layouts {
+        let game_code: GameCode = layout.game.parse().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let core = Core::new(
+            tmp.path().join("library"),
+            &format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display()),
+        )
+        .await
+        .unwrap();
+        let game = tmp.path().join("games/title/game");
+        core.set_game_install_path(game_code, support::seed_game_install(game_code, &game))
+            .await
+            .unwrap();
+        let readme = game.join("README.md");
+        let has_readme = layout.entries.iter().any(|name| name == "README.md");
+        assert_eq!(
+            has_readme,
+            matches!(game_code, GameCode::Wwmi | GameCode::Efmi)
+        );
+        let archive = tmp.path().join("package.zip");
+        for version in 1..=3 {
+            let mut writer = ZipWriter::new(File::create(&archive).unwrap());
+            let options = SimpleFileOptions::default();
+            for entry in &layout.entries {
+                if entry.ends_with('/') {
+                    writer.add_directory(entry, options).unwrap();
+                } else {
+                    writer.start_file(entry, options).unwrap();
+                    writer
+                        .write_all(format!("; synthetic version {version}\n").as_bytes())
+                        .unwrap();
+                }
+            }
+            writer.finish().unwrap();
+            let report = core
+                .install_importer_from_local_zip(game_code, &archive, "gmm.exe")
+                .await
+                .unwrap_or_else(|e| panic!("{} version {version}: {e}", layout.game));
+            assert_eq!(report.backup_dir.is_some(), version > 1);
+            let config = fs::read_to_string(game.join("d3dx.ini")).unwrap();
+            assert!(
+                config.contains(&format!("synthetic version {version}"))
+                    && config.contains("loader = gmm.exe")
+            );
+            if has_readme {
+                if version <= 2 {
+                    assert_eq!(fs::read(&readme).unwrap(), b"; synthetic version 1\n");
+                    if version == 2 {
+                        fs::write(&readme, b"custom user notes").unwrap();
+                    }
+                } else {
+                    assert_eq!(fs::read(&readme).unwrap(), b"custom user notes");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn readme_md_directory_is_not_an_optional_document() {
+    let fixture = Fixture::new().await;
+    fs::create_dir(fixture.game.join("README.md")).unwrap();
+    fs::write(fixture.game.join("README.md/user.ini"), b"user data").unwrap();
+    build_importer_zip(
+        &fixture.archive,
+        "",
+        &[("README.md/package.ini", b"package data")],
+    );
+    fixture.assert_refused_before_mutation("README.md").await;
+    assert_eq!(
+        fs::read(fixture.game.join("README.md/user.ini")).unwrap(),
+        b"user data"
+    );
+}
+
+#[tokio::test]
+async fn late_managed_file_and_directory_preserve_the_backup_and_require_recovery() {
+    for (name, old_path, old_data) in [
+        ("d3dx.ini", "d3dx.ini", b"old importer".as_slice()),
+        ("Core", "Core/old.ini", b"old core".as_slice()),
+    ] {
+        let mut fixture = Fixture::new().await;
+        let late = fixture.game.join(name);
+        let path = late.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        fixture.core = fixture.core.with_crash_hook(Arc::new(move |point| {
+            if point == importer::BACKUP_AFTER_ENTRY_TEST_SEAM
+                && !path.exists()
+                && !hook_fired.swap(true, Ordering::SeqCst)
+            {
+                if name == "Core" {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("user.ini"), b"late user directory").unwrap();
+                } else {
+                    fs::write(&path, b"late user file").unwrap();
+                }
+            }
+        }));
+        build_importer_zip(&fixture.archive, "", &[]);
+        let error = fixture
+            .install()
+            .await
+            .expect_err("late managed conflict")
+            .to_string();
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(
+            error.contains(name)
+                && error.contains("move or rename")
+                && error.contains("complete Model Importer recovery"),
+            "{error}"
+        );
+        let recovery = fixture
+            .core
+            .importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .unwrap()
+            .unwrap();
+        let backup = recovery.backup_path;
+        assert_eq!(fs::read(backup.join(old_path)).unwrap(), old_data);
+        let late_bytes = || {
+            if name == "Core" {
+                fs::read(late.join("user.ini")).unwrap()
+            } else {
+                fs::read(&late).unwrap()
+            }
+        };
+        let expected = if name == "Core" {
+            b"late user directory".as_slice()
+        } else {
+            b"late user file".as_slice()
+        };
+        assert_eq!(late_bytes(), expected);
+        let blocked = fixture
+            .core
+            .retry_importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .expect_err("recovery must not replace late contents");
+        assert!(
+            blocked
+                .to_string()
+                .contains("differs from its recorded backup"),
+            "{blocked}"
+        );
+        assert_eq!(late_bytes(), expected);
+        assert_eq!(fs::read(backup.join(old_path)).unwrap(), old_data);
+        let saved = fixture.game.join(format!("preserved-{name}"));
+        fs::rename(&late, &saved).unwrap();
+        let arrived_again = Arc::new(AtomicBool::new(false));
+        let hook_arrival = Arc::clone(&arrived_again);
+        let path = late.clone();
+        fixture.core = fixture.core.with_crash_hook(Arc::new(move |point| {
+            if point == importer::RECOVERY_BEFORE_RESTORE_PUBLISH_TEST_SEAM
+                && !hook_arrival.swap(true, Ordering::SeqCst)
+            {
+                if name == "Core" {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("user.ini"), b"second late arrival").unwrap();
+                } else {
+                    fs::write(&path, b"second late arrival").unwrap();
+                }
+            }
+        }));
+        let blocked = fixture
+            .core
+            .retry_importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .expect_err("restore publication must refuse the new arrival");
+        assert!(arrived_again.load(Ordering::SeqCst));
+        assert!(blocked.to_string().contains("during recovery"), "{blocked}");
+        assert_eq!(late_bytes(), b"second late arrival");
+        assert_eq!(fs::read(backup.join(old_path)).unwrap(), old_data);
+        let saved_again = fixture.game.join(format!("preserved-second-{name}"));
+        fs::rename(&late, &saved_again).unwrap();
+        fixture
+            .core
+            .retry_importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .unwrap();
+        assert_eq!(
+            if name == "Core" {
+                fs::read(saved_again.join("user.ini")).unwrap()
+            } else {
+                fs::read(saved_again).unwrap()
+            },
+            b"second late arrival"
+        );
+        fixture.assert_old_importer();
+        assert_eq!(
+            if name == "Core" {
+                fs::read(saved.join("user.ini")).unwrap()
+            } else {
+                fs::read(saved).unwrap()
+            },
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_mods_file_and_link_are_preserved_during_normal_install() {
+    for directory_link in [false, true] {
+        let mut fixture = Fixture::new().await;
+        let mods = fixture.game.join("Mods");
+        fs::create_dir(&mods).unwrap();
+        let outside = fixture.tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("user.ini"), b"outside bytes").unwrap();
+        let late = mods.join("Example");
+        let late_for_hook = late.clone();
+        let outside_for_hook = outside.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        fixture.core = fixture.core.with_crash_hook(Arc::new(move |point| {
+            if point == importer::MODS_BEFORE_PUBLISH_TEST_SEAM
+                && !hook_fired.swap(true, Ordering::SeqCst)
+            {
+                if directory_link {
+                    junction::create(&late_for_hook, &outside_for_hook).unwrap();
+                } else {
+                    fs::write(&late_for_hook, b"late mod file").unwrap();
+                }
+            }
+        }));
+        let archive_name = if directory_link {
+            "Mods/Example/user.ini"
+        } else {
+            "Mods/Example"
+        };
+        build_importer_zip(&fixture.archive, "", &[(archive_name, b"package bytes")]);
+        let err = fixture
+            .install()
+            .await
+            .expect_err("late Mods conflict")
+            .to_string();
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(
+            err.contains("Example") && err.contains("move or rename"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(outside.join("user.ini")).unwrap(),
+            b"outside bytes"
+        );
+        assert!(fixture
+            .core
+            .importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .unwrap()
+            .is_some());
+        if directory_link {
+            assert!(fs::symlink_metadata(&late)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(late.join("user.ini")).unwrap(), b"outside bytes");
+            junction::remove(&late).unwrap(); // Remove only the test-created link during fixture cleanup.
+        } else {
+            assert_eq!(fs::read(&late).unwrap(), b"late mod file");
+        }
+    }
+}
+
+#[tokio::test]
+async fn newly_inserted_mods_parent_link_is_not_followed() {
+    let mut fixture = Fixture::new().await;
+    let nested = fixture.game.join("Mods/Example");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("old.ini"), b"old mod").unwrap();
+    let saved = fixture.game.join("Mods/saved-original");
+    let outside = fixture.tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let (nested_for_hook, saved_for_hook, outside_for_hook) =
+        (nested.clone(), saved.clone(), outside.clone());
+    let fired = Arc::new(AtomicBool::new(false));
+    let hook_fired = Arc::clone(&fired);
+    fixture.core = fixture.core.with_crash_hook(Arc::new(move |point| {
+        if point == importer::MODS_BEFORE_DESCEND_TEST_SEAM
+            && !hook_fired.swap(true, Ordering::SeqCst)
+        {
+            fs::rename(&nested_for_hook, &saved_for_hook).unwrap();
+            junction::create(&nested_for_hook, &outside_for_hook).unwrap();
+        }
+    }));
+    build_importer_zip(
+        &fixture.archive,
+        "",
+        &[("Mods/Example/new.ini", b"package bytes")],
+    );
+    fixture
+        .install()
+        .await
+        .expect_err("the new parent link must not be followed");
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(fs::symlink_metadata(&nested)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!outside.join("new.ini").exists());
+    assert_eq!(fs::read(saved.join("old.ini")).unwrap(), b"old mod");
+    assert!(fixture
+        .core
+        .importer_evacuation_recovery(GameCode::Gimi)
+        .await
+        .unwrap()
+        .is_some());
+    junction::remove(&nested).unwrap(); // Only the generated fixture link.
 }

@@ -11,13 +11,13 @@
 //!
 //! 1. Stage extraction into a temp directory inside `<Game>/.gmm-staging`.
 //!    Failures during extraction never touch the user's game folder.
-//! 2. Move any pre-existing importer files into a timestamped backup
-//!    under `<backups_root>/<game>/<timestamp>/` *before* the swap.
-//! 3. Atomically swap the staged files into the game directory. If any
-//!    step from this point on fails, [`rollback_to`] restores the
-//!    backed-up files byte-for-byte.
-//! 4. Rewrite `d3dx.ini`'s `loader:` line to `gmm.exe` (GMM is the
-//!    loader process per ADR 0001).
+//! 2. Rewrite the staged `d3dx.ini`'s `loader:` line to `gmm.exe`
+//!    before publication (GMM is the loader process per ADR 0001).
+//! 3. Evacuate pre-existing managed entries into a timestamped backup
+//!    under `<backups_root>/<game>/<timestamp>/` with a durable witness.
+//! 4. Publish staged files without replacement. If publication fails,
+//!    the durable evacuation witness retains the backup and recovery
+//!    refuses to overwrite any ambiguous live entry.
 //!
 //! Network fetch + checksum verification live in this module too; the
 //! orchestrator accepts a local ZIP path so integration tests can
@@ -37,6 +37,10 @@ use super::error::{Error, Result};
 use super::filesystem::{metadata_if_exists, symlink_metadata_if_exists};
 use super::library_identity::IdentifiedDirectory;
 use super::zip_import;
+
+#[path = "importer_install_merge.rs"]
+mod install_merge;
+use install_merge::merge_staged_mods;
 
 /// Root-level filenames the backup-and-restore path must move out of
 /// the way before an install, and put back on a rollback.
@@ -88,6 +92,13 @@ pub const DEFAULT_LOADER_EXE: &str = "gmm.exe";
 #[doc(hidden)]
 pub const BACKUP_AFTER_ENTRY_TEST_SEAM: &str = "importer_backup.after_entry";
 
+/// Pause-only seam after a Mods destination was checked and before publication.
+#[doc(hidden)]
+pub const MODS_BEFORE_PUBLISH_TEST_SEAM: &str = "importer_install.mods_before_publish";
+/// Pause-only seam before opening an existing nested Mods directory.
+#[doc(hidden)]
+pub const MODS_BEFORE_DESCEND_TEST_SEAM: &str = "importer_install.mods_before_descend";
+
 #[doc(hidden)]
 pub const ROLLBACK_BEFORE_SNAPSHOT_COMMIT_TEST_SEAM: &str =
     "importer_rollback.before_snapshot_commit";
@@ -100,6 +111,11 @@ pub const ROLLBACK_AFTER_APPLY_ENTRY_TEST_SEAM: &str = "importer_rollback.after_
 #[doc(hidden)]
 pub const RECOVERY_BETWEEN_ENTRY_SNAPSHOTS_TEST_SEAM: &str =
     "importer_evacuation.between_entry_snapshots";
+
+/// Pause-only seam after a restore copy is complete, before publication.
+#[doc(hidden)]
+pub const RECOVERY_BEFORE_RESTORE_PUBLISH_TEST_SEAM: &str =
+    "importer_evacuation.before_restore_publish";
 
 /// Outcome of a single install attempt. Travels through tracing
 /// (NEW-LOG) and back to the UI for the success toast.
@@ -446,11 +462,19 @@ fn covered_install_root(game_dir: &Path, name: &OsStr) -> Result<bool> {
     Ok(matching_entries == 1)
 }
 
+// WWMI and EFMI's recorded supported layouts ship this optional root
+// Markdown file. It is outside the required importer configuration. Keep any
+// existing entry, regardless of who originally created it. A directory named
+// README.md is not an optional document.
+fn is_optional_document(name: &OsStr, is_file: bool) -> bool {
+    is_file && name.eq_ignore_ascii_case("README.md")
+}
+
 fn check_install_root_conflicts<'a>(
     game_dir: &Path,
-    roots: impl IntoIterator<Item = &'a OsStr>,
+    roots: impl IntoIterator<Item = (&'a OsStr, bool)>,
 ) -> Result<()> {
-    for name in roots {
+    for (name, is_file) in roots {
         let destination = game_dir.join(name);
         if name.eq_ignore_ascii_case(".gmm-staging") {
             return Err(Error::Importer(format!(
@@ -467,6 +491,9 @@ fn check_install_root_conflicts<'a>(
             .iter()
             .any(|dir| name.eq_ignore_ascii_case(dir))
         {
+            continue;
+        }
+        if is_optional_document(name, is_file) {
             continue;
         }
         if entry_present(&destination)? && !covered_install_root(game_dir, name)? {
@@ -626,9 +653,13 @@ where
     //    destroyed working setup that `rollback_to` can only repair if
     //    the user realises what happened (#113).
     let entries = validated_importer_entries(zip_path)?;
-    let roots: BTreeSet<&OsStr> = entries
+    let roots: BTreeSet<(&OsStr, bool)> = entries
         .iter()
-        .filter_map(|entry| entry.path.components().next().map(|part| part.as_os_str()))
+        .filter_map(|entry| {
+            let mut components = entry.path.components();
+            let name = components.next()?.as_os_str();
+            Some((name, !entry.is_dir && components.next().is_none()))
+        })
         .collect();
     check_install_root_conflicts(game_dir, roots)?;
 
@@ -660,16 +691,19 @@ where
     let staged_roots = fs::read_dir(&staging)
         .and_then(|entries| {
             entries
-                .map(|entry| entry.map(|e| e.file_name()))
+                .map(|entry| entry.and_then(|e| Ok((e.file_name(), e.file_type()?.is_file()))))
                 .collect::<std::io::Result<Vec<_>>>()
         })
         .map_err(|source| Error::Io {
             path: staging.clone(),
             source,
         })?;
-    if let Err(error) =
-        check_install_root_conflicts(game_dir, staged_roots.iter().map(OsString::as_os_str))
-    {
+    if let Err(error) = check_install_root_conflicts(
+        game_dir,
+        staged_roots
+            .iter()
+            .map(|(name, is_file)| (name.as_os_str(), *is_file)),
+    ) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -704,43 +738,35 @@ pub(super) fn execute_prepared_importer_install(
         sha256,
     } = prepared;
     let backup_dir = backup.as_ref().map(|backup| backup.destination.clone());
+
+    // Rewrite the package's own staged file before it reaches the live tree.
+    // A later arrival at the live name must never become our rewrite target.
+    let staged_ini = find_d3dx_ini(&staging)?;
+    rewrite_d3dx_loader(&staged_ini, loader_exe)?;
+    let rewrote_files = vec![game_dir.join(staged_ini.file_name().expect("staged ini name"))];
+
     if let Some(backup) = backup.as_ref() {
         execute_backup_plan(backup, &game_dir, crash_hook)?;
     }
 
-    // 3. Swap staged files into the game directory. From this point
-    //    on, any failure triggers a rollback.
-    if let Err(e) = swap_in(&staging, &game_dir) {
-        if let Some(bdir) = backup_dir.as_ref() {
-            let _ = rollback_to(bdir, &game_dir);
+    // The durable evacuation witness remains authoritative on every failure.
+    // Do not call rollback_to: it cannot distinguish an installed file from
+    // a newly arrived user file. Recovery restores only vacant names, and
+    // preserves both copies when their ownership is ambiguous.
+    let publication = preflight_staged_swap(&staging, &game_dir)
+        .and_then(|()| swap_in(&staging, &game_dir, crash_hook));
+    if let Err(error) = publication {
+        if backup_dir.is_some() {
+            return Err(Error::Importer(format!(
+                "{error}. The previous Model Importer is retained in its backup; complete Model Importer recovery before retrying the install. Move or rename any conflicting live entry named by recovery, then retry recovery."
+            )));
         }
-        // Best-effort cleanup of the staging dir before surfacing the
-        // failure.
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
+        return Err(error);
     }
     fs::remove_dir_all(&staging).map_err(|source| Error::Io {
         path: staging,
         source,
     })?;
-
-    // 4. Rewrite d3dx.ini's loader line. Step 0 established that the
-    //    archive carries one, so a miss here is a failed install, never a
-    //    step to skip.
-    let mut rewrote_files = Vec::new();
-    let rewrite = find_d3dx_ini(&game_dir).and_then(|d3dx| {
-        rewrite_d3dx_loader(&d3dx, loader_exe)?;
-        Ok(d3dx)
-    });
-    match rewrite {
-        Ok(d3dx) => rewrote_files.push(d3dx),
-        Err(e) => {
-            if let Some(bdir) = backup_dir.as_ref() {
-                let _ = rollback_to(bdir, &game_dir);
-            }
-            return Err(e);
-        }
-    }
 
     Ok(InstallReport {
         backup_dir,
@@ -903,7 +929,10 @@ pub(super) fn is_importer_backup_entry(name: &str) -> bool {
 }
 
 fn restore_copy_staging_path(game_dir: &Path, entry: &str) -> PathBuf {
-    game_dir.join(format!(".gmm-restore-{entry}"))
+    // Recovery may have failed midway through a prior attempt. A fresh
+    // create-only name avoids having to delete an unverified occupant of
+    // that attempt's scratch path before restoring the recorded bytes.
+    game_dir.join(format!(".gmm-restore-{entry}-{}", Ulid::new()))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,7 +1036,13 @@ pub(super) fn recover_evacuated_importer(
     entries: &[String],
     crash_hook: Option<&super::CrashHook>,
 ) -> Result<()> {
-    recover_evacuated_importer_with(game_dir, backup_dir, entries, crash_hook, copy_any)
+    recover_evacuated_importer_with(
+        game_dir,
+        backup_dir,
+        entries,
+        crash_hook,
+        copy_rollback_exact,
+    )
 }
 
 fn recover_evacuated_importer_with(
@@ -1022,7 +1057,6 @@ fn recover_evacuated_importer_with(
         let source = game_dir.join(name);
         let backup = backup_dir.join(name);
         let backup_copy = backup_copy_staging_path(backup_dir, name);
-        let restore_copy = restore_copy_staging_path(game_dir, name);
         let source_present =
             symlink_metadata_if_exists(&source).map_err(|source_error| Error::Io {
                 path: source.clone(),
@@ -1043,18 +1077,9 @@ fn recover_evacuated_importer_with(
                 let backup_snapshot = importer_entry_content_snapshot(&backup)?;
                 if source_snapshot != backup_snapshot {
                     return Err(Error::Importer(format!(
-                        "the live importer entry {} differs from its recorded backup; GMM preserved both because it cannot safely choose which one is authoritative",
+                        "the live importer entry {} differs from its recorded backup; GMM preserved both because it cannot safely choose which one is authoritative; move or rename the live entry before retrying recovery",
                         source.display(),
                     )));
-                }
-                if symlink_metadata_if_exists(&restore_copy)
-                    .map_err(|source_error| Error::Io {
-                        path: restore_copy.clone(),
-                        source: source_error,
-                    })?
-                    .is_some()
-                {
-                    remove_any(&restore_copy)?;
                 }
                 // Comparison on a live directory tree is never a safe delete
                 // authorization. The durable witness may retire because both
@@ -1064,20 +1089,23 @@ fn recover_evacuated_importer_with(
                 retained_backup_entry = true;
                 continue;
             }
-            if symlink_metadata_if_exists(&restore_copy)
-                .map_err(|source_error| Error::Io {
+            let restore_copy = restore_copy_staging_path(game_dir, name);
+            copy_entry(&backup, &restore_copy)?;
+            if let Some(hook) = crash_hook {
+                hook(RECOVERY_BEFORE_RESTORE_PUBLISH_TEST_SEAM);
+            }
+            if let Err(source_error) = rename_install_entry(&restore_copy, &source) {
+                if entry_present(&source)? {
+                    return Err(Error::Importer(format!(
+                        "a new entry appeared at {} during recovery; GMM preserved both the live entry and its backup, and left the staged restore at {}. Move or rename the live entry and retry recovery",
+                        source.display(), restore_copy.display()
+                    )));
+                }
+                return Err(Error::Io {
                     path: restore_copy.clone(),
                     source: source_error,
-                })?
-                .is_some()
-            {
-                remove_any(&restore_copy)?;
+                });
             }
-            copy_entry(&backup, &restore_copy)?;
-            fs::rename(&restore_copy, &source).map_err(|source_error| Error::Io {
-                path: restore_copy.clone(),
-                source: source_error,
-            })?;
             // The game now has a complete restored copy. Retaining the backup
             // until this point makes any earlier failure safely retryable.
             remove_any(&backup)?;
@@ -1104,15 +1132,6 @@ fn recover_evacuated_importer_with(
                 source.display(),
             )));
         }
-        if symlink_metadata_if_exists(&restore_copy)
-            .map_err(|source_error| Error::Io {
-                path: restore_copy.clone(),
-                source: source_error,
-            })?
-            .is_some()
-        {
-            remove_any(&restore_copy)?;
-        }
     }
 
     if retained_backup_entry {
@@ -1125,14 +1144,47 @@ fn recover_evacuated_importer_with(
 /// Swap files staged in `staging` into `game_dir`. The managed entries
 /// are already in the backup folder, so every non-merge destination must
 /// be vacant. A new collision after evacuation is also an install failure.
-fn swap_in(staging: &Path, game_dir: &Path) -> Result<()> {
-    swap_in_with_destination_probe(staging, game_dir, symlink_metadata_if_exists)
+fn preflight_staged_swap(staging: &Path, game_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(staging).map_err(|source| Error::Io {
+        path: staging.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: staging.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let is_file = entry
+            .file_type()
+            .map_err(|source| Error::Io {
+                path: entry.path(),
+                source,
+            })?
+            .is_file();
+        if USER_OWNED_DIRS
+            .iter()
+            .any(|dir| name.eq_ignore_ascii_case(dir))
+            || is_optional_document(&name, is_file)
+        {
+            continue;
+        }
+        let destination = game_dir.join(name);
+        if entry_present(&destination)? {
+            return Err(install_root_conflict(&destination));
+        }
+    }
+    Ok(())
+}
+
+fn swap_in(staging: &Path, game_dir: &Path, crash_hook: Option<&super::CrashHook>) -> Result<()> {
+    swap_in_with_destination_probe(staging, game_dir, symlink_metadata_if_exists, crash_hook)
 }
 
 fn swap_in_with_destination_probe<F>(
     staging: &Path,
     game_dir: &Path,
     mut destination_probe: F,
+    crash_hook: Option<&super::CrashHook>,
 ) -> Result<()>
 where
     F: FnMut(&Path) -> std::io::Result<Option<fs::Metadata>>,
@@ -1160,13 +1212,28 @@ where
             path: to.clone(),
             source,
         })?;
-        if is_user_owned && destination_present.is_some() {
-            merge_into(&from, &to)?;
-            remove_any(&from)?;
-            continue;
-        }
-
-        if destination_present.is_some() {
+        let is_file = entry
+            .file_type()
+            .map_err(|source| Error::Io {
+                path: from.clone(),
+                source,
+            })?
+            .is_file();
+        let is_document = is_optional_document(&name, is_file);
+        if let Some(destination) = destination_present {
+            if is_user_owned {
+                if destination.is_dir()
+                    && !super::library_audit::is_link_or_reparse_point(&destination)
+                {
+                    merge_staged_mods(&from, game_dir, &name, crash_hook)?;
+                }
+                // Existing files and links at Mods belong to the user too.
+                continue;
+            }
+            if is_document {
+                tracing::info!(path = %to.display(), "preserved existing optional importer README");
+                continue;
+            }
             return Err(install_root_conflict(&to));
         }
         // Staging is on the game volume. Publish without replacement so a
@@ -1174,6 +1241,10 @@ where
         // by rename (or by the old copy fallback).
         if let Err(source) = rename_install_entry(&from, &to) {
             if entry_present(&to)? {
+                if is_document {
+                    tracing::info!(path = %to.display(), "preserved existing optional importer README");
+                    continue;
+                }
                 return Err(install_root_conflict(&to));
             }
             return Err(Error::Io { path: to, source });
@@ -1247,8 +1318,8 @@ fn rename_install_entry(_from: &Path, _to: &Path) -> std::io::Result<()> {
 
 /// Copy everything under `from` into the existing directory `to`,
 /// leaving entries already present in `to` untouched. Used for
-/// [`USER_OWNED_DIRS`] so importer-shipped example mods can land
-/// without disturbing the user's Junctions.
+/// [`USER_OWNED_DIRS`] by the legacy low-level rollback helper. Normal
+/// installs publish staged Mods through a handle-relative exclusive rename.
 fn merge_into(from: &Path, to: &Path) -> Result<()> {
     merge_into_with_destination_probe(from, to, &mut symlink_metadata_if_exists)
 }
@@ -2497,9 +2568,12 @@ mod tests {
         fs::write(staging.join("d3dx.ini"), b"staged bytes").expect("write staged file");
         fs::write(game.join("d3dx.ini"), b"live bytes").expect("write live file");
 
-        let result = swap_in_with_destination_probe(&staging, &game, |_| {
-            Err(denied("test swap destination obstruction"))
-        });
+        let result = swap_in_with_destination_probe(
+            &staging,
+            &game,
+            |_| Err(denied("test swap destination obstruction")),
+            None,
+        );
 
         assert_eq!(
             fs::read(game.join("d3dx.ini")).expect("read live file"),
@@ -2540,7 +2614,7 @@ mod tests {
 
             // Simulate the destination appearing immediately after the
             // lookup reported absence. Publication itself must refuse it.
-            let error = swap_in_with_destination_probe(&staging, &game, |_| Ok(None))
+            let error = swap_in_with_destination_probe(&staging, &game, |_| Ok(None), None)
                 .expect_err("exclusive publication must detect the late collision");
             assert!(error.to_string().contains("move or rename"));
             if directory {
