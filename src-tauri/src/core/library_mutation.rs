@@ -1042,7 +1042,7 @@ impl UnvalidatedImporterEvacuationWitness {
             })?;
         let entries: Vec<String> = serde_json::from_str(&entries_json)
             .map_err(|error| corrupt(format!("the entry set is not valid JSON: {error}")))?;
-        if entries.is_empty() {
+        if entries.is_empty() && !super::importer::is_rollback_backup(&backup_path, token) {
             return Err(corrupt("the evacuation entry set is empty".to_string()));
         }
         let mut unique = HashSet::new();
@@ -2444,13 +2444,21 @@ impl Core {
         game: GameCode,
         prepared: &super::importer::PreparedImporterInstall,
     ) -> Result<()> {
-        let Some(backup_path) = prepared.backup_dir() else {
+        let Some(plan) = prepared.backup_plan() else {
             return Ok(());
         };
-        let entries = prepared
-            .backup_entries()
-            .expect("a prepared backup path carries its entry set");
-        let entries_json = serde_json::to_string(entries).map_err(|error| {
+        self.commit_importer_backup_witness(token, game, prepared.game_dir(), plan)
+            .await
+    }
+
+    pub(super) async fn commit_importer_backup_witness(
+        &self,
+        token: Ulid,
+        game: GameCode,
+        game_path: &Path,
+        plan: &super::importer::PreparedImporterBackup,
+    ) -> Result<()> {
+        let entries_json = serde_json::to_string(&plan.entries).map_err(|error| {
             Error::Importer(format!(
                 "could not encode the Model Importer evacuation plan: {error}"
             ))
@@ -2476,23 +2484,11 @@ impl Core {
         )
         .bind(token.to_string())
         .bind(game.as_str())
-        .bind(prepared.game_dir().to_string_lossy().as_ref())
-        .bind(
-            prepared
-                .game_identity()
-                .expect("a prepared backup carries the game identity"),
-        )
-        .bind(backup_path.to_string_lossy().as_ref())
-        .bind(
-            prepared
-                .backup_identity()
-                .expect("a prepared backup carries its directory identity"),
-        )
-        .bind(
-            prepared
-                .backup_root_identity()
-                .expect("a prepared backup carries the backup-root identity"),
-        )
+        .bind(game_path.to_string_lossy().as_ref())
+        .bind(&plan.game_identity)
+        .bind(plan.destination.to_string_lossy().as_ref())
+        .bind(&plan.backup_identity)
+        .bind(&plan.backup_root_identity)
         .bind(entries_json)
         .bind(std::process::id() as i64)
         .bind(super::session::process_started_at(std::process::id()).map(|value| value as i64))
@@ -2500,6 +2496,33 @@ impl Core {
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Commit the restored install record and retire the rollback witness
+    /// together. Startup can still undo the applied files if either fails.
+    pub(super) async fn retire_rollback_witness(
+        transaction: &mut SqliteConnection,
+        game: GameCode,
+        token: Ulid,
+    ) -> Result<()> {
+        let witnesses = load_importer_evacuation_witnesses(transaction).await?;
+        let Some(witness) = witnesses
+            .into_iter()
+            .find(|witness| witness.token == token && witness.game == game)
+        else {
+            return Err(Error::ImporterEvacuationWitnessCorrupt {
+                game: game.profile().display_name.to_string(),
+                reason: "the committed rollback witness vanished before retirement".to_string(),
+            });
+        };
+        let removed = sqlx::query("DELETE FROM importer_evacuations WHERE token = ?")
+            .bind(token.to_string())
+            .execute(transaction)
+            .await?;
+        if removed.rows_affected() != 1 {
+            return witness.corrupt("the rollback witness changed before retirement committed");
+        }
         Ok(())
     }
 
@@ -2624,12 +2647,22 @@ impl Core {
                 })
             }
         }
-        super::importer::recover_evacuated_importer(
-            &witness.game_path,
-            &witness.backup_path,
-            &witness.entries,
-            self.crash_hook.as_ref(),
-        )?;
+        if super::importer::is_rollback_backup(&witness.backup_path, witness.token) {
+            super::importer::recover_interrupted_rollback(
+                &witness.game_path,
+                &witness.backup_path,
+                witness.token,
+                &witness.entries,
+                self.crash_hook.as_ref(),
+            )?;
+        } else {
+            super::importer::recover_evacuated_importer(
+                &witness.game_path,
+                &witness.backup_path,
+                &witness.entries,
+                self.crash_hook.as_ref(),
+            )?;
+        }
         let removed = sqlx::query("DELETE FROM importer_evacuations WHERE token = ?")
             .bind(witness.token.to_string())
             .execute(&mut *transaction)

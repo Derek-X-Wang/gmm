@@ -87,6 +87,12 @@ pub const DEFAULT_LOADER_EXE: &str = "gmm.exe";
 #[doc(hidden)]
 pub const BACKUP_AFTER_ENTRY_TEST_SEAM: &str = "importer_backup.after_entry";
 
+#[doc(hidden)]
+pub const ROLLBACK_BEFORE_SNAPSHOT_COMMIT_TEST_SEAM: &str =
+    "importer_rollback.before_snapshot_commit";
+#[doc(hidden)]
+pub const ROLLBACK_AFTER_APPLY_ENTRY_TEST_SEAM: &str = "importer_rollback.after_apply_entry";
+
 /// Pause-only test seam between snapshotting the live entry and its backup.
 /// Kept outside `crash_points::ALL` because this barrier models a concurrent
 /// filesystem change, not a process death that startup must replay.
@@ -141,12 +147,12 @@ pub(super) struct PreparedImporterInstall {
 }
 
 #[derive(Debug, Clone)]
-struct PreparedImporterBackup {
-    destination: PathBuf,
-    entries: Vec<String>,
-    game_identity: String,
-    backup_identity: String,
-    backup_root_identity: String,
+pub(super) struct PreparedImporterBackup {
+    pub(super) destination: PathBuf,
+    pub(super) entries: Vec<String>,
+    pub(super) game_identity: String,
+    pub(super) backup_identity: String,
+    pub(super) backup_root_identity: String,
 }
 
 impl PreparedImporterInstall {
@@ -156,38 +162,26 @@ impl PreparedImporterInstall {
             .map(|backup| backup.destination.as_path())
     }
 
-    pub(super) fn backup_entries(&self) -> Option<&[String]> {
-        self.backup.as_ref().map(|backup| backup.entries.as_slice())
+    pub(super) fn backup_plan(&self) -> Option<&PreparedImporterBackup> {
+        self.backup.as_ref()
     }
 
     pub(super) fn game_dir(&self) -> &Path {
         &self.game_dir
     }
 
-    pub(super) fn game_identity(&self) -> Option<&str> {
-        self.backup
-            .as_ref()
-            .map(|backup| backup.game_identity.as_str())
-    }
-
-    pub(super) fn backup_root_identity(&self) -> Option<&str> {
-        self.backup
-            .as_ref()
-            .map(|backup| backup.backup_root_identity.as_str())
-    }
-
-    pub(super) fn backup_identity(&self) -> Option<&str> {
-        self.backup
-            .as_ref()
-            .map(|backup| backup.backup_identity.as_str())
-    }
-
     pub(super) fn cleanup_unstarted_backup(&self) -> Result<()> {
         let Some(backup) = self.backup.as_ref() else {
             return Ok(());
         };
-        fs::remove_dir(&backup.destination).map_err(|source| Error::Io {
-            path: backup.destination.clone(),
+        backup.cleanup_unstarted_backup()
+    }
+}
+
+impl PreparedImporterBackup {
+    pub(super) fn cleanup_unstarted_backup(&self) -> Result<()> {
+        fs::remove_dir(&self.destination).map_err(|source| Error::Io {
+            path: self.destination.clone(),
             source,
         })
     }
@@ -583,6 +577,7 @@ where
         game_dir,
         backups_root,
         token,
+        false,
         &mut symlink_metadata_if_exists,
     )?;
 
@@ -671,7 +666,8 @@ fn backup_existing_with<F>(
 where
     F: FnMut(&Path) -> std::io::Result<Option<fs::Metadata>>,
 {
-    let Some(plan) = plan_existing_backup_with(game_dir, backups_root, Ulid::new(), &mut probe)?
+    let Some(plan) =
+        plan_existing_backup_with(game_dir, backups_root, Ulid::new(), false, &mut probe)?
     else {
         return Ok(None);
     };
@@ -691,6 +687,7 @@ fn plan_existing_backup_with<F>(
     game_dir: &Path,
     backups_root: &Path,
     token: Ulid,
+    rollback: bool,
     probe: &mut F,
 ) -> Result<Option<PreparedImporterBackup>>
 where
@@ -716,7 +713,7 @@ where
             entries.push(name.to_string());
         }
     }
-    if entries.is_empty() {
+    if entries.is_empty() && !rollback {
         return Ok(None);
     }
 
@@ -733,7 +730,11 @@ where
         source,
     })?;
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
-    let destination = backups_root.join(format!("{timestamp}-{token}"));
+    let destination = backups_root.join(if rollback {
+        format!("{timestamp}-{token}-rollback-{token}")
+    } else {
+        format!("{timestamp}-{token}")
+    });
     fs::create_dir(&destination).map_err(|source| Error::Io {
         path: destination.clone(),
         source,
@@ -760,6 +761,15 @@ fn execute_backup_plan(
     game_dir: &Path,
     crash_hook: Option<&super::CrashHook>,
 ) -> Result<()> {
+    execute_backup_plan_with(plan, game_dir, crash_hook, copy_any)
+}
+
+fn execute_backup_plan_with(
+    plan: &PreparedImporterBackup,
+    game_dir: &Path,
+    crash_hook: Option<&super::CrashHook>,
+    copy_entry: fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     for name in &plan.entries {
         let from = game_dir.join(name);
         let to = plan.destination.join(name);
@@ -768,7 +778,7 @@ fn execute_backup_plan(
             // deleting the source: a failed or partial delete then still has
             // one authoritative copy for durable startup rollback.
             let copy_staging = backup_copy_staging_path(&plan.destination, name);
-            copy_any(&from, &copy_staging)?;
+            copy_entry(&from, &copy_staging)?;
             fs::rename(&copy_staging, &to).map_err(|source| Error::Io {
                 path: copy_staging,
                 source,
@@ -793,7 +803,7 @@ fn restore_copy_staging_path(game_dir: &Path, entry: &str) -> PathBuf {
     game_dir.join(format!(".gmm-restore-{entry}"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ImporterEntryContentSnapshot {
     Link(PathBuf),
     File { len: u64, sha256: [u8; 32] },
@@ -894,6 +904,16 @@ pub(super) fn recover_evacuated_importer(
     entries: &[String],
     crash_hook: Option<&super::CrashHook>,
 ) -> Result<()> {
+    recover_evacuated_importer_with(game_dir, backup_dir, entries, crash_hook, copy_any)
+}
+
+fn recover_evacuated_importer_with(
+    game_dir: &Path,
+    backup_dir: &Path,
+    entries: &[String],
+    crash_hook: Option<&super::CrashHook>,
+    copy_entry: fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let mut retained_backup_entry = false;
     for name in entries {
         let source = game_dir.join(name);
@@ -950,7 +970,7 @@ pub(super) fn recover_evacuated_importer(
             {
                 remove_any(&restore_copy)?;
             }
-            copy_any(&backup, &restore_copy)?;
+            copy_entry(&backup, &restore_copy)?;
             fs::rename(&restore_copy, &source).map_err(|source_error| Error::Io {
                 path: restore_copy.clone(),
                 source: source_error,
@@ -1277,11 +1297,420 @@ pub fn latest_backup(backups_root: &Path) -> Result<Option<PathBuf>> {
             {
                 continue;
             }
-            entries.push(path);
+            let mut nonempty = false;
+            let mut incomplete = false;
+            for child in fs::read_dir(&path).map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })? {
+                let child = child.map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                nonempty = true;
+                if child
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gmm-copy-")
+                {
+                    incomplete = true;
+                }
+            }
+            if nonempty && !incomplete {
+                entries.push(path);
+            }
         }
     }
     entries.sort();
     Ok(entries.pop())
+}
+
+// Explicit rollback has a different failure boundary from an install's
+// emergency restore. The selected backup is immutable throughout; the old
+// live importer is evacuated under the existing recovery witness, and the
+// selected entries are staged on the game volume before any is published.
+#[derive(Debug, Serialize, Deserialize)]
+struct RollbackApply {
+    staging_identity: String,
+    entries: Vec<(String, ImporterEntryContentSnapshot)>,
+}
+
+fn rollback_stage(game_dir: &Path, token: Ulid) -> PathBuf {
+    game_dir.join(format!(".gmm-rollback-{token}"))
+}
+
+fn rollback_apply_marker(backup: &Path) -> PathBuf {
+    let mut name = backup.file_name().unwrap_or_default().to_os_string();
+    name.push(".gmm-rollback-apply.json");
+    backup.with_file_name(name)
+}
+
+pub(super) fn prepare_rollback_backup(
+    game_dir: &Path,
+    backups_root: &Path,
+    token: Ulid,
+) -> Result<PreparedImporterBackup> {
+    // Even rolling back onto an empty game needs a witness: a crash can
+    // publish only some of the selected importer's entries.
+    plan_existing_backup_with(
+        game_dir,
+        backups_root,
+        token,
+        true,
+        &mut symlink_metadata_if_exists,
+    )
+    .map(|plan| plan.expect("explicit rollback always allocates a backup plan"))
+}
+
+pub(super) fn is_rollback_backup(backup: &Path, token: Ulid) -> bool {
+    backup
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(&format!("-{token}-rollback-{token}")))
+}
+
+fn entry_present(path: &Path) -> Result<bool> {
+    Ok(symlink_metadata_if_exists(path)
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .is_some())
+}
+
+fn require_absent(path: &Path) -> Result<()> {
+    if entry_present(path)? {
+        return Err(Error::Importer(format!(
+            "rollback would overwrite an unexpected entry at {}; GMM preserved it",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn rename_rollback_entry(from: &Path, to: &Path) -> Result<()> {
+    require_absent(to)?;
+    fs::rename(from, to).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })
+}
+
+/// Copy one rollback entry without following a link or replacing an
+/// existing destination. The selected backup (including legacy Junctions)
+/// remains usable after the copy.
+fn copy_rollback_entry(from: &Path, to: &Path) -> Result<()> {
+    require_absent(to)?;
+    let source = fs::symlink_metadata(from).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })?;
+    if source.file_type().is_symlink() {
+        let target = fs::read_link(from).map_err(|source| Error::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, to).map_err(|source| Error::Io {
+            path: to.to_path_buf(),
+            source,
+        });
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt as _;
+            if source.file_type().is_symlink_dir() {
+                return super::junction::create(to, &target);
+            }
+            return std::os::windows::fs::symlink_file(target, to).map_err(|source| Error::Io {
+                path: to.to_path_buf(),
+                source,
+            });
+        }
+    } else if source.is_file() {
+        // create_new makes this add-only even if a user creates a file after
+        // the destination probe.
+        let mut input = fs::File::open(from).map_err(|source| Error::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .map_err(|source| Error::Io {
+                path: to.to_path_buf(),
+                source,
+            })?;
+        std::io::copy(&mut input, &mut output).map_err(|source| Error::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
+        fs::set_permissions(to, source.permissions()).map_err(|source| Error::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
+        return Ok(());
+    } else if source.is_dir() {
+        fs::create_dir(to).map_err(|source| Error::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
+    } else {
+        return Err(Error::Importer(format!(
+            "the rollback entry {} has an unsupported filesystem type",
+            from.display()
+        )));
+    }
+    for entry in fs::read_dir(from).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        copy_rollback_entry(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn copy_rollback_exact(from: &Path, to: &Path) -> Result<()> {
+    let snapshot = importer_entry_content_snapshot(from)?;
+    copy_rollback_entry(from, to)?;
+    if importer_entry_content_snapshot(to)? != snapshot
+        || importer_entry_content_snapshot(from)? != snapshot
+    {
+        return Err(Error::Importer(format!(
+            "rollback could not stage an exact copy of {}",
+            from.display()
+        )));
+    }
+    Ok(())
+}
+
+fn restore_legacy_entry(from: &Path, to: &Path, staging: &Path, merge: bool) -> Result<()> {
+    let destination = symlink_metadata_if_exists(to).map_err(|source| Error::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    let Some(destination) = destination else {
+        let staged = staging.join(format!(".gmm-legacy-{}", Ulid::new()));
+        copy_rollback_exact(from, &staged)?;
+        return rename_rollback_entry(&staged, to);
+    };
+    if !merge || !destination.is_dir() || destination.file_type().is_symlink() {
+        return Ok(());
+    }
+    let source = fs::symlink_metadata(from).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })?;
+    if !source.is_dir() || source.file_type().is_symlink() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(from).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        restore_legacy_entry(&entry.path(), &to.join(entry.file_name()), staging, true)?;
+    }
+    Ok(())
+}
+
+fn write_rollback_apply_marker(path: &Path, apply: &RollbackApply, token: Ulid) -> Result<()> {
+    use std::io::Write as _;
+    let bytes = serde_json::to_vec(apply)
+        .map_err(|error| Error::Importer(format!("encode rollback recovery plan: {error}")))?;
+    let pending = path.with_file_name(format!(".gmm-rollback-plan-{token}.tmp"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)
+        .map_err(|source| Error::Io {
+            path: pending.clone(),
+            source,
+        })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| Error::Io {
+            path: pending.clone(),
+            source,
+        })?;
+    drop(file);
+    rename_rollback_entry(&pending, path)
+}
+
+pub(super) fn execute_prepared_rollback(
+    plan: &PreparedImporterBackup,
+    selected: &Path,
+    game_dir: &Path,
+    token: Ulid,
+    replacing: &BackupProvenance,
+    crash_hook: Option<&super::CrashHook>,
+) -> Result<()> {
+    execute_backup_plan_with(plan, game_dir, crash_hook, copy_rollback_exact)?;
+    if let Some(hook) = crash_hook {
+        hook(ROLLBACK_BEFORE_SNAPSHOT_COMMIT_TEST_SEAM);
+    }
+    write_backup_provenance(&plan.destination, replacing)?;
+
+    let staging = rollback_stage(game_dir, token);
+    fs::create_dir(&staging).map_err(|source| Error::Io {
+        path: staging.clone(),
+        source,
+    })?;
+    let directory = IdentifiedDirectory::open(&staging).map_err(|source| Error::Io {
+        path: staging.clone(),
+        source,
+    })?;
+    let mut apply = RollbackApply {
+        staging_identity: directory.identity().durable_key(),
+        entries: Vec::new(),
+    };
+    for name in IMPORTER_ROOT_FILES
+        .iter()
+        .chain(IMPORTER_ROOT_DIRS.iter())
+        .copied()
+    {
+        let from = selected.join(name);
+        if !entry_present(&from)? {
+            continue;
+        }
+        let snapshot = importer_entry_content_snapshot(&from)?;
+        let to = staging.join(name);
+        copy_rollback_entry(&from, &to)?;
+        if importer_entry_content_snapshot(&to)? != snapshot {
+            return Err(Error::Importer(format!(
+                "rollback could not stage an exact copy of {}",
+                from.display()
+            )));
+        }
+        apply.entries.push((name.to_string(), snapshot));
+    }
+    // Publish the complete undo plan before the first staged entry enters
+    // the live game. A crash before this point needs only ordinary evacuation
+    // recovery. The plan lives beside the backup, never in its payload.
+    write_rollback_apply_marker(&rollback_apply_marker(&plan.destination), &apply, token)?;
+    for (name, _) in &apply.entries {
+        rename_rollback_entry(&staging.join(name), &game_dir.join(name))?;
+        if let Some(hook) = crash_hook {
+            hook(ROLLBACK_AFTER_APPLY_ENTRY_TEST_SEAM);
+        }
+    }
+
+    // Older backups may contain Mods or other user-owned entries. Recover
+    // missing bytes without removing the selected backup or overwriting live
+    // user files. These additions are deliberately retained even on retry.
+    for entry in fs::read_dir(selected).map_err(|source| Error::Io {
+        path: selected.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: selected.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        if IMPORTER_ROOT_FILES
+            .iter()
+            .chain(IMPORTER_ROOT_DIRS.iter())
+            .any(|known| name.eq_ignore_ascii_case(known))
+        {
+            continue;
+        }
+        let merge = USER_OWNED_DIRS
+            .iter()
+            .any(|dir| name.eq_ignore_ascii_case(dir));
+        restore_legacy_entry(&entry.path(), &game_dir.join(&name), &staging, merge)?;
+    }
+    Ok(())
+}
+
+/// Undo only entries published by explicit rollback, preserving any changed
+/// live entry and the witness when ownership is uncertain. Moving the staged
+/// copies back (rather than deleting them) also preserves bytes if another
+/// process modifies a directory between comparison and rename. Once the
+/// marker is gone the normal evacuation recovery is safely repeatable.
+fn undo_interrupted_rollback_apply(game_dir: &Path, backup: &Path, token: Ulid) -> Result<()> {
+    let marker = rollback_apply_marker(backup);
+    let bytes = match fs::read(&marker) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(Error::Io {
+                path: marker,
+                source,
+            })
+        }
+    };
+    let apply: RollbackApply = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Importer(format!("decode rollback recovery plan: {error}")))?;
+    let staging = rollback_stage(game_dir, token);
+    let identity = IdentifiedDirectory::open(&staging).map_err(|source| Error::Io {
+        path: staging.clone(),
+        source,
+    })?;
+    if identity.identity().durable_key() != apply.staging_identity {
+        return Err(Error::Importer(format!(
+            "rollback staging directory {} changed identity",
+            staging.display()
+        )));
+    }
+    let mut names = std::collections::HashSet::new();
+    for (name, _) in &apply.entries {
+        if !is_importer_backup_entry(name) || !names.insert(name) {
+            return Err(Error::Importer(format!(
+                "invalid rollback recovery entry {name:?}"
+            )));
+        }
+    }
+    for (name, expected) in &apply.entries {
+        let staged = staging.join(name);
+        let live = game_dir.join(name);
+        if entry_present(&staged)? {
+            require_absent(&live)?;
+            continue;
+        }
+        if importer_entry_content_snapshot(&live)? != *expected {
+            return Err(Error::Importer(format!(
+                "the live rollback entry {} differs from the staged backup; GMM preserved both",
+                live.display()
+            )));
+        }
+        rename_rollback_entry(&live, &staged)?;
+    }
+    fs::remove_file(&marker).map_err(|source| Error::Io {
+        path: marker,
+        source,
+    })?;
+    // The restored A copies remain in the private stage on recovery; the
+    // selected backup remains intact and the normal recovery below restores B.
+    Ok(())
+}
+
+pub(super) fn recover_interrupted_rollback(
+    game_dir: &Path,
+    backup: &Path,
+    token: Ulid,
+    entries: &[String],
+    crash_hook: Option<&super::CrashHook>,
+) -> Result<()> {
+    undo_interrupted_rollback_apply(game_dir, backup, token)?;
+    recover_evacuated_importer_with(game_dir, backup, entries, crash_hook, copy_rollback_exact)
+}
+
+pub(super) fn cleanup_committed_rollback(game_dir: &Path, backup: &Path, token: Ulid) {
+    let staging = rollback_stage(game_dir, token);
+    let marker = rollback_apply_marker(backup);
+    if let Err(error) = fs::remove_dir(&staging) {
+        tracing::warn!(path = %staging.display(), %error, "could not remove empty rollback stage");
+    }
+    if let Err(error) = fs::remove_file(&marker) {
+        tracing::warn!(path = %marker.display(), %error, "could not remove committed rollback plan");
+    }
 }
 
 /// Restore `game_dir` to the state captured in `backup_dir`. Files
