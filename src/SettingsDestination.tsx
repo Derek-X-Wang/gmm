@@ -276,6 +276,7 @@ function GamePathExplanation({ game }: { game: GameCode }) {
       {status.isFetching ? "Checking again; the result below is previous." : "The details below are from the previous path check."}
     </p> : null}
     {details ? <p className="muted small">{details}</p> : null}
+    {value?.deploymentCleanupWarnings?.map((warning) => <p key={warning} className="muted small">{warning}</p>)}
     <CommandErrorNotice error={status.error} />
   </div>;
 }
