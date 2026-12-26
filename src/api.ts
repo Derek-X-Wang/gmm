@@ -400,6 +400,7 @@ export interface LibraryPaths {
   perGameEffective: Record<string, string>;
   overlaps: LibraryRootOverlap[];
   modOverlaps: LibraryModPathOverlap[];
+  pendingMove?: { game: GameCode | null; path: string | null } | null;
 }
 
 export interface LibraryRootOverlap {

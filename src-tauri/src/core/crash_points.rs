@@ -250,6 +250,14 @@ pub const STAGED_CLEANUP_BEFORE_QUARANTINE_PURGE: &str = "staged_cleanup.before_
 /// moved yet. A concurrent row committer must not enter after this snapshot.
 pub const RELOCATE_AFTER_MOD_SNAPSHOT: &str = "relocate.after_mod_snapshot";
 
+/// One private relocation copy has been verified, with the old Library intact.
+pub const RELOCATE_AFTER_STAGED_COPY: &str = "relocate.after_staged_copy";
+
+/// The new root and Mod rows committed. Recovery still owns the original copies
+/// and must finish the deployment projections before reclaiming them.
+pub const RELOCATE_AFTER_AUTHORITY_COMMIT: &str = "relocate.after_authority_commit";
+
+
 /// `set_library_path_for_game` / `set_library_root`: one previously-enabled
 /// Mod's Junction has been restored while the relocation writer fence is
 /// still held. Tests use the repeated point to inject a later restore failure

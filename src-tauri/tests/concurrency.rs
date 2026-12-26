@@ -5155,18 +5155,11 @@ async fn session_claim_after_relocation_commit_cannot_disable_a_relocated_mod() 
     core.end_session().await.expect("end session");
 }
 
-/// Junctions are reconstructible projections of committed Mod rows. If one
-/// restore fails after an earlier Mod was restored, relocation must therefore
-/// commit the moved paths and report the partial restore instead of rolling
-/// the transaction back around an already-completed filesystem move.
-///
-/// The repeated crash-point seam fires after the first successful Junction
-/// restore. The hook places an ordinary directory at the other Mod's link
-/// path, deterministically forcing that later `junction::create` to fail.
-///
-/// Mutation oracle: propagating the per-Mod restore error (`?`) out of
-/// relocation rolls back the rewritten rows after the bytes moved. The
-/// `row must name its relocated bytes` assertion then fails on the old path.
+/// After authority commits, a failed Junction restoration must preserve the
+/// old copies and the committed Mod paths. The repeated crash-point seam fires
+/// after the first successful restore. The hook replaces the other Mod's old
+/// Junction with an ordinary blocking directory, forcing the later restore to
+/// fail. Startup after the obstruction is cleared must complete recovery.
 #[tokio::test]
 async fn partial_junction_restore_keeps_relocated_rows_and_bytes_in_agreement() {
     let env = TestEnv::new();
@@ -5195,22 +5188,28 @@ async fn partial_junction_restore_keeps_relocated_rows_and_bytes_in_agreement() 
     let hook_injected = std::sync::Arc::clone(&injected);
     let hook_first_link = first_link.clone();
     let hook_second_link = second_link.clone();
+    let new_root = env._tmp.path().join("relocated-partial-restore");
+    let hook_new_root = new_root.clone();
     let relocating = core
         .clone()
         .with_crash_hook(std::sync::Arc::new(move |point| {
             if point == gmm_lib::core::crash_points::RELOCATE_AFTER_JUNCTION_RESTORE
                 && !hook_injected.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
-                let blocked = if hook_first_link.join("merged.ini").is_file() {
+                let first_target =
+                    std::fs::canonicalize(&hook_first_link).expect("inspect first Junction");
+                let canonical_new = std::fs::canonicalize(&hook_new_root).expect("new root");
+                let blocked = if first_target.starts_with(canonical_new) {
                     &hook_second_link
                 } else {
                     &hook_first_link
                 };
+                gmm_lib::core::junction::remove(blocked)
+                    .expect("withdraw the later Junction for the fixture");
                 std::fs::create_dir(blocked).expect("block the later Junction restore");
             }
         }));
 
-    let new_root = env._tmp.path().join("relocated-partial-restore");
     let result = relocating
         .set_library_path_for_game(GameCode::Gimi, Some(&new_root))
         .await;
@@ -5248,8 +5247,29 @@ async fn partial_junction_restore_keeps_relocated_rows_and_bytes_in_agreement() 
     );
     assert!(
         first_link.join("merged.ini").is_file() ^ second_link.join("merged.ini").is_file(),
-        "one Junction restored before the injected failure and one remains for Rebuild Junctions",
+        "one Junction restored before the injected failure and one remains for recovery",
     );
+    for seeded in [&first, &second] {
+        assert!(
+            seeded.library_path.join("merged.ini").is_file(),
+            "old bytes remain until all deployment projections are repaired"
+        );
+    }
+    let blocked = if first_link.join("merged.ini").is_file() {
+        &second_link
+    } else {
+        &first_link
+    };
+    std::fs::remove_dir(blocked).expect("clear synthetic obstruction");
+    let restarted = env.core().await;
+    assert!(first_link.join("merged.ini").is_file() && second_link.join("merged.ini").is_file());
+    assert!(!first.library_path.exists() && !second.library_path.exists());
+    assert!(restarted
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
 }
 
 /// Startup cleanup must not classify an intent as stranded while the delete

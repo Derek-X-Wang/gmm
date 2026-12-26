@@ -132,12 +132,9 @@ async fn changing_global_root_relocates_every_mod_and_rebuilds_junctions() {
     assert_eq!(resolved, library_new);
 }
 
-/// Relocation withdraws every enabled deployment before moving Library bytes.
-/// If that withdrawal fails, continuing would leave the game loading through a
-/// deployment entry whose target is about to move.
-///
-/// Mutation oracle: discarding `junction::remove`'s result in `move_root`
-/// makes relocation return `Ok` and fires the named refusal assertion below.
+/// Relocation preflights the affected enabled deployments before staging.
+/// An ordinary directory blocking a Junction must leave the authoritative
+/// Library and that deployment directory intact.
 #[tokio::test]
 async fn relocation_stops_when_a_deployment_entry_survives_withdrawal() {
     let tmp = TempDir::new().expect("tmp");
@@ -741,4 +738,542 @@ async fn per_game_override_relocates_only_that_game() {
             .unwrap(),
         library_default.join("srmi"),
     );
+}
+
+/// The old game directory can be a link left by a manual relocation. Setting
+/// the new global root must never copy a file onto itself through that link.
+#[tokio::test]
+async fn global_move_reconciles_a_game_already_at_the_destination() {
+    let tmp = TempDir::new().expect("tmp");
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let install = tmp.path().join("game");
+    let mods_dir = install.join("Mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &install),
+    )
+    .await
+    .unwrap();
+    core.set_enabled(&a.id, true, &mods_dir).await.unwrap();
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    fs::create_dir(&new).unwrap();
+    fs::rename(old.join("gimi"), new.join("gimi")).unwrap();
+    gmm_lib::core::junction::create(&old.join("gimi"), &new.join("gimi")).unwrap();
+
+    core.set_library_root(Some(&new)).await.unwrap();
+    assert_eq!(
+        fs::read(new.join("gimi").join(&a.id).join("merged.ini")).unwrap(),
+        bytes,
+        "aliased source and destination must preserve exact bytes"
+    );
+    assert_eq!(
+        fs::read(new.join("srmi").join(&b.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(fs::read(mods_dir.join("A/merged.ini")).unwrap(), bytes);
+    assert_eq!(
+        fs::canonicalize(mods_dir.join("A")).unwrap(),
+        fs::canonicalize(new.join("gimi").join(&a.id)).unwrap()
+    );
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+/// Reject the settings write after every game's filesystem changes have run.
+/// The previous authoritative root must remain readable after rollback.
+#[tokio::test]
+async fn failed_global_move_keeps_every_game_at_the_authoritative_root() {
+    let tmp = TempDir::new().expect("tmp");
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.root' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    let result = core.set_library_root(Some(&new)).await;
+    assert!(
+        result.is_err(),
+        "injected setting failure must stop move: {result:?}"
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    for installed in [&a, &b] {
+        assert_eq!(
+            fs::read(installed.library_path.join("merged.ini"))
+                .expect("authoritative bytes must survive a failed settings commit"),
+            bytes
+        );
+    }
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    drop(core);
+    let restarted = Core::new(old.clone(), &db_url).await.unwrap();
+    assert_eq!(restarted.resolved_library_root().await.unwrap(), new);
+    for (game, installed) in [(GameCode::Gimi, a), (GameCode::Srmi, b)] {
+        assert_eq!(
+            fs::read(
+                new.join(game.as_str())
+                    .join(&installed.id)
+                    .join("merged.ini")
+            )
+            .unwrap(),
+            bytes
+        );
+        assert!(!installed.library_path.exists());
+        assert!(restarted
+            .audit_library(game)
+            .await
+            .unwrap()
+            .unreferenced
+            .is_empty());
+    }
+    restarted.set_library_root(Some(&new)).await.unwrap();
+}
+
+#[tokio::test]
+async fn global_move_refuses_occupied_mod_destination_before_copying() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    let occupied = new.join("srmi").join(&b.id);
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("merged.ini"), b"unrelated original").unwrap();
+    assert!(core.set_library_root(Some(&new)).await.is_err());
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert_eq!(
+        fs::read(occupied.join("merged.ini")).unwrap(),
+        b"unrelated original"
+    );
+    for installed in [&a, &b] {
+        assert_eq!(
+            fs::read(installed.library_path.join("merged.ini")).unwrap(),
+            bytes
+        );
+    }
+    assert!(!new.join("gimi").exists());
+}
+
+#[tokio::test]
+async fn global_move_same_root_alias_preserves_files_and_audit() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let alias = tmp.path().join("alias");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    gmm_lib::core::junction::create(&alias, &old).unwrap();
+    core.set_library_root(Some(&alias)).await.unwrap();
+    core.set_library_root(Some(&alias)).await.unwrap();
+    assert_eq!(
+        fs::read(alias.join("gimi").join(&a.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(fs::read(a.library_path.join("merged.ini")).unwrap(), bytes);
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+#[tokio::test]
+async fn global_move_restarts_after_authority_commit_before_links_change() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let install = tmp.path().join("game");
+    let game_mods = install.join("Mods");
+    fs::create_dir_all(&game_mods).unwrap();
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &install),
+    )
+    .await
+    .unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    fs::create_dir_all(a.library_path.join("nested/empty")).unwrap();
+    fs::write(
+        a.library_path.join("nested/模型.bin"),
+        [0, 255, 12, 13, 0, 90],
+    )
+    .unwrap();
+    core.set_enabled(&a.id, true, &game_mods).await.unwrap();
+    let crashing = core.clone().with_crash_hook(std::sync::Arc::new(|point| {
+        if point == gmm_lib::core::crash_points::RELOCATE_AFTER_AUTHORITY_COMMIT {
+            panic!("simulated stop after authority commit");
+        }
+    }));
+    let destination = new.clone();
+    assert!(
+        tokio::spawn(async move { crashing.set_library_root(Some(&destination)).await })
+            .await
+            .unwrap_err()
+            .is_panic()
+    );
+    assert!(matches!(
+        core.begin_session_launch(GameCode::Gimi).await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    assert!(matches!(
+        core.set_enabled(&a.id, false, &game_mods).await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    assert_eq!(
+        core.pending_library_move().await.unwrap(),
+        Some((None, Some(new.to_string_lossy().into_owned())))
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), new);
+    assert_eq!(fs::read(game_mods.join("A/merged.ini")).unwrap(), bytes);
+    for installed in [&a, &b] {
+        assert_eq!(
+            fs::read(installed.library_path.join("merged.ini")).unwrap(),
+            bytes
+        );
+    }
+    drop(core);
+    let reopened = Core::new(old, &db_url).await.unwrap();
+    assert_eq!(
+        fs::canonicalize(game_mods.join("A")).unwrap(),
+        fs::canonicalize(new.join("gimi").join(&a.id)).unwrap()
+    );
+    assert_eq!(
+        fs::read(game_mods.join("A/nested/模型.bin")).unwrap(),
+        [0, 255, 12, 13, 0, 90]
+    );
+    assert!(game_mods.join("A/nested/empty").is_dir());
+    assert!(!a.library_path.exists() && !b.library_path.exists());
+    assert!(reopened
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+    assert!(reopened
+        .audit_library(GameCode::Srmi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+#[tokio::test]
+async fn global_move_copy_failure_leaves_sources_and_retries() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    let obstruction = b.library_path.join("external");
+    let injected = obstruction.clone();
+    let link_target = a.library_path.clone();
+    let once = std::sync::Once::new();
+    let failing = core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == gmm_lib::core::crash_points::RELOCATE_AFTER_STAGED_COPY {
+                once.call_once(|| {
+                    gmm_lib::core::junction::create(&injected, &link_target).unwrap()
+                });
+            }
+        }));
+    assert!(failing.set_library_root(Some(&new)).await.is_err());
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    for installed in [&a, &b] {
+        assert_eq!(
+            fs::read(installed.library_path.join("merged.ini")).unwrap(),
+            bytes
+        );
+    }
+    assert!(!new.join("gimi").join(&a.id).exists());
+    gmm_lib::core::junction::remove(&obstruction).unwrap();
+    core.set_library_root(Some(&new)).await.unwrap();
+    for (game, installed) in [(GameCode::Gimi, a), (GameCode::Srmi, b)] {
+        assert_eq!(
+            fs::read(
+                new.join(game.as_str())
+                    .join(&installed.id)
+                    .join("merged.ini")
+            )
+            .unwrap(),
+            bytes
+        );
+        assert!(core
+            .audit_library(game)
+            .await
+            .unwrap()
+            .unreferenced
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn global_move_repairs_manually_relocated_game_and_preserves_custom_library() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let custom = tmp.path().join("custom");
+    let install = tmp.path().join("game");
+    let mods_dir = install.join("Mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &install),
+    )
+    .await
+    .unwrap();
+    core.set_library_path_for_game(GameCode::Himi, Some(&custom))
+        .await
+        .unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let c = make_mod(&core, GameCode::Himi, "C", &tmp.path().join("fixture_c")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    core.set_enabled(&a.id, true, &mods_dir).await.unwrap();
+    fs::create_dir(&new).unwrap();
+    fs::rename(old.join("gimi"), new.join("gimi")).unwrap();
+    fs::create_dir(old.join("unrelated")).unwrap();
+    fs::write(old.join("unrelated/keep.bin"), b"unowned").unwrap();
+    fs::write(new.join("earlier-backup.bin"), b"earlier backup").unwrap();
+    let report = core.set_library_root(Some(&new)).await.unwrap();
+    assert!(report.failed_junction_restores.is_empty());
+    assert_eq!(fs::read(mods_dir.join("A/merged.ini")).unwrap(), bytes);
+    assert_eq!(
+        fs::canonicalize(mods_dir.join("A")).unwrap(),
+        fs::canonicalize(new.join("gimi").join(&a.id)).unwrap()
+    );
+    assert_eq!(
+        fs::read(new.join("srmi").join(&b.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(fs::read(c.library_path.join("merged.ini")).unwrap(), bytes);
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Himi)
+            .await
+            .unwrap(),
+        custom
+    );
+    assert_eq!(
+        fs::read(old.join("unrelated/keep.bin")).unwrap(),
+        b"unowned"
+    );
+    assert_eq!(
+        fs::read(new.join("earlier-backup.bin")).unwrap(),
+        b"earlier backup"
+    );
+    for game in [GameCode::Gimi, GameCode::Srmi, GameCode::Himi] {
+        assert!(core
+            .audit_library(game)
+            .await
+            .unwrap()
+            .unreferenced
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn global_move_cleanup_uncertainty_preserves_both_trees_until_retry() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let saved = tmp.path().join("earlier-safe-copy");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    let old_mod = a.library_path.clone();
+    let saved_mod = saved.clone();
+    let changing = core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == gmm_lib::core::crash_points::RELOCATE_AFTER_AUTHORITY_COMMIT {
+                fs::rename(&old_mod, &saved_mod).unwrap();
+                fs::create_dir(&old_mod).unwrap();
+                fs::write(
+                    old_mod.join("unrelated.bin"),
+                    b"replacement at old spelling",
+                )
+                .unwrap();
+            }
+        }));
+    assert!(changing.set_library_root(Some(&new)).await.is_err());
+    assert_eq!(core.resolved_library_root().await.unwrap(), new);
+    assert_eq!(fs::read(saved.join("merged.ini")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(a.library_path.join("unrelated.bin")).unwrap(),
+        b"replacement at old spelling"
+    );
+    assert_eq!(
+        fs::read(new.join("gimi").join(&a.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    drop(core);
+    let reopened = Core::new(old, &db_url).await.unwrap();
+    assert!(reopened.pending_library_move().await.unwrap().is_some());
+    let replacement_backup = tmp.path().join("replacement-backup");
+    fs::rename(&a.library_path, &replacement_backup).unwrap();
+    fs::rename(&saved, &a.library_path).unwrap();
+    reopened.set_library_root(Some(&new)).await.unwrap();
+    assert!(reopened.pending_library_move().await.unwrap().is_none());
+    assert_eq!(
+        fs::read(replacement_backup.join("unrelated.bin")).unwrap(),
+        b"replacement at old spelling"
+    );
+    assert_eq!(
+        fs::read(new.join("gimi").join(&a.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert!(reopened
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+/// Outward directory aliases are relocated as entries, without copying or
+/// deleting their independently configured target trees.
+#[tokio::test]
+async fn global_move_relocates_distinct_outward_aliases_without_touching_targets() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let custom = tmp.path().join("custom_srmi");
+    let external = tmp.path().join("external_zzmi");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    core.set_library_path_for_game(GameCode::Srmi, Some(&custom))
+        .await
+        .unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let c = make_mod(&core, GameCode::Zzmi, "C", &tmp.path().join("fixture_c")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    let outward = old.join("gimi/outward");
+    gmm_lib::core::junction::create(&outward, &custom).unwrap();
+    persist_mod_library_path(&tmp, &b.id, &outward.join(&b.id)).await;
+    fs::rename(old.join("zzmi"), &external).unwrap();
+    gmm_lib::core::junction::create(&old.join("zzmi"), &external).unwrap();
+    core.set_library_root(Some(&new)).await.unwrap();
+    assert_eq!(
+        fs::read(new.join("gimi").join(&a.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        fs::read(custom.join(&b.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        fs::read(external.join(&c.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        fs::canonicalize(new.join("gimi/outward")).unwrap(),
+        fs::canonicalize(&custom).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(new.join("zzmi")).unwrap(),
+        fs::canonicalize(&external).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(&outward).unwrap(),
+        fs::canonicalize(&custom).unwrap(),
+        "a custom Library sharing the alias target retains the original spelling"
+    );
+    assert!(fs::symlink_metadata(old.join("zzmi")).is_err());
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        custom
+    );
+    assert!(core
+        .audit_library(GameCode::Srmi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+    assert!(core
+        .audit_library(GameCode::Zzmi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+#[tokio::test]
+async fn global_move_can_change_roots_when_an_enabled_mod_was_already_missing() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("library");
+    let new = tmp.path().join("new_library");
+    let install = tmp.path().join("game");
+    let mods_dir = install.join("Mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old, &db_url).await.unwrap();
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &install),
+    )
+    .await
+    .unwrap();
+    let a = make_mod(&core, GameCode::Gimi, "A", &tmp.path().join("fixture_a")).await;
+    let b = make_mod(&core, GameCode::Srmi, "B", &tmp.path().join("fixture_b")).await;
+    let bytes = fs::read(a.library_path.join("merged.ini")).unwrap();
+    core.set_enabled(&a.id, true, &mods_dir).await.unwrap();
+    let detached = tmp.path().join("detached");
+    fs::rename(&a.library_path, &detached).unwrap();
+    core.set_library_root(Some(&new)).await.unwrap();
+    assert!(core.pending_library_move().await.unwrap().is_none());
+    assert_eq!(fs::read(detached.join("merged.ini")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(new.join("srmi").join(&b.id).join("merged.ini")).unwrap(),
+        bytes
+    );
+    assert!(
+        fs::symlink_metadata(mods_dir.join("A")).is_err(),
+        "the stale deployment cannot load if its old drive returns"
+    );
+    assert_eq!(
+        core.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
+        new.join("gimi").join(&a.id)
+    );
+    let imported = make_mod(
+        &core,
+        GameCode::Gimi,
+        "After loss",
+        &tmp.path().join("fixture_after"),
+    )
+    .await;
+    assert_eq!(imported.library_path.parent().unwrap(), new.join("gimi"));
 }

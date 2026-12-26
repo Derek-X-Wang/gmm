@@ -433,6 +433,15 @@ pub struct LibraryPaths {
     /// Mods whose recorded Library path still resolves inside the importer
     /// backup tree, including after the configured root itself is repaired.
     pub mod_overlaps: Vec<LibraryModPathOverlap>,
+    /// The recorded relocation request, if recovery still owns original bytes.
+    pub pending_move: Option<PendingLibraryMove>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLibraryMove {
+    pub game: Option<GameCode>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -541,6 +550,12 @@ pub async fn library_paths_for_core(core: &Core) -> CommandResult<LibraryPaths> 
         per_game_effective,
         overlaps,
         mod_overlaps,
+        pending_move: core
+            .pending_library_move()
+            .await
+            .surface(core)
+            .await?
+            .map(|(game, path)| PendingLibraryMove { game, path }),
     })
 }
 

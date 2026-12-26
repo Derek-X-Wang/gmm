@@ -43,9 +43,10 @@ export function GlobalLibraryRootEditor({ games, onGamePage }: {
         <p className="muted small">Default root: <code>{p.defaultRoot}</code></p>
         <p className="muted small">Global override: {p.rootOverride ?? "Not set"}</p>
         <div className="row">
-          <PathField label="Global Library root" value={p.effectiveRoot} disabled={busy} pickerLabel="Change global root…" onApply={(path) => setRoot.mutate(path)} />
+          <PathField label="Global Library root" value={p.effectiveRoot} disabled={busy || !!p.pendingMove} pickerLabel="Change global root…" onApply={(path) => setRoot.mutate(path)} />
         </div>
-        <button onClick={() => setRoot.mutate(null)} disabled={busy || !p.rootOverride}>Reset to default</button>
+        <button onClick={() => setRoot.mutate(null)} disabled={busy || !p.rootOverride || !!p.pendingMove}>Reset to default</button>
+        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope="gmm" busy={busy} retry={(path) => setRoot.mutate(path)} />}
       </>}
     <LibraryMovePendingStatus scope="gmm" />
     <CommandErrorNotice error={setRoot.error} />
@@ -85,14 +86,29 @@ export function GameLibraryOverrideEditor({ game, displayName, onGlobalPage }: {
         <LibraryRootOverlapWarning overlaps={(p.overlaps ?? []).filter((overlap) => overlap.game === game || overlap.game === null && !p.perGameOverrides[game])} modOverlaps={(p.modOverlaps ?? []).filter((overlap) => overlap.game === game)} />
         <p className="muted small">{p.perGameOverrides[game] ? `Override for ${displayName}` : "Inherited from the global Library root"}</p>
         <div className="row">
-          <PathField label={`${displayName} Library path`} value={p.perGameEffective[game] ?? ""} disabled={busy} pickerLabel="Change…" onApply={(path) => setPerGame.mutate(path)} />
+          <PathField label={`${displayName} Library path`} value={p.perGameEffective[game] ?? ""} disabled={busy || !!p.pendingMove} pickerLabel="Change…" onApply={(path) => setPerGame.mutate(path)} />
         </div>
-        <button onClick={() => setPerGame.mutate(null)} disabled={busy || !p.perGameOverrides[game]}>Reset override</button>
+        <button onClick={() => setPerGame.mutate(null)} disabled={busy || !p.perGameOverrides[game] || !!p.pendingMove}>Reset override</button>
+        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope={game} busy={busy} retry={(path) => setPerGame.mutate(path)} />}
       </>}
     <LibraryMovePendingStatus scope={game} />
     <CommandErrorNotice error={setPerGame.error} />
     <LibraryMoveResult report={busy ? undefined : setPerGame.data} />
   </section>;
+}
+
+function LibraryMoveRecovery({ pending, scope, busy, retry }: {
+  pending: { game: GameCode | null; path: string | null };
+  scope: GameCode | "gmm";
+  busy: boolean;
+  retry: (path: string | null) => void;
+}) {
+  const here = (pending.game ?? "gmm") === scope;
+  return <div className="error">
+    <p>A Library move is awaiting recovery. Keep both copies and resolve any unavailable path or obstructed Junction.</p>
+    {here ? <button disabled={busy} onClick={() => retry(pending.path)}>Retry Library move</button>
+      : <p>Retry on {pending.game ? `${pending.game.toUpperCase()}'s Library override page` : "the global Library root page"}.</p>}
+  </div>;
 }
 
 function LibraryMovePendingStatus({ scope }: { scope: GameCode | "gmm" }) {
@@ -113,9 +129,9 @@ function LibraryMovePendingStatus({ scope }: { scope: GameCode | "gmm" }) {
 
 function LibraryMoveExplanation() {
   return <p className="muted">
-    Changing a safe path disables affected Mods, moves the bytes, then re-enables
-    them against the new location. Repairing an overlap changes only the setting
-    and leaves the old tree untouched. Non-NTFS targets are refused before any move.
+    Changing a safe path copies and verifies the Library before switching its files and
+    Junctions to the new location. GMM keeps the original copies until recovery has
+    finished. Repairing an overlap changes only the setting. Non-NTFS targets are refused.
   </p>;
 }
 
@@ -145,8 +161,8 @@ function JunctionRestoreFailures({ failures }: { failures: MoveReport["failed_ju
     </div> : null}
     {retryableRestores.length > 0 ? <div className="error">
       <p>The Library moved, but {retryableRestores.length} enabled Mod{retryableRestores.length === 1 ? "" : "s"} could not be linked back into the
-        game folder. Their files are safe. Use “Rebuild junctions” on the affected Game's
-        Settings page; if it keeps failing, the reason is shown here.</p>
+        game folder. GMM keeps the original copies. Resolve the obstruction and use
+        “Retry Library move” in Library Settings, or restart GMM.</p>
       <ul>{retryableRestores.map((failure) => <li key={`${failure.game}:${failure.mod_id}`} className="small">
         <code>{failure.game}</code> {failure.mod_id}: {failure.error}
       </li>)}</ul>

@@ -453,6 +453,9 @@ pub enum Error {
     )]
     LibraryRelocationBlockedByCleanup,
 
+    #[error("A Library move is awaiting recovery. Keep both copies, resolve any unavailable paths or obstructed Junctions, then restart GMM or retry the Library move in Settings.")]
+    LibraryRelocationPending,
+
     #[error(
         "GMM cannot use {path:?} as a Library root because it overlaps the Model Importer \
          backup tree at {backups:?}. Importer backups and their sidecar markers are app-owned \

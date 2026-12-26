@@ -229,6 +229,7 @@ fn library_paths_response_uses_camel_case() {
         per_game_effective,
         overlaps: Vec::new(),
         mod_overlaps: Vec::new(),
+        pending_move: None,
     };
     let v = to_json(&lp);
     let obj = v.as_object().expect("object");

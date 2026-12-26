@@ -21,6 +21,7 @@ pub mod instance_lock;
 pub mod junction;
 pub mod library_audit;
 mod library_identity;
+mod library_move;
 mod library_mutation;
 mod library_ownership;
 pub mod library_recovery;
@@ -192,6 +193,17 @@ impl Core {
             // durable witness for the next startup instead of moving Library
             // bytes while the process may still be loading them.
             return Ok(core);
+        }
+        match core.resume_library_move().await {
+            Ok(Some((_, _, report))) if !report.failed_junction_restores.is_empty() => {
+                tracing::warn!("Library relocation recovery is waiting for deployment repair");
+                return Ok(core);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Library relocation recovery is waiting for repair");
+                return Ok(core);
+            }
+            _ => {}
         }
         if let Err(recovery) = core
             .resolve_interrupted_importer_evacuations_at_startup()
@@ -552,10 +564,20 @@ impl Core {
 
     /// Override the **global** Library root. Walks every Mod whose
     /// current `library_path` sits under the previous effective root,
-    /// moves it on disk, and rewrites its DB entry. Junctions for
-    /// affected games are dropped + rebuilt via the standard reconcile
-    /// path. `new_root = None` resets the override to the default.
+    /// prepares verified copies, then commits their DB paths. A relocation
+    /// journal protects the old trees until the affected Junctions have been
+    /// repaired. `new_root = None` resets the override to the default.
     pub async fn set_library_root(&self, new_root: Option<&Path>) -> Result<MoveReport> {
+        let setting = keys::library_root().to_string();
+        let value = new_root.map(|p| p.to_string_lossy().into_owned());
+        if let Some((pending_setting, pending_value, report)) = self.resume_library_move().await? {
+            if pending_setting == setting && pending_value == value {
+                return Ok(report);
+            }
+            if !report.failed_junction_restores.is_empty() {
+                return Err(Error::LibraryRelocationPending);
+            }
+        }
         let mut fence = self
             .begin_library_mutation(library_mutation::LibraryMutation::SetLibraryRoot)
             .await?;
@@ -598,23 +620,10 @@ impl Core {
 
         volume::require_ntfs(&next)?;
 
-        // Move every game's subtree from previous to next. Per-game
-        // overrides are unaffected — they're absolute and live elsewhere.
-        let (mut report, previously_enabled) = self
-            .move_root(&previous, &next, /* per_game */ None, &mut fence)
+        let journal = self
+            .move_root(&previous, &next, None, setting, value, &mut fence)
             .await?;
-        put_setting(
-            &mut *fence.transaction,
-            keys::library_root(),
-            new_root.map(|p| p.to_string_lossy().to_string()).as_deref(),
-        )
-        .await?;
-        report.failed_junction_restores = self
-            .restore_relocated_junctions(previously_enabled, &mut fence)
-            .await;
-        fence.commit().await?;
-        self.crash_point(crash_points::RELOCATE_AFTER_FENCE_COMMIT);
-        Ok(report)
+        self.commit_prepared_library_move(journal, fence).await
     }
 
     /// Override the Library root for one game. Behaviour mirrors
@@ -625,6 +634,16 @@ impl Core {
         game: GameCode,
         new_path: Option<&Path>,
     ) -> Result<MoveReport> {
+        let setting = keys::library_root_for_game(game);
+        let value = new_path.map(|p| p.to_string_lossy().into_owned());
+        if let Some((pending_setting, pending_value, report)) = self.resume_library_move().await? {
+            if pending_setting == setting && pending_value == value {
+                return Ok(report);
+            }
+            if !report.failed_junction_restores.is_empty() {
+                return Err(Error::LibraryRelocationPending);
+            }
+        }
         let mut fence = self
             .begin_library_mutation(library_mutation::LibraryMutation::SetLibraryPathForGame)
             .await?;
@@ -686,21 +705,17 @@ impl Core {
 
         volume::require_ntfs(&next_effective)?;
 
-        let (mut report, previously_enabled) = self
-            .move_root(&previous, &next_effective, Some(game), &mut fence)
+        let journal = self
+            .move_root(
+                &previous,
+                &next_effective,
+                Some(game),
+                setting,
+                value,
+                &mut fence,
+            )
             .await?;
-        put_setting(
-            &mut *fence.transaction,
-            &keys::library_root_for_game(game),
-            new_path.map(|p| p.to_string_lossy().to_string()).as_deref(),
-        )
-        .await?;
-        report.failed_junction_restores = self
-            .restore_relocated_junctions(previously_enabled, &mut fence)
-            .await;
-        fence.commit().await?;
-        self.crash_point(crash_points::RELOCATE_AFTER_FENCE_COMMIT);
-        Ok(report)
+        self.commit_prepared_library_move(journal, fence).await
     }
 
     /// Shared body for the global + per-game moves.
@@ -712,15 +727,18 @@ impl Core {
         previous: &Path,
         next: &Path,
         per_game: Option<GameCode>,
+        setting: String,
+        value: Option<String>,
         fence: &mut library_mutation::LibraryMutationFence,
-    ) -> Result<(MoveReport, Vec<(String, GameCode)>)> {
-        let cleanup_roots: Vec<PathBuf> = match per_game {
-            Some(_) => vec![previous.to_path_buf()],
+    ) -> Result<library_move::MoveJournal> {
+        let moves: Vec<(PathBuf, PathBuf)> = match per_game {
+            Some(_) => vec![(previous.to_path_buf(), next.to_path_buf())],
             None => games::GAME_PROFILES
                 .iter()
-                .map(|profile| previous.join(profile.code.as_str()))
+                .map(|p| (previous.join(p.code.as_str()), next.join(p.code.as_str())))
                 .collect(),
         };
+        let cleanup_roots: Vec<_> = moves.iter().map(|(from, _)| from.clone()).collect();
         if library_recovery::has_owned_delete_quarantine(&cleanup_roots)? {
             return Err(Error::LibraryRelocationBlockedByCleanup);
         }
@@ -738,7 +756,9 @@ impl Core {
             library_mutation::load_reinstall_swap_witnesses(&mut fence.transaction).await?;
         for witness in active_reinstalls {
             let witness = self.rebase_reinstall_swap_witness(witness, fence).await?;
-            if filesystem::path_within(witness.library_path(), previous)? {
+            if filesystem::path_within(witness.library_path(), previous)?
+                || filesystem::path_within(witness.library_path(), next)?
+            {
                 return Err(Error::LibraryRelocationBlockedByReinstall {
                     mod_id: witness.mod_id().to_string(),
                 });
@@ -748,7 +768,9 @@ impl Core {
             library_mutation::load_staged_library_operation_witnesses(&mut fence.transaction)
                 .await?;
         for witness in active_staging.iter().filter(|witness| witness.is_active()) {
-            if filesystem::path_within(witness.staged_path(), previous)? {
+            if filesystem::path_within(witness.staged_path(), previous)?
+                || filesystem::path_within(witness.staged_path(), next)?
+            {
                 return Err(Error::LibraryRelocationBlockedByStaging);
             }
         }
@@ -785,156 +807,19 @@ impl Core {
         }
         self.crash_point(crash_points::RELOCATE_AFTER_MOD_SNAPSHOT);
 
-        // Disable affected mods first to drop their junctions. We don't
-        // need the persisted enabled=0 flip — we'll re-enable in the
-        // same transaction-shaped flow below.
-        let mut previously_enabled: Vec<(String, GameCode)> = Vec::new();
+        let mut changes = Vec::new();
         for row in &rows {
-            let enabled: i64 = row.try_get("enabled")?;
-            if enabled == 0 {
-                continue;
-            }
             let id: String = row.try_get("id")?;
-            let game_code: String = row.try_get("game_code")?;
-            let game = GameCode::from_str(&game_code)?;
-            let game_row = sqlx::query("SELECT install_path FROM games WHERE code = ?")
-                .bind(game.as_str())
-                .fetch_one(&mut *fence.transaction)
-                .await?;
-            let install = game_row
-                .try_get::<Option<String>, _>("install_path")?
-                .map(PathBuf::from);
-            if let Some(install) = install {
-                let mods_dir = install.join("Mods");
-                let junction_row = sqlx::query("SELECT junction_dir_name FROM mods WHERE id = ?")
-                    .bind(&id)
-                    .fetch_one(&mut *fence.transaction)
-                    .await?;
-                let junction_dir_name: String = junction_row.try_get("junction_dir_name")?;
-                let link = mods_dir.join(junction_dir_name);
-                if link_exists(&link)? {
-                    junction::remove(&link)?;
-                }
-            }
-            previously_enabled.push((id, game));
-        }
-
-        // Move bytes. We move the **per-game** subtree as a unit when
-        // possible (one fs::rename per game). If that fails (cross-device,
-        // partial move) we fall back to a per-mod move with copy+delete.
-        let mut report = MoveReport::default();
-        std::fs::create_dir_all(next).map_err(|source| Error::Io {
-            path: next.to_path_buf(),
-            source,
-        })?;
-
-        match per_game {
-            Some(_) => {
-                // The whole `previous` directory is a single game's
-                // subtree; move it whole.
-                move_subtree(previous, next, &mut report)?;
-            }
-            None => {
-                // Global move: each game subdirectory under `previous`
-                // moves to the matching subdirectory under `next`.
-                for game in [
-                    GameCode::Gimi,
-                    GameCode::Srmi,
-                    GameCode::Zzmi,
-                    GameCode::Wwmi,
-                    GameCode::Himi,
-                    GameCode::Efmi,
-                ] {
-                    let from = previous.join(game.as_str());
-                    let to = next.join(game.as_str());
-                    move_subtree(&from, &to, &mut report)?;
+            let library_path = PathBuf::from(row.try_get::<String, _>("library_path")?);
+            for (from, to) in &moves {
+                if let Ok(relative) = library_path.strip_prefix(from) {
+                    changes.push((id.clone(), to.join(relative)));
+                    break;
                 }
             }
         }
-
-        // Rewrite mods.library_path entries. We use a literal
-        // `previous` → `next` string prefix swap; both paths are
-        // absolute and canonicalised on insert.
-        let previous_prefix = previous.to_string_lossy().to_string();
-        let next_prefix = next.to_string_lossy().to_string();
-        for row in &rows {
-            let id: String = row.try_get("id")?;
-            let library_path: String = row.try_get("library_path")?;
-            if !library_path.starts_with(&previous_prefix) {
-                continue;
-            }
-            let rewritten = format!("{}{}", next_prefix, &library_path[previous_prefix.len()..]);
-            sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
-                .bind(&rewritten)
-                .bind(&id)
-                .execute(&mut *fence.transaction)
-                .await?;
-            report.relocated.push(id);
-        }
-
-        Ok((report, previously_enabled))
-    }
-
-    /// Restore every previously-enabled Mod's junction while the writer fence
-    /// still excludes Game Session claims. The rows remain enabled throughout;
-    /// persisting a temporary disabled state would let a session claim strand
-    /// the remaining Mods as disabled.
-    async fn restore_relocated_junctions(
-        &self,
-        previously_enabled: Vec<(String, GameCode)>,
-        fence: &mut library_mutation::LibraryMutationFence,
-    ) -> Vec<JunctionRestoreFailure> {
-        let mut failures = Vec::new();
-        for (id, game) in previously_enabled {
-            if let Err(error) = self.restore_relocated_junction(&id, game, fence).await {
-                failures.push(JunctionRestoreFailure {
-                    mod_id: id,
-                    game,
-                    kind: error.surface_failure_kind(),
-                    error: error.to_string(),
-                });
-            }
-        }
-
-        failures
-    }
-
-    async fn restore_relocated_junction(
-        &self,
-        id: &str,
-        game: GameCode,
-        fence: &mut library_mutation::LibraryMutationFence,
-    ) -> Result<()> {
-        let game_row = sqlx::query("SELECT install_path FROM games WHERE code = ?")
-            .bind(game.as_str())
-            .fetch_one(&mut *fence.transaction)
-            .await?;
-        let install = game_row
-            .try_get::<Option<String>, _>("install_path")?
-            .map(PathBuf::from);
-        let Some(install) = install else {
-            return Ok(());
-        };
-        let mods_dir = install.join("Mods");
-        std::fs::create_dir_all(&mods_dir).map_err(|source| Error::Io {
-            path: mods_dir.clone(),
-            source,
-        })?;
-        let row = sqlx::query("SELECT junction_dir_name, library_path FROM mods WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *fence.transaction)
-            .await?;
-        let junction_dir_name: String = row.try_get("junction_dir_name")?;
-        let library_path = PathBuf::from(row.try_get::<String, _>("library_path")?);
-        let target = self
-            .junction_target_for(id, &library_path, &mut *fence.transaction)
-            .await?;
-        let link = mods_dir.join(junction_dir_name);
-        volume::require_ntfs_pair(&mods_dir, &target)?;
-        junction::create(&link, &target)?;
-        self.crash_point(crash_points::RELOCATE_AFTER_JUNCTION_RESTORE);
-
-        Ok(())
+        library_move::MoveJournal::prepare(self, setting, value, &moves, changes, Vec::new(), fence)
+            .await
     }
 
     /// Adopt an already-extracted folder into the Library as a Mod with
@@ -3677,11 +3562,19 @@ impl Core {
                 expected: profile.executable_candidates.join(" or "),
             });
         }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if get_setting(&mut *transaction, library_move::JOURNAL_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(Error::LibraryRelocationPending);
+        }
         sqlx::query("UPDATE games SET install_path = ? WHERE code = ?")
             .bind(path.to_string_lossy().as_ref())
             .bind(game.as_str())
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -4223,6 +4116,13 @@ impl Core {
     /// `ensure_no_active_session()` to surface a friendlier error before
     /// any side effects happen.
     pub async fn start_session(&self, info: &SessionInfo) -> Result<()> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if get_setting(&mut *transaction, library_move::JOURNAL_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(Error::LibraryRelocationPending);
+        }
         sqlx::query(
             "INSERT INTO active_session (id, game_code, pid, started_at)
              VALUES (1, ?, ?, ?)",
@@ -4230,8 +4130,9 @@ impl Core {
         .bind(info.game.as_str())
         .bind(info.pid as i64)
         .bind(info.started_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -4252,6 +4153,12 @@ impl Core {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         self.prune_stale_session_launch_claims(&mut transaction)
             .await?;
+        if get_setting(&mut *transaction, library_move::JOURNAL_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(Error::LibraryRelocationPending);
+        }
         if let Some(mod_id) =
             library_ownership::LibraryOwnershipSnapshot::enabled_transition_mod_ids(
                 &mut transaction,
@@ -4867,8 +4774,8 @@ pub struct MoveReport {
     /// for the per-game case).
     pub moved_directories: Vec<PathBuf>,
     /// Previously-enabled Mods whose Junction could not be recreated. The
-    /// authoritative Library move still committed; Rebuild Junctions retries
-    /// these reconstructible projections from the committed rows.
+    /// authoritative Library move committed; the journal retains the old
+    /// copies while Retry Library move or startup repairs these projections.
     pub failed_junction_restores: Vec<JunctionRestoreFailure>,
     /// `true` when GMM repaired a legacy configured-root overlap by changing
     /// only the setting, without reading or relocating the old tree.
@@ -4890,38 +4797,6 @@ pub struct JunctionRestoreFailure {
     pub game: GameCode,
     pub kind: error::SurfaceFailureKind,
     pub error: String,
-}
-
-/// Move `from` to `to`. Prefer atomic rename; fall back to recursive
-/// copy + delete when rename fails (typically EXDEV, cross-volume).
-fn move_subtree(from: &Path, to: &Path, report: &mut MoveReport) -> Result<()> {
-    if filesystem::symlink_metadata_if_exists(from)
-        .map_err(|source| Error::Io {
-            path: from.to_path_buf(),
-            source,
-        })?
-        .is_none()
-    {
-        return Ok(());
-    }
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    match std::fs::rename(from, to) {
-        Ok(()) => {}
-        Err(_) => {
-            copy_dir_recursive(from, to, None)?;
-            std::fs::remove_dir_all(from).map_err(|source| Error::Io {
-                path: from.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    report.moved_directories.push(to.to_path_buf());
-    Ok(())
 }
 
 fn require_reinstall_directory(path: &Path) -> Result<()> {

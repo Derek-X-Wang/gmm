@@ -230,7 +230,7 @@ it.each(scopes)("reports each Junction failure and invalid Variant separately on
   expect(within(invalid).getAllByRole("listitem")).toHaveLength(1);
   expect(invalid).toHaveTextContent("Saved Variant invalid C");
   expect(invalid).not.toHaveTextContent(/Junction locked/);
-  const retryable = panel.getByText(/Use “Rebuild junctions”/).parentElement!;
+  const retryable = panel.getByText(/“Retry Library move”/).parentElement!;
   expect(retryable).toHaveTextContent(/2 enabled Mods/);
   expect(within(retryable).getAllByRole("listitem")).toHaveLength(2);
   expect(retryable).toHaveTextContent("Junction locked A");
@@ -425,4 +425,29 @@ it.each(["page", "back"])("keeps the sibling audit after the Library group and o
   else await userEvent.click(screen.getByRole("button", { name: "Open Settings again" }));
   expect(screen.getByRole("region", { name: "Unreferenced Library folders and duplicate Mod records" })).toBe(audit);
   expect(within(audit).getByRole("button", { name: "Inspect" })).toBeVisible();
+});
+
+it.each(scopes)("retries the recorded move in $page even when the path is unchanged", async ({ page, region: name, label, command }) => {
+  const target = "D:\\Library";
+  paths.pendingMove = { game: page === "gmm" ? null : page, path: target };
+  if (page === "gmm") {
+    paths.rootOverride = target;
+    paths.effectiveRoot = target;
+  } else {
+    paths.perGameOverrides[page] = target;
+    paths.perGameEffective[page] = target;
+  }
+  const originalMove = move;
+  move = async (name, args) => {
+    paths.pendingMove = null;
+    return originalMove(name, args);
+  };
+  setup(page);
+  const panel = await region(name);
+  expect(await panel.findByRole("textbox", { name: label })).toBeDisabled();
+  await userEvent.click(panel.getByRole("button", { name: "Retry Library move" }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0]).toEqual([command, page === "gmm" ? { path: target } : { game: page, path: target }]);
+  expect(await panel.findByText("Library move completed.")).toBeVisible();
+  await waitFor(() => expect(panel.queryByRole("button", { name: "Retry Library move" })).toBeNull());
 });
