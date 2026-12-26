@@ -349,6 +349,28 @@ fn explicit_light_flags_keep_canonical_origin_and_do_not_mask_object_id() {
                             .any(|entry| entry.plugin.path == "light-edit.esp")
                 ));
         }
+        // A bad light-origin record must itself be rejected, even when every
+        // referencing editor is otherwise structurally valid.
+        let mut too_large = input.clone();
+        too_large.plugins[2].records.push(Record {
+            local_form_id: 0x01001800,
+            signature: *b"GLOB",
+            flags: 0,
+        });
+        too_large.plugins.last_mut().unwrap().records.push(Record {
+            local_form_id: 0x1800,
+            signature: *b"GLOB",
+            flags: 0,
+        });
+        let report = evaluate(too_large);
+        assert!(report.exceptions.contains(&Exception {
+            subject: "light.esl".into(),
+            reason: Reason::InvalidRecordIdentity,
+        }));
+        assert!(report
+            .record_overlaps
+            .iter()
+            .all(|overlap| overlap.key.object_id != 0x1800));
     }
 }
 
