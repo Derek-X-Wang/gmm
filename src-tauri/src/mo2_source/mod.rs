@@ -161,9 +161,7 @@ fn lines(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, Error> {
     {
         return Err(Error::UnsupportedFormat);
     }
-    Ok(content
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#')))
+    Ok(content.lines().filter(|line| !line.trim().is_empty()))
 }
 
 // Check the syntax of ignored values too. Qt supports multiline quoted
@@ -186,14 +184,25 @@ fn single_line_ini_value(value: &str) -> bool {
 
 fn configuration(bytes: &[u8], root: &Path) -> Result<Game, Error> {
     let mut section = "";
+    let mut open_hash_line = false;
     let mut fields = BTreeMap::new();
     for raw in lines(bytes)? {
         let line = raw.trim();
-        // Full-line comments may be indented and may contain arbitrary text.
-        if line.starts_with(';') || line.starts_with('#') {
+        // Full-line comments may be indented. Only ';' starts a comment in Qt:
+        // a '#' line with an open quote or continuation can absorb later lines.
+        if line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('#') {
+            open_hash_line |= !single_line_ini_value(line);
             continue;
         }
         if line.starts_with('[') {
+            // Do not guess where an open '#' line ends: this header may be
+            // part of it, leaving subsequent keys in the previous section.
+            if open_hash_line {
+                return Err(Error::UnsupportedFormat);
+            }
             let header = line
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
@@ -222,12 +231,13 @@ fn configuration(bytes: &[u8], root: &Path) -> Result<Game, Error> {
         {
             return Err(Error::UnsupportedFormat);
         }
-        // Qt's INI keys may be escaped. Refuse an encoded key in the sections
-        // that control discovery because it could conceal a second path key.
+        // Qt's INI keys may be escaped, and '/' separates sections from keys.
+        // Refuse both in the sections that control discovery because they
+        // could conceal a second path key.
         if matches!(
             section.to_ascii_lowercase().as_str(),
             "general" | "settings"
-        ) && key.contains(['%', '\\'])
+        ) && key.contains(['%', '\\', '/'])
         {
             return Err(Error::UnsupportedFormat);
         }
@@ -276,7 +286,7 @@ fn unique<T>(
 ) -> Result<Vec<T>, Error> {
     let mut seen = BTreeSet::new();
     let mut output = Vec::new();
-    for line in lines(bytes)? {
+    for line in lines(bytes)?.filter(|line| !line.starts_with('#')) {
         let (id, value) = entry(line)?;
         if !seen.insert(id) {
             return Err(Error::DuplicateName);

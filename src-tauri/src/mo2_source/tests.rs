@@ -213,13 +213,23 @@ fn unsupported_ini_forms_cannot_hide_profile_redirects() {
         ("multiline quoted value", "[General]\ngameName=Fallout 4\n[Settings]\nignored=\"text\n[Other]\nclosing=value\"\nprofiles_directory=../elsewhere\n"),
         ("continued value", "[General]\ngameName=Fallout 4\n[Settings]\nignored=text\\\n[Other]\nprofiles_directory=../elsewhere\n"),
         ("malformed header", "[General]\ngameName=Fallout 4\n[Settings x=1\nprofiles_directory=../elsewhere\n"),
+        // To Qt, '#' starts an ordinary line that can absorb the next header.
+        ("continued # line", "[General]\ngameName=Fallout 4\n[Settings]\n# note\\\n[Other]\nprofiles_directory=../elsewhere\n"),
+        ("continued # line with CRLF", "[General]\r\ngameName=Fallout 4\r\n[Settings]\r\n# note\\\r\n[Other]\r\nprofiles_directory=../elsewhere\r\n"),
+        ("open quote in # line", "[General]\ngameName=Fallout 4\n[Settings]\n# note \"\n[Other]\nclosing=\"value\"\nprofiles_directory=../elsewhere\n"),
+        ("open quote in indented # line", "[General]\ngameName=Fallout 4\n[Settings]\n  # note \"\nignored=1\n[Other]\nprofiles_directory=../elsewhere\n"),
+        ("# line quote closed and reopened", "[General]\ngameName=Fallout 4\n[Settings]\n# note \"\nignored=a\"b;c\"\n# note \"\n[Other]\nprofiles_directory=../elsewhere\n"),
+        // General keys have no prefix, so a slash can name another section.
+        ("Settings path key in General", "[General]\ngameName=Fallout 4\nSettings/profiles_directory=../elsewhere\n"),
+        ("Settings path key in lowercase general", "[general]\ngameName=Fallout 4\nsettings/base_directory = ../elsewhere\n"),
     ];
     let mut failures = Vec::new();
     for (label, config) in cases {
         fixture.config(config);
         let before = contents(&fixture.root);
-        if fixture.snapshot() != Err(Error::UnsupportedFormat) {
-            failures.push(label);
+        let actual = fixture.snapshot();
+        if actual != Err(Error::UnsupportedFormat) {
+            failures.push((label, actual));
         }
         assert_eq!(contents(&fixture.root), before, "{label}");
     }
@@ -238,6 +248,20 @@ fn full_line_ini_comments_and_single_line_quoted_values_are_harmless() {
     let before = contents(&fixture.root);
     assert_eq!(fixture.snapshot().unwrap(), baseline);
     assert_eq!(contents(&fixture.root), before);
+}
+
+#[test]
+fn balanced_hash_comments_before_headers_and_unrelated_slashes_are_harmless() {
+    let fixture = Fixture::new("Fallout 4", false);
+    fixture.write("modlist.txt", "+Default Root Mod\n");
+    let baseline = fixture.snapshot().unwrap();
+    let config = "# before first section\n[General]\n# a \"quoted\" note about C:\\Games\\Example here\ngameName=Fallout 4\n; open quote \" and trailing backslash\\\n[Settings]\n  # [Other]\nprofiles_directory=%BASE_DIR%/profiles\n# done\n[Plugins]\nExample/option=a/b\n";
+    for config in [config.to_owned(), config.replace('\n', "\r\n")] {
+        fixture.config(&config);
+        let before = contents(&fixture.root);
+        assert_eq!(fixture.snapshot().unwrap(), baseline);
+        assert_eq!(contents(&fixture.root), before);
+    }
 }
 
 #[test]
