@@ -431,7 +431,153 @@ async fn relocation_repairs_manually_moved_global_and_per_game_libraries() {
 }
 
 #[tokio::test]
-async fn relocation_refuses_when_missing_mod_has_no_verified_destination() {
+async fn relocation_allows_stale_missing_mod_and_uncreated_override() {
+    for per_game in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let old = root.join("library");
+        let new = root.join("relocated");
+        let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+        let core = Core::new(old.clone(), &db_url).await.unwrap();
+        core.set_library_path_for_game(GameCode::Srmi, Some(&old.join("srmi")))
+            .await
+            .unwrap();
+        let (healthy, link) =
+            make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Healthy").await;
+        let stale = make_mod(&core, GameCode::Gimi, "Stale", &root.join("fixture-stale")).await;
+        let detached = root.join("detached");
+        fs::rename(&stale.library_path, &detached).unwrap();
+        let report = if per_game {
+            core.set_library_path_for_game(GameCode::Gimi, Some(&new))
+                .await
+        } else {
+            core.set_library_root(Some(&new)).await
+        }
+        .expect("missing Mod and empty override must not block healthy relocation");
+        let new_game = if per_game {
+            new.clone()
+        } else {
+            new.join("gimi")
+        };
+        assert_repaired_relocation(&core, &healthy, &new_game.join(&healthy.id), &link).await;
+        let rows = core.list_mods(GameCode::Gimi).await.unwrap();
+        let row = rows.iter().find(|row| row.id == stale.id).unwrap();
+        assert_eq!(row.library_path, new_game.join(&stale.id));
+        assert!(!row.library_path.exists());
+        assert_eq!(
+            fs::read(detached.join("merged.ini")).unwrap(),
+            b"[TextureOverride]\nhash=1\n"
+        );
+        assert_eq!(report.relocated.len(), 2);
+        let imported = make_mod(
+            &core,
+            GameCode::Gimi,
+            "After move",
+            &root.join("after-move"),
+        )
+        .await;
+        assert_eq!(imported.library_path.parent().unwrap(), new_game);
+    }
+}
+
+// A dangling root alias simulates the unavailable old namespace without
+// unmounting a real device. Real Windows volume behavior belongs to CI.
+#[cfg(unix)]
+#[tokio::test]
+async fn relocation_allows_unresolvable_old_root_repair_reset_and_import() {
+    for per_game in [false, true] {
+        for (recovered, reset_directly) in [(false, false), (true, false), (false, true)] {
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let default = root.join("default");
+            let mounted = root.join("mounted");
+            let old = root.join("old-volume");
+            let new = if reset_directly {
+                default.clone()
+            } else {
+                root.join("new-volume")
+            };
+            let detached = root.join("detached");
+            let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+            let core = Core::new(default.clone(), &db_url).await.unwrap();
+            fs::create_dir(&mounted).unwrap();
+            gmm_lib::core::junction::create(&old, &mounted).unwrap();
+            if per_game {
+                core.set_library_path_for_game(GameCode::Gimi, Some(&old.join("gimi")))
+                    .await
+                    .unwrap();
+            } else {
+                core.set_library_root(Some(&old)).await.unwrap();
+            }
+            let (installed, link) =
+                make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Old volume").await;
+            fs::rename(&mounted, if recovered { &new } else { &detached }).unwrap();
+            assert!(fs::canonicalize(&old).is_err());
+            let new_game = new.join("gimi");
+            let report = if per_game {
+                core.set_library_path_for_game(
+                    GameCode::Gimi,
+                    (!reset_directly).then_some(new_game.as_path()),
+                )
+                .await
+            } else {
+                core.set_library_root((!reset_directly).then_some(new.as_path()))
+                    .await
+            }
+            .expect("unresolvable old root must not prevent recovery or changing root");
+            assert_eq!(report.relocated, vec![installed.id.clone()]);
+            if recovered {
+                assert_repaired_relocation(&core, &installed, &new_game.join(&installed.id), &link)
+                    .await;
+            } else {
+                assert_eq!(
+                    core.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
+                    new_game.join(&installed.id)
+                );
+                let detached_game = detached.join("gimi");
+                assert_eq!(
+                    fs::read(detached_game.join(&installed.id).join("nested/文件.bin")).unwrap(),
+                    [0, 255, 3, 7]
+                );
+            }
+            let imported = make_mod(
+                &core,
+                GameCode::Gimi,
+                "After loss",
+                &root.join("after-loss"),
+            )
+            .await;
+            assert_eq!(imported.library_path.parent().unwrap(), new_game);
+            if per_game {
+                core.set_library_path_for_game(GameCode::Gimi, None)
+                    .await
+                    .unwrap();
+            } else {
+                core.set_library_root(None).await.unwrap();
+            }
+            let after_reset = make_mod(
+                &core,
+                GameCode::Gimi,
+                "After reset",
+                &root.join("after-reset"),
+            )
+            .await;
+            assert_eq!(
+                after_reset.library_path.parent().unwrap(),
+                default.join("gimi")
+            );
+            assert!(core
+                .audit_library(GameCode::Gimi)
+                .await
+                .unwrap()
+                .unreferenced
+                .is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn relocation_refuses_a_link_at_the_missing_mod_destination() {
     let tmp = TempDir::new().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let old = root.join("library");
@@ -442,27 +588,6 @@ async fn relocation_refuses_when_missing_mod_has_no_verified_destination() {
         make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Missing").await;
     let detached = root.join("detached");
     fs::rename(&old, &detached).unwrap();
-
-    core.set_library_root(Some(&new))
-        .await
-        .expect_err("missing source without destination must refuse");
-    assert_eq!(core.resolved_library_root().await.unwrap(), old);
-    assert_eq!(
-        core.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
-        installed.library_path
-    );
-    assert!(fs::symlink_metadata(&link).is_ok());
-    assert_eq!(
-        fs::read(
-            detached
-                .join("gimi")
-                .join(&installed.id)
-                .join("nested/文件.bin")
-        )
-        .unwrap(),
-        [0, 255, 3, 7]
-    );
-    assert!(!new.exists());
 
     // An alias at the expected address is still uncertain evidence.
     let destination = new.join("gimi").join(&installed.id);
@@ -479,6 +604,23 @@ async fn relocation_refuses_when_missing_mod_has_no_verified_destination() {
     );
     assert_eq!(core.resolved_library_root().await.unwrap(), old);
     assert!(fs::symlink_metadata(&link).is_ok());
+    assert_eq!(
+        fs::read(detached_mod.join("nested/文件.bin")).unwrap(),
+        [0, 255, 3, 7]
+    );
+    // A game-directory link at the proposed destination can also point
+    // outside the selected new root, even if the Mod leaf is ordinary.
+    fs::rename(new.join("gimi"), root.join("saved-fixture")).unwrap();
+    gmm_lib::core::junction::create(&new.join("gimi"), &detached.join("gimi")).unwrap();
+    let error = core
+        .set_library_root(Some(&new))
+        .await
+        .expect_err("external destination namespace must refuse");
+    assert!(
+        matches!(error, Error::Io { ref path, ref source } if path == &destination && source.kind() == std::io::ErrorKind::InvalidInput),
+        "{error}"
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
     assert_eq!(
         fs::read(detached_mod.join("nested/文件.bin")).unwrap(),
         [0, 255, 3, 7]
@@ -563,7 +705,7 @@ async fn global_relocation_resolves_a_legacy_alias_before_moving() {
 }
 
 #[tokio::test]
-async fn global_relocation_refuses_a_path_that_traverses_a_moved_subtree_to_an_external_target() {
+async fn global_relocation_moves_an_outward_link_spelling_without_moving_its_target() {
     let tmp = TempDir::new().expect("tmp");
     let root = fs::canonicalize(tmp.path()).expect("canonical fixture root");
     let old = root.join("library");
@@ -581,25 +723,92 @@ async fn global_relocation_refuses_a_path_that_traverses_a_moved_subtree_to_an_e
     let aliased_mod = alias.join(&external.id);
     persist_mod_library_path(&tmp, &external.id, &aliased_mod).await;
 
-    let error = core
+    let report = core
         .set_library_root(Some(&new))
         .await
-        .expect_err("ambiguous path must refuse");
-    assert!(
-        matches!(error, Error::Io { ref path, ref source } if path == &aliased_mod && source.kind() == std::io::ErrorKind::InvalidInput),
-        "{error}"
-    );
-    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+        .expect("move the link entry with its parent");
+    assert_eq!(core.resolved_library_root().await.unwrap(), new);
+    let mapped = new.join("gimi").join("external-alias").join(&external.id);
     assert_eq!(
         core.list_mods(GameCode::Srmi).await.unwrap()[0].library_path,
-        aliased_mod
+        mapped
     );
-    assert!(child.library_path.join("merged.ini").is_file());
+    assert_eq!(
+        fs::canonicalize(&mapped).unwrap(),
+        fs::canonicalize(&external.library_path).unwrap()
+    );
+    assert!(new
+        .join("gimi")
+        .join(&child.id)
+        .join("merged.ini")
+        .is_file());
     assert_eq!(
         fs::read(external.library_path.join("merged.ini")).unwrap(),
         b"[TextureOverride]\nhash=1\n"
     );
-    assert!(!new.exists());
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        custom
+    );
+    assert_eq!(report.relocated.len(), 2);
+    assert!(core
+        .audit_library(GameCode::Srmi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+#[tokio::test]
+async fn global_relocation_moves_a_game_root_link_but_preserves_direct_external_records() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let target = root.join("external-target");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let (linked, link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Linked root").await;
+    fs::rename(old.join("gimi"), &target).unwrap();
+    gmm_lib::core::junction::create(&old.join("gimi"), &target).unwrap();
+    core.set_library_path_for_game(GameCode::Srmi, Some(&target))
+        .await
+        .unwrap();
+    let (external, external_link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Srmi, "External Mod").await;
+    let report = core
+        .set_library_root(Some(&new))
+        .await
+        .expect("ordinary linked source relocation");
+    assert_repaired_relocation(&core, &linked, &new.join("gimi").join(&linked.id), &link).await;
+    assert_eq!(
+        core.list_mods(GameCode::Srmi).await.unwrap()[0].library_path,
+        external.library_path
+    );
+    assert_eq!(
+        fs::canonicalize(&external_link).unwrap(),
+        fs::canonicalize(&external.library_path).unwrap()
+    );
+    assert_eq!(
+        fs::read(external.library_path.join("nested/文件.bin")).unwrap(),
+        [0, 255, 3, 7]
+    );
+    assert_eq!(report.relocated, vec![linked.id]);
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        target
+    );
+    assert!(core
+        .audit_library(GameCode::Srmi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
 }
 
 #[cfg(windows)]
