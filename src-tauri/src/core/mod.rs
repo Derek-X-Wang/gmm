@@ -598,8 +598,8 @@ impl Core {
 
         volume::require_ntfs(&next)?;
 
-        // Move every game's subtree from previous to next. Per-game
-        // overrides are unaffected — they're absolute and live elsewhere.
+        // Move every game's subtree from previous to next. Independent
+        // per-game overrides keep their existing paths.
         let (mut report, previously_enabled) = self
             .move_root(&previous, &next, /* per_game */ None, &mut fence)
             .await?;
@@ -714,13 +714,17 @@ impl Core {
         per_game: Option<GameCode>,
         fence: &mut library_mutation::LibraryMutationFence,
     ) -> Result<(MoveReport, Vec<(String, GameCode)>)> {
-        let cleanup_roots: Vec<PathBuf> = match per_game {
-            Some(_) => vec![previous.to_path_buf()],
+        let moves: Vec<(PathBuf, PathBuf)> = match per_game {
+            Some(_) => vec![(previous.to_path_buf(), next.to_path_buf())],
             None => games::GAME_PROFILES
                 .iter()
-                .map(|profile| previous.join(profile.code.as_str()))
+                .map(|profile| {
+                    let name = profile.code.as_str();
+                    (previous.join(name), next.join(name))
+                })
                 .collect(),
         };
+        let cleanup_roots: Vec<_> = moves.iter().map(|(from, _)| from.clone()).collect();
         if library_recovery::has_owned_delete_quarantine(&cleanup_roots)? {
             return Err(Error::LibraryRelocationBlockedByCleanup);
         }
@@ -771,6 +775,94 @@ impl Core {
                     .await?
             }
         };
+
+        // Classify paths before moving any directories, while existing alias
+        // spellings can still be resolved. Missing paths retain their normal
+        // component-wise mapping, so a retry can reconnect relocated Mods.
+        let sources: Vec<_> = moves
+            .iter()
+            .map(|(from, to)| RelocationSource::new(from, to))
+            .collect();
+        let mut rewritten_mods = Vec::new();
+        let mut recovery_paths: Option<std::collections::HashSet<PathBuf>> = None;
+        for row in &rows {
+            let path: String = row.try_get("library_path")?;
+            if let Some(destination) = relocation_destination(Path::new(&path), &sources) {
+                let id: String = row.try_get("id")?;
+                // A missing entry is allowed to stay missing. When an exact
+                // projected destination already exists, however, do not
+                // reconnect a missing Mod to a link or another known owner.
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "an unavailable source spelling only selects validation of an existing projected destination; the ordinary move still handles filesystem errors"
+                )]
+                let source_unavailable = std::fs::symlink_metadata(&path).is_err();
+                if source_unavailable {
+                    if let Some(metadata) = filesystem::symlink_metadata_if_exists(&destination)
+                        .map_err(|source| Error::Io {
+                            path: destination.clone(),
+                            source,
+                        })?
+                    {
+                        if !metadata.is_dir()
+                            || library_audit::is_link_or_reparse_point(&metadata)
+                            || Ulid::from_string(&id).is_err()
+                            || destination.file_name() != Some(std::ffi::OsStr::new(&id))
+                            || !filesystem::library_path_within(&destination, next)?
+                        {
+                            return Err(Error::Io {
+                                path: destination,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "Already-moved Mod destination is not an ordinary directory with its recorded ID",
+                                ),
+                            });
+                        }
+                        // Resolve known owners once per recovery, without
+                        // making an unrelated unavailable path a move gate.
+                        if recovery_paths.is_none() {
+                            let paths: Vec<String> =
+                                sqlx::query_scalar("SELECT library_path FROM mods")
+                                    .fetch_all(&mut *fence.transaction)
+                                    .await?;
+                            recovery_paths = Some(
+                                paths
+                                    .into_iter()
+                                    .flat_map(|path| {
+                                        let path = PathBuf::from(path);
+                                        [canonicalized_or_original(&path), path]
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        if recovery_paths.as_ref().is_some_and(|paths| {
+                            paths.contains(&destination)
+                                || paths.contains(&canonicalized_or_original(&destination))
+                        }) {
+                            return Err(Error::Io {
+                                path: destination,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::AlreadyExists,
+                                    "Already-moved Library directory has another owner",
+                                ),
+                            });
+                        }
+                    }
+                }
+                rewritten_mods.push((id, destination));
+            }
+        }
+        let mut rewritten_overrides = Vec::new();
+        if per_game.is_none() {
+            for profile in games::GAME_PROFILES {
+                let key = keys::library_root_for_game(profile.code);
+                if let Some(path) = get_setting(&mut *fence.transaction, &key).await? {
+                    if let Some(destination) = relocation_destination(Path::new(&path), &sources) {
+                        rewritten_overrides.push((key, destination));
+                    }
+                }
+            }
+        }
 
         // A Mod whose interrupted enable/disable was released has no
         // trustworthy `enabled` flag (#462). Relocation would drop and rebuild
@@ -828,48 +920,25 @@ impl Core {
             source,
         })?;
 
-        match per_game {
-            Some(_) => {
-                // The whole `previous` directory is a single game's
-                // subtree; move it whole.
-                move_subtree(previous, next, &mut report)?;
-            }
-            None => {
-                // Global move: each game subdirectory under `previous`
-                // moves to the matching subdirectory under `next`.
-                for game in [
-                    GameCode::Gimi,
-                    GameCode::Srmi,
-                    GameCode::Zzmi,
-                    GameCode::Wwmi,
-                    GameCode::Himi,
-                    GameCode::Efmi,
-                ] {
-                    let from = previous.join(game.as_str());
-                    let to = next.join(game.as_str());
-                    move_subtree(&from, &to, &mut report)?;
-                }
-            }
+        for (from, to) in &moves {
+            move_subtree(from, to, &mut report)?;
         }
 
-        // Rewrite mods.library_path entries. We use a literal
-        // `previous` → `next` string prefix swap; both paths are
-        // absolute and canonicalised on insert.
-        let previous_prefix = previous.to_string_lossy().to_string();
-        let next_prefix = next.to_string_lossy().to_string();
-        for row in &rows {
-            let id: String = row.try_get("id")?;
-            let library_path: String = row.try_get("library_path")?;
-            if !library_path.starts_with(&previous_prefix) {
-                continue;
-            }
-            let rewritten = format!("{}{}", next_prefix, &library_path[previous_prefix.len()..]);
+        for (id, destination) in rewritten_mods {
             sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
-                .bind(&rewritten)
+                .bind(destination.to_string_lossy().as_ref())
                 .bind(&id)
                 .execute(&mut *fence.transaction)
                 .await?;
             report.relocated.push(id);
+        }
+        for (key, destination) in rewritten_overrides {
+            put_setting(
+                &mut *fence.transaction,
+                &key,
+                Some(destination.to_string_lossy().as_ref()),
+            )
+            .await?;
         }
 
         Ok((report, previously_enabled))
@@ -4937,6 +5006,97 @@ pub struct JunctionRestoreFailure {
     pub game: GameCode,
     pub kind: error::SurfaceFailureKind,
     pub error: String,
+}
+
+/// The entry being moved and, for ordinary directories, its resolved
+/// namespace. A linked source moves its entry, not the external target.
+struct RelocationSource<'a> {
+    from: &'a Path,
+    to: &'a Path,
+    entry: Option<PathBuf>,
+    directory: Option<PathBuf>,
+}
+
+impl<'a> RelocationSource<'a> {
+    fn new(from: &'a Path, to: &'a Path) -> Self {
+        let ordinary = filesystem::symlink_metadata_if_exists(from)
+            .ok()
+            .flatten()
+            .is_some_and(|metadata| {
+                metadata.is_dir() && !library_audit::is_link_or_reparse_point(&metadata)
+            });
+        Self {
+            from,
+            to,
+            entry: relocation_entry(from),
+            directory: ordinary
+                .then(|| filesystem::library_namespace(from).ok())
+                .flatten(),
+        }
+    }
+}
+
+// Resolve the parent spelling, retaining the last entry rather than following
+// a possible link at that entry. Failure supplies no additional evidence.
+fn relocation_entry(path: &Path) -> Option<PathBuf> {
+    Some(
+        filesystem::library_namespace(path.parent()?)
+            .ok()?
+            .join(path.file_name()?),
+    )
+}
+
+fn relocation_suffix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let suffix = path.strip_prefix(root).ok()?;
+    // Parent traversal can escape a subtree, especially through a Junction.
+    suffix
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        .then_some(suffix)
+}
+
+fn relocation_destination(path: &Path, sources: &[RelocationSource<'_>]) -> Option<PathBuf> {
+    // Literal whole-component spelling remains useful even if the old
+    // volume is unavailable. It also identifies entries that are themselves
+    // links, which a rename moves without moving their targets.
+    for source in sources {
+        if let Some(suffix) = relocation_suffix(path, source.from) {
+            return Some(if suffix.as_os_str().is_empty() {
+                source.to.to_path_buf()
+            } else {
+                source.to.join(suffix)
+            });
+        }
+    }
+    // Resolve ancestors from the root down, so a path through an aliased game
+    // directory retains the remaining spelling (including any child links).
+    // Canonical directories also recognize an external spelling of an actual
+    // moved child. Unavailable or ambiguous aliases are never a move gate.
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let Some(suffix) = relocation_suffix(path, ancestor) else {
+            continue;
+        };
+        let entry = relocation_entry(ancestor);
+        let resolved = filesystem::library_namespace(ancestor).ok();
+        for source in sources {
+            let relative = if entry.is_some() && entry == source.entry {
+                Some(Path::new(""))
+            } else {
+                resolved
+                    .as_deref()
+                    .zip(source.directory.as_deref())
+                    .and_then(|(path, root)| relocation_suffix(path, root))
+            };
+            if let Some(relative) = relative {
+                let mut destination = source.to.to_path_buf();
+                destination.extend(relative.iter());
+                destination.extend(suffix.iter());
+                return Some(destination);
+            }
+        }
+    }
+    None
 }
 
 /// Move `from` to `to`. Prefer atomic rename; fall back to recursive
