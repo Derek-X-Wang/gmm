@@ -1,0 +1,77 @@
+# Synthetic indie CLI experiment
+
+Linux only, with procfs, directory fsync, flock and filesystem support for
+renameat2 exclusive publication and atomic exchange. Other platforms refuse
+before accessing data. One generated ZIP, one explicitly selected fixture
+and one explicitly selected generated external save directory per independent
+data directory. A save is the regular, single-link file slot.dat, at most
+64 KiB, with content edits allowed in place. Each backup can be restored once,
+with idempotent retry of the same transaction. The tool refuses ownership
+ambiguity and retains all stages, receipts, previous generations and swapped
+files for inspection.
+
+Build and invoke from src-tauri on a Linux development environment with the
+repository's ordinary build prerequisites:
+
+```sh
+cargo build --locked --example indie_cli
+cli="$PWD/target/debug/examples/indie_cli"
+scratch=$(mktemp -d)
+"$cli" --data-dir "$scratch/state" init
+"$cli" --data-dir "$scratch/state" generate-zip "$scratch/generated.zip"
+"$cli" --data-dir "$scratch/state" add "$scratch/generated.zip"
+"$cli" --data-dir "$scratch/state" select fixture.bin
+"$cli" --data-dir "$scratch/state" launch fixture.bin
+"$cli" --data-dir "$scratch/state" generate-save "$scratch/save"
+"$cli" --data-dir "$scratch/state" set-save-dir "$scratch/save"
+generation=$("$cli" --data-dir "$scratch/state" backup slot.dat)
+printf 'synthetic edited save\n' > "$scratch/save/slot.dat"
+"$cli" --data-dir "$scratch/state" restore "$generation" --confirm
+cmp "$scratch/save/slot.dat" "$scratch/state/$generation/slot.dat"
+```
+
+Each invocation opens the isolated state afresh. The source-built CLI contains
+a fixed fixture mode which prints two messages and exits. The generated ZIP
+contains a data copy of that build and a text marker. Add uses GMM's ZIP
+planner/extractor with a smaller 256 MiB / four-entry budget; the input ZIP
+itself is also bounded. Select records the extracted fixture identity and
+SHA-256, which launch rechecks against the running kernel-pinned executable.
+Launch invokes only that running image in fixture mode, directly with a
+cleared environment and fixed arguments. The instance lock plus an inherited
+fixture flock fences commands until the child exits, including if its
+launcher is killed.
+
+The generated external directory is bound to its exact path, filesystem
+identity and the state that generated it. A chain of completed restore
+receipts records the permitted slot inode changes. Backup publishes a
+verified, uniquely named generation by exclusive rename. Restore verifies the
+selected backup and keeps a separate verified pre-restore copy before
+publishing its transaction witness. The staged replacement is exchanged
+atomically with the slot. Both inodes remain on disk. A fresh explicitly
+confirmed retry verifies the witness and both identities/digests to determine
+whether the exchange has already occurred, then verifies the live bytes
+before recording completion. Nothing is recursively removed.
+
+The test process may set GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE=1 on a
+restore invocation to kill that experiment process immediately after the
+exchange and directory sync, before the completion receipt. The tests
+assert SIGKILL and retry in a fresh process. This models process interruption
+on the same running system. Power loss, disk failure and hardware write-cache
+durability have not been tested. Receipts are local integrity/ownership
+records, with private directories and cooperative writers as the trust
+boundary. A hostile process with the same UID, privileged mount changes,
+and concurrent external game writes are outside this synthetic experiment;
+descriptor-relative access and before/after identity checks preserve evidence
+when a mismatch is observed. Do not point it at real games or saves.
+
+Ordinary CI discovers the example and integration test automatically. For
+focused local verification, build the example before running the named suite:
+
+```sh
+cargo build --locked -j 2 --example indie_cli
+cargo clippy --locked -j 2 --example indie_cli --test indie_cli -- -D warnings
+cargo test --locked -j 2 --test indie_cli -- --test-threads=2
+```
+
+The example is separate from GMM's desktop runtime, CLI, database, library,
+and game sessions. No installer or release integration is involved.
