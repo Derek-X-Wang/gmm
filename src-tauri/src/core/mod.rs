@@ -62,6 +62,7 @@ pub use library_audit::{
     DuplicateModGroup, DuplicateModRecord, DuplicateModVariant, DuplicateResolution,
     LibraryAuditReport, ReviewedDuplicateMod, UnreferencedLibraryDir,
 };
+pub use library_move::PendingLibraryMove;
 #[doc(hidden)]
 pub use library_mutation::{
     DURABLE_WITNESS_TABLES, ENABLED_TRANSITION_COLUMNS, IMPORTER_EVACUATION_COLUMNS,
@@ -570,7 +571,8 @@ impl Core {
     pub async fn set_library_root(&self, new_root: Option<&Path>) -> Result<MoveReport> {
         let setting = keys::library_root().to_string();
         let value = new_root.map(|p| p.to_string_lossy().into_owned());
-        if let Some((pending_setting, pending_value, report)) = self.resume_library_move().await? {
+        let request = self.snapshot_library_move_request().await?;
+        if let Some((pending_setting, pending_value, report)) = request.resumed {
             if pending_setting == setting && pending_value == value {
                 return Ok(report);
             }
@@ -578,8 +580,11 @@ impl Core {
                 return Err(Error::LibraryRelocationPending);
             }
         }
+        self.crash_point(crash_points::RELOCATE_AFTER_REQUEST_SNAPSHOT);
         let mut fence = self
             .begin_library_mutation(library_mutation::LibraryMutation::SetLibraryRoot)
+            .await?;
+        self.verify_library_move_request(&request.expected_outcome, &mut fence)
             .await?;
         let previous = self.configured_library_root_in_mutation(&mut fence).await?;
         let next = new_root
@@ -637,7 +642,8 @@ impl Core {
     ) -> Result<MoveReport> {
         let setting = keys::library_root_for_game(game);
         let value = new_path.map(|p| p.to_string_lossy().into_owned());
-        if let Some((pending_setting, pending_value, report)) = self.resume_library_move().await? {
+        let request = self.snapshot_library_move_request().await?;
+        if let Some((pending_setting, pending_value, report)) = request.resumed {
             if pending_setting == setting && pending_value == value {
                 return Ok(report);
             }
@@ -645,8 +651,11 @@ impl Core {
                 return Err(Error::LibraryRelocationPending);
             }
         }
+        self.crash_point(crash_points::RELOCATE_AFTER_REQUEST_SNAPSHOT);
         let mut fence = self
             .begin_library_mutation(library_mutation::LibraryMutation::SetLibraryPathForGame)
+            .await?;
+        self.verify_library_move_request(&request.expected_outcome, &mut fence)
             .await?;
         let previous = self
             .configured_library_root_for_in_mutation(game, &mut fence)

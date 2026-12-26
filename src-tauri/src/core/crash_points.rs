@@ -253,6 +253,14 @@ pub const RELOCATE_AFTER_MOD_SNAPSHOT: &str = "relocate.after_mod_snapshot";
 /// One private relocation copy has been verified, with the old Library intact.
 pub const RELOCATE_AFTER_STAGED_COPY: &str = "relocate.after_staged_copy";
 
+/// The prepared journal is durable, but authority has not changed and the
+/// writer fence is available to an explicit cancellation or concurrent retry.
+pub const RELOCATE_AFTER_PREPARED_JOURNAL: &str = "relocate.after_prepared_journal";
+
+/// A caller observed the pending request and outcome before obtaining the
+/// writer fence for a fresh move. The receipt must still match at that fence.
+pub const RELOCATE_AFTER_REQUEST_SNAPSHOT: &str = "relocate.after_request_snapshot";
+
 /// The new root and Mod rows committed. Recovery still owns the original copies
 /// and must finish the deployment projections before reclaiming them.
 pub const RELOCATE_AFTER_AUTHORITY_COMMIT: &str = "relocate.after_authority_commit";

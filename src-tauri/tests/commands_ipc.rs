@@ -229,7 +229,12 @@ fn library_paths_response_uses_camel_case() {
         per_game_effective,
         overlaps: Vec::new(),
         mod_overlaps: Vec::new(),
-        pending_move: None,
+        pending_move: Some(gmm_lib::core::PendingLibraryMove {
+            game: Some(GameCode::Gimi),
+            path: Some("/new".into()),
+            token: "recorded-token".into(),
+            can_cancel: true,
+        }),
     };
     let v = to_json(&lp);
     let obj = v.as_object().expect("object");
@@ -240,6 +245,10 @@ fn library_paths_response_uses_camel_case() {
     assert!(obj.contains_key("perGameEffective"));
     assert!(obj.contains_key("overlaps"));
     assert!(obj.contains_key("modOverlaps"));
+    assert_eq!(
+        obj.get("pendingMove").unwrap(),
+        &serde_json::json!({"game":"gimi", "path":"/new", "token":"recorded-token", "canCancel":true})
+    );
 }
 
 #[test]

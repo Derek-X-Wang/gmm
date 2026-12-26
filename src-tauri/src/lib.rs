@@ -242,6 +242,8 @@ pub fn run() {
             commands::delete_unreferenced_library_dir,
             commands::set_library_root,
             commands::set_library_path_for_game,
+            commands::retry_library_move,
+            commands::cancel_library_move,
             commands::fetch_latest_importer_release,
             commands::install_importer,
             commands::rollback_importer,

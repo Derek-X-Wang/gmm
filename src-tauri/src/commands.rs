@@ -27,7 +27,7 @@ use crate::core::variants::Variant;
 use crate::core::{
     Core, DeletedLibraryDir, DuplicateResolution, Error, GameCode, ImportZipOptions,
     ImporterEvacuationRecovery, InterruptedSessionLaunch, LibraryAuditReport, Mod, MoveReport,
-    ReinstallRecoveryOutcome, ReviewedDuplicateMod, SessionInfo,
+    PendingLibraryMove, ReinstallRecoveryOutcome, ReviewedDuplicateMod, SessionInfo,
 };
 use crate::runtime::launch::{self, LaunchOptions};
 use crate::runtime::SessionRuntime;
@@ -439,13 +439,6 @@ pub struct LibraryPaths {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PendingLibraryMove {
-    pub game: Option<GameCode>,
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LibraryRootOverlap {
     /// `None` means the global root; otherwise this is one explicit per-game
     /// override. Inherited per-game paths are covered by the global report.
@@ -550,12 +543,7 @@ pub async fn library_paths_for_core(core: &Core) -> CommandResult<LibraryPaths> 
         per_game_effective,
         overlaps,
         mod_overlaps,
-        pending_move: core
-            .pending_library_move()
-            .await
-            .surface(core)
-            .await?
-            .map(|(game, path)| PendingLibraryMove { game, path }),
+        pending_move: core.pending_library_move().await.surface(core).await?,
     })
 }
 
@@ -669,6 +657,18 @@ pub async fn set_library_path_for_game(
         .await
         .surface(&core)
         .await
+}
+
+/// Retry only the journal displayed in Settings. A stale retry never starts
+/// a new relocation or resolves a different pending request.
+#[tauri::command]
+pub async fn retry_library_move(core: State<'_, Core>, token: String) -> CommandResult<MoveReport> {
+    core.retry_library_move(&token).await.surface(&core).await
+}
+
+#[tauri::command]
+pub async fn cancel_library_move(core: State<'_, Core>, token: String) -> CommandResult<()> {
+    core.cancel_library_move(&token).await.surface(&core).await
 }
 
 #[derive(Debug, Serialize)]

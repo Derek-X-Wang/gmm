@@ -22,6 +22,73 @@ use super::{
 };
 
 pub(super) const JOURNAL_KEY: &str = "library.relocationJournal";
+const OUTCOME_KEY: &str = "library.relocationOutcome";
+
+/// Token and phase of the exact recovery request displayed in Settings.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLibraryMove {
+    pub game: Option<GameCode>,
+    pub path: Option<String>,
+    pub token: String,
+    pub can_cancel: bool,
+}
+
+/// Keep the last terminal result so an in-flight caller cannot confuse a
+/// cancelled journal with a successful recovery performed by another caller.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
+enum MoveOutcome {
+    Cancelled {
+        token: String,
+    },
+    Completed {
+        token: String,
+        setting: String,
+        value: Option<String>,
+        report: MoveReport,
+    },
+}
+
+type ResumedMove = (String, Option<String>, MoveReport);
+
+pub(super) struct LibraryMoveRequestSnapshot {
+    pub(super) resumed: Option<ResumedMove>,
+    pub(super) expected_outcome: Option<String>,
+}
+
+impl MoveOutcome {
+    async fn load(connection: &mut SqliteConnection) -> Result<Option<Self>> {
+        let Some(json) = settings::get(connection, OUTCOME_KEY).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|e| uncertain(Path::new(OUTCOME_KEY), &e.to_string()))
+    }
+
+    async fn store(&self, connection: &mut SqliteConnection) -> Result<()> {
+        let json = serde_json::to_string(self)
+            .map_err(|e| uncertain(Path::new(OUTCOME_KEY), &e.to_string()))?;
+        settings::put(connection, OUTCOME_KEY, Some(&json)).await
+    }
+}
+
+async fn library_settings(
+    fence: &mut LibraryMutationFence,
+) -> Result<Vec<(String, Option<String>)>> {
+    let keys = std::iter::once(settings::keys::library_root().to_string()).chain(
+        super::games::GAME_PROFILES
+            .iter()
+            .map(|profile| settings::keys::library_root_for_game(profile.code)),
+    );
+    let mut values = Vec::new();
+    for key in keys {
+        let value = settings::get(&mut *fence.transaction, &key).await?;
+        values.push((key, value));
+    }
+    Ok(values)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +103,10 @@ pub(super) struct MoveJournal {
     copies: Vec<CopyEntry>,
     trees: Vec<SourceTree>,
     committed: bool,
+    // Older prepared journals do not have this snapshot. Their effective
+    // authority can still be checked against the recorded game tree paths.
+    #[serde(default)]
+    previous_settings: Option<Vec<(String, Option<String>)>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -561,6 +632,7 @@ impl MoveJournal {
             copies: Vec::new(),
             trees: Vec::new(),
             committed: false,
+            previous_settings: Some(library_settings(fence).await?),
         };
         // Only affected deployments participate. Preflight them while the old
         // Library and its links are still authoritative.
@@ -944,6 +1016,86 @@ impl MoveJournal {
         Ok(())
     }
 
+    async fn verify_precommit_authority(
+        &self,
+        core: &Core,
+        fence: &mut LibraryMutationFence,
+    ) -> Result<()> {
+        self.verify_rows(&mut fence.transaction).await?;
+        if let Some(previous) = &self.previous_settings {
+            if library_settings(fence).await? != *previous {
+                return Err(uncertain(
+                    Path::new(JOURNAL_KEY),
+                    "the original Library settings changed",
+                ));
+            }
+        }
+        let global = core.configured_library_root_in_mutation(fence).await?;
+        let moves: Vec<_> = match self.game_scope()? {
+            Some(game) => {
+                let from = core
+                    .configured_library_root_for_in_mutation(game, fence)
+                    .await?;
+                let to = self
+                    .value
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| global.join(game.as_str()));
+                vec![(from, to)]
+            }
+            None => {
+                let next = self
+                    .value
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| core.default_library_root.clone());
+                super::games::GAME_PROFILES
+                    .iter()
+                    .map(|profile| {
+                        (
+                            global.join(profile.code.as_str()),
+                            next.join(profile.code.as_str()),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        if moves.len() != self.trees.len()
+            || !moves
+                .iter()
+                .zip(&self.trees)
+                .all(|((from, to), tree)| from == &tree.from && to == &tree.to)
+        {
+            return Err(uncertain(
+                Path::new(JOURNAL_KEY),
+                "the recorded authoritative Library paths changed",
+            ));
+        }
+        // A legacy journal has no raw setting snapshot. Only verify moved
+        // overrides whose current old spelling maps literally to the recorded
+        // destination; no disk access is needed to cancel a prepared move.
+        if self.previous_settings.is_none() {
+            for (key, destination) in &self.overrides {
+                let current = settings::get(&mut *fence.transaction, key)
+                    .await?
+                    .map(PathBuf::from);
+                let matches = current.as_ref().is_some_and(|current| {
+                    moves.iter().any(|(from, to)| {
+                        super::relocation_suffix(current, from)
+                            .is_some_and(|suffix| to.join(suffix) == *destination)
+                    })
+                });
+                if !matches {
+                    return Err(uncertain(
+                        Path::new(JOURNAL_KEY),
+                        "the original Library override cannot be verified",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn store(&self, connection: &mut SqliteConnection) -> Result<()> {
         let json = serde_json::to_string(self)
             .map_err(|e| uncertain(Path::new(JOURNAL_KEY), &e.to_string()))?;
@@ -951,16 +1103,64 @@ impl MoveJournal {
     }
 }
 
+fn decode_journal(json: &str) -> Result<MoveJournal> {
+    serde_json::from_str(json).map_err(|e| uncertain(Path::new(JOURNAL_KEY), &e.to_string()))
+}
+
 impl Core {
-    /// The exact pending request can be retried through the normal Settings API.
-    pub async fn pending_library_move(&self) -> Result<Option<(Option<GameCode>, Option<String>)>> {
+    /// The exact pending request can be retried or, before authority switches,
+    /// explicitly cancelled through the normal Settings API.
+    pub async fn pending_library_move(&self) -> Result<Option<PendingLibraryMove>> {
         let Some(json) = settings::get(&self.pool, JOURNAL_KEY).await? else {
             return Ok(None);
         };
-        let journal: MoveJournal = serde_json::from_str(&json)
-            .map_err(|e| uncertain(Path::new(JOURNAL_KEY), &e.to_string()))?;
-        let game = journal.game_scope()?;
-        Ok(Some((game, journal.value)))
+        let journal = decode_journal(&json)?;
+        Ok(Some(PendingLibraryMove {
+            game: journal.game_scope()?,
+            path: journal.value,
+            token: journal.token,
+            can_cancel: !journal.committed,
+        }))
+    }
+
+    pub async fn cancel_library_move(&self, token: &str) -> Result<()> {
+        let mut fence = self
+            .begin_library_mutation(LibraryMutation::ResumeLibraryMove)
+            .await?;
+        let Some(json) = settings::get(&mut *fence.transaction, JOURNAL_KEY).await? else {
+            return match MoveOutcome::load(&mut fence.transaction).await? {
+                Some(MoveOutcome::Cancelled { token: cancelled }) if cancelled == token => Ok(()),
+                Some(MoveOutcome::Completed {
+                    token: completed, ..
+                }) if completed == token => Err(Error::LibraryRelocationAlreadyCommitted),
+                _ => Err(Error::LibraryRelocationRequestChanged),
+            };
+        };
+        let journal = decode_journal(&json)?;
+        if journal.token != token {
+            return Err(Error::LibraryRelocationRequestChanged);
+        }
+        if journal.committed {
+            return Err(Error::LibraryRelocationAlreadyCommitted);
+        }
+        journal.validate_structure()?;
+        journal.verify_precommit_authority(self, &mut fence).await?;
+        // Prepared moves never change originals, authority or links. Retire
+        // only the bookkeeping, atomically with a cancellation receipt. Do
+        // not inspect, reclaim or publish any destination or staged entry.
+        MoveOutcome::Cancelled {
+            token: journal.token,
+        }
+        .store(&mut fence.transaction)
+        .await?;
+        settings::put(&mut *fence.transaction, JOURNAL_KEY, None).await?;
+        fence.commit().await
+    }
+
+    pub async fn retry_library_move(&self, token: &str) -> Result<MoveReport> {
+        self.resume_library_move_for(token)
+            .await
+            .map(|(_, _, report)| report)
     }
 
     pub(super) async fn commit_prepared_library_move(
@@ -971,11 +1171,8 @@ impl Core {
         journal.validate_structure()?;
         journal.store(&mut fence.transaction).await?;
         fence.commit().await?;
-        let report = self
-            .resume_library_move_for(Some(&journal.token))
-            .await?
-            .map(|(_, _, report)| report)
-            .unwrap_or(journal.report);
+        self.crash_point(crash_points::RELOCATE_AFTER_PREPARED_JOURNAL);
+        let report = self.retry_library_move(&journal.token).await?;
         if report.failed_junction_restores.is_empty() {
             self.crash_point(crash_points::RELOCATE_AFTER_FENCE_COMMIT);
         }
@@ -985,29 +1182,90 @@ impl Core {
     pub(super) async fn resume_library_move(
         &self,
     ) -> Result<Option<(String, Option<String>, MoveReport)>> {
-        self.resume_library_move_for(None).await
+        self.snapshot_library_move_request()
+            .await
+            .map(|snapshot| snapshot.resumed)
+    }
+
+    /// Bind even a fresh request to the journal and last terminal outcome
+    /// observed before it waits for the writer fence. A request queued before
+    /// a cancellation cannot silently become a new move after cancellation.
+    pub(super) async fn snapshot_library_move_request(&self) -> Result<LibraryMoveRequestSnapshot> {
+        let mut snapshot = self.pool.begin().await?;
+        let json = settings::get(&mut *snapshot, JOURNAL_KEY).await?;
+        let outcome = settings::get(&mut *snapshot, OUTCOME_KEY).await?;
+        snapshot.commit().await?;
+        let Some(json) = json else {
+            return Ok(LibraryMoveRequestSnapshot {
+                resumed: None,
+                expected_outcome: outcome,
+            });
+        };
+        let journal = decode_journal(&json)?;
+        let (setting, value, report) = self.resume_library_move_for(&journal.token).await?;
+        // A successful recovery can be followed by a different explicit
+        // setting request, but only while its completion is still current.
+        let expected_outcome = if report.failed_junction_restores.is_empty() {
+            Some(
+                serde_json::to_string(&MoveOutcome::Completed {
+                    token: journal.token,
+                    setting: setting.clone(),
+                    value: value.clone(),
+                    report: report.clone(),
+                })
+                .map_err(|e| uncertain(Path::new(OUTCOME_KEY), &e.to_string()))?,
+            )
+        } else {
+            outcome
+        };
+        Ok(LibraryMoveRequestSnapshot {
+            resumed: Some((setting, value, report)),
+            expected_outcome,
+        })
+    }
+
+    pub(super) async fn verify_library_move_request(
+        &self,
+        expected_outcome: &Option<String>,
+        fence: &mut LibraryMutationFence,
+    ) -> Result<()> {
+        if settings::get(&mut *fence.transaction, OUTCOME_KEY).await? != *expected_outcome {
+            return Err(Error::LibraryRelocationRequestChanged);
+        }
+        Ok(())
     }
 
     async fn resume_library_move_for(
         &self,
-        expected_token: Option<&str>,
-    ) -> Result<Option<(String, Option<String>, MoveReport)>> {
-        if settings::get(&self.pool, JOURNAL_KEY).await?.is_none() {
-            return Ok(None);
-        }
+        expected_token: &str,
+    ) -> Result<(String, Option<String>, MoveReport)> {
         let mut fence = self
             .begin_library_mutation(LibraryMutation::ResumeLibraryMove)
             .await?;
-        let Some(json) = settings::get(&mut *fence.transaction, JOURNAL_KEY).await? else {
-            return Ok(None);
+        let journal = settings::get(&mut *fence.transaction, JOURNAL_KEY)
+            .await?
+            .map(|json| decode_journal(&json))
+            .transpose()?;
+        let Some(mut journal) = journal.filter(|journal| journal.token == expected_token) else {
+            return match MoveOutcome::load(&mut fence.transaction).await? {
+                Some(MoveOutcome::Completed {
+                    token,
+                    setting,
+                    value,
+                    report,
+                }) if token == expected_token => Ok((setting, value, report)),
+                Some(MoveOutcome::Cancelled { token }) if token == expected_token => {
+                    Err(Error::LibraryRelocationCancelled)
+                }
+                _ => Err(Error::LibraryRelocationRequestChanged),
+            };
         };
-        let mut journal: MoveJournal = serde_json::from_str(&json)
-            .map_err(|e| uncertain(Path::new(JOURNAL_KEY), &e.to_string()))?;
-        if expected_token.is_some_and(|token| token != journal.token) {
-            return Ok(None);
-        }
         journal.validate_structure()?;
-        journal.verify_rows(&mut fence.transaction).await?;
+        if !journal.committed && journal.previous_settings.is_some() {
+            journal.verify_precommit_authority(self, &mut fence).await?;
+        } else {
+            journal.verify_rows(&mut fence.transaction).await?;
+        }
         if !journal.committed {
             for tree in &journal.trees {
                 tree.verify_before_commit()?;
@@ -1050,8 +1308,7 @@ impl Core {
             self.crash_point(crash_points::RELOCATE_AFTER_AUTHORITY_COMMIT);
             // The journal blocks Library writers and game launches across the
             // commit boundary. Reacquire it before any link or cleanup work.
-            let resumed = Box::pin(self.resume_library_move_for(Some(&journal.token))).await?;
-            return Ok(resumed.or(Some((journal.setting, journal.value, journal.report))));
+            return Box::pin(self.resume_library_move_for(&journal.token)).await;
         }
         for tree in &journal.trees {
             tree.verify_destination()?;
@@ -1080,9 +1337,17 @@ impl Core {
                 copy.clean_source(&mut fence)?;
                 copy.clean_stage(&mut fence)?;
             }
+            MoveOutcome::Completed {
+                token: journal.token.clone(),
+                setting: journal.setting.clone(),
+                value: journal.value.clone(),
+                report: report.clone(),
+            }
+            .store(&mut fence.transaction)
+            .await?;
             settings::put(&mut *fence.transaction, JOURNAL_KEY, None).await?;
         }
         fence.commit().await?;
-        Ok(Some((journal.setting, journal.value, report)))
+        Ok((journal.setting, journal.value, report))
     }
 }

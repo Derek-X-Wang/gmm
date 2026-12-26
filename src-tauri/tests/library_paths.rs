@@ -1759,10 +1759,10 @@ async fn global_move_restarts_after_authority_commit_before_links_change() {
         core.set_enabled(&a.id, false, &game_mods).await,
         Err(Error::LibraryRelocationPending)
     ));
-    assert_eq!(
-        core.pending_library_move().await.unwrap(),
-        Some((None, Some(new.to_string_lossy().into_owned())))
-    );
+    let pending = core.pending_library_move().await.unwrap().unwrap();
+    assert_eq!(pending.game, None);
+    assert_eq!(pending.path, Some(new.to_string_lossy().into_owned()));
+    assert!(!pending.can_cancel);
     assert_eq!(core.resolved_library_root().await.unwrap(), new);
     assert_eq!(fs::read(game_mods.join("A/merged.ini")).unwrap(), bytes);
     for installed in [&a, &b] {
@@ -2213,6 +2213,107 @@ async fn unavailable_relocation_destination_blocks_mutations_and_resumes_when_re
             .unwrap(),
             [0, 255, 3, 7]
         );
+        let pending = restarted.pending_library_move().await.unwrap().unwrap();
+        assert_eq!(pending.can_cancel, !committed);
+        if !committed {
+            let original_destination = snapshot_fixture_tree(&detached);
+            let original_source = snapshot_fixture_tree(&old);
+            let original_link = fs::read_link(&deployment).unwrap();
+            let (one, two) = tokio::join!(
+                restarted.cancel_library_move(&pending.token),
+                restarted.cancel_library_move(&pending.token)
+            );
+            one.expect("cancel prepared relocation without the destination");
+            two.expect("concurrent identical cancellation converges");
+            assert!(matches!(
+                restarted.retry_library_move(&pending.token).await,
+                Err(Error::LibraryRelocationCancelled)
+            ));
+            assert!(restarted.pending_library_move().await.unwrap().is_none());
+            drop(restarted);
+            let restarted = Core::new(old.clone(), &db_url).await.unwrap();
+            assert!(restarted.pending_library_move().await.unwrap().is_none());
+            restarted
+                .cancel_library_move(&pending.token)
+                .await
+                .expect("cancellation receipt survives reopening");
+            assert_eq!(restarted.resolved_library_root().await.unwrap(), old);
+            assert_eq!(snapshot_fixture_tree(&old), original_source);
+            assert_eq!(snapshot_fixture_tree(&detached), original_destination);
+            assert_eq!(fs::read_link(&deployment).unwrap(), original_link);
+            assert_eq!(
+                restarted.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
+                installed.library_path
+            );
+            // The production headless launch command must reach its ordinary
+            // synthetic-install preflight after cancellation, rather than
+            // failing at the relocation claim. Native launch is Windows-only.
+            let runtime = gmm_lib::runtime::SessionRuntime::new();
+            let error = gmm_lib::runtime::launch::launch_headless(
+                &restarted,
+                &runtime,
+                GameCode::Gimi,
+                &Default::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.message.contains("Model Importer DLL not found"),
+                "{error}"
+            );
+            assert!(restarted
+                .interrupted_session_launches()
+                .await
+                .unwrap()
+                .is_empty());
+            restarted
+                .set_enabled(&installed.id, false, mods_dir)
+                .await
+                .unwrap();
+            restarted
+                .set_enabled(&installed.id, true, mods_dir)
+                .await
+                .unwrap();
+            let imported = make_mod(
+                &restarted,
+                GameCode::Srmi,
+                "After cancellation",
+                &root.join("new-fixture"),
+            )
+            .await;
+            assert!(imported.library_path.join("merged.ini").is_file());
+            restarted.set_library_root(Some(&alternate)).await.unwrap();
+            assert_repaired_relocation(
+                &restarted,
+                &installed,
+                &alternate.join("gimi").join(&installed.id),
+                &deployment,
+                false,
+            )
+            .await;
+            fs::rename(&detached, &new).unwrap();
+            assert_eq!(snapshot_fixture_tree(&new), original_destination);
+            assert!(
+                restarted.set_library_root(Some(&new)).await.is_err(),
+                "leftover destination content must not be overwritten"
+            );
+            assert_eq!(snapshot_fixture_tree(&new), original_destination);
+            assert_eq!(restarted.resolved_library_root().await.unwrap(), alternate);
+            continue;
+        }
+        assert!(matches!(
+            restarted.cancel_library_move(&pending.token).await,
+            Err(Error::LibraryRelocationAlreadyCommitted)
+        ));
+        assert_eq!(
+            restarted
+                .pending_library_move()
+                .await
+                .unwrap()
+                .unwrap()
+                .token,
+            pending.token
+        );
         fs::create_dir(&new).unwrap();
         assert!(
             restarted.set_library_root(Some(&new)).await.is_err(),
@@ -2220,7 +2321,7 @@ async fn unavailable_relocation_destination_blocks_mutations_and_resumes_when_re
         );
         fs::remove_dir(&new).unwrap();
         fs::rename(&detached, &new).unwrap();
-        restarted.set_library_root(Some(&new)).await.unwrap();
+        restarted.retry_library_move(&pending.token).await.unwrap();
         assert!(restarted.pending_library_move().await.unwrap().is_none());
         assert_repaired_relocation(
             &restarted,
@@ -2231,4 +2332,303 @@ async fn unavailable_relocation_destination_blocks_mutations_and_resumes_when_re
         )
         .await;
     }
+}
+
+/// Exact relative entry names, empty directories and bytes in an owned
+/// synthetic fixture; never follows a link or inspects a user's Library.
+fn snapshot_fixture_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    ) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        let relative = path.strip_prefix(root).unwrap().to_path_buf();
+        if metadata.is_dir() {
+            out.push((relative, None));
+            for child in fs::read_dir(path).unwrap() {
+                visit(root, &child.unwrap().path(), out);
+            }
+        } else {
+            out.push((relative, Some(fs::read(path).unwrap())));
+        }
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries.sort();
+    entries
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_prepared_producer_cannot_report_success_or_commit_a_later_move() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let destination = root.join("destination");
+    let later = root.join("later");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let installed = make_mod(&core, GameCode::Gimi, "Mod", &root.join("fixture")).await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+    let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(1);
+    let continue_rx = std::sync::Mutex::new(continue_rx);
+    let moving = core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == gmm_lib::core::crash_points::RELOCATE_AFTER_PREPARED_JOURNAL {
+                ready_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                continue_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .unwrap();
+            }
+        }));
+    let target = destination.clone();
+    let producer = tokio::spawn(async move { moving.set_library_root(Some(&target)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(15), ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = core.pending_library_move().await.unwrap().unwrap();
+    let retained = snapshot_fixture_tree(&destination);
+    core.cancel_library_move(&pending.token).await.unwrap();
+    assert!(matches!(
+        core.retry_library_move(&pending.token).await,
+        Err(Error::LibraryRelocationCancelled)
+    ));
+    // Start a different prepared move while the old producer is still paused.
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.root' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    assert!(core.set_library_root(Some(&later)).await.is_err());
+    let next = core.pending_library_move().await.unwrap().unwrap();
+    assert_ne!(pending.token, next.token);
+    assert!(matches!(
+        core.cancel_library_move(&pending.token).await,
+        Err(Error::LibraryRelocationRequestChanged)
+    ));
+    continue_tx.send(()).unwrap();
+    assert!(matches!(
+        producer.await.unwrap(),
+        Err(Error::LibraryRelocationCancelled)
+    ));
+    assert_eq!(
+        core.pending_library_move().await.unwrap().unwrap().token,
+        next.token
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert!(installed.library_path.join("merged.ini").is_file());
+    assert_eq!(snapshot_fixture_tree(&destination), retained);
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = core.retry_library_move(&next.token).await.unwrap();
+    assert_eq!(report.relocated, vec![installed.id.clone()]);
+    assert_eq!(
+        core.retry_library_move(&next.token).await.unwrap(),
+        report,
+        "concurrent completion receipt is idempotent"
+    );
+    assert!(matches!(
+        core.cancel_library_move(&next.token).await,
+        Err(Error::LibraryRelocationAlreadyCommitted)
+    ));
+    assert_eq!(core.resolved_library_root().await.unwrap(), later);
+    assert_eq!(snapshot_fixture_tree(&destination), retained);
+}
+
+#[tokio::test]
+async fn cancellation_validates_authority_and_rolls_back_if_journal_retirement_fails() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let destination = root.join("destination");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let installed = make_mod(&core, GameCode::Gimi, "Mod", &root.join("fixture")).await;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.root' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    assert!(core.set_library_root(Some(&destination)).await.is_err());
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pending = core.pending_library_move().await.unwrap().unwrap();
+    let retained = snapshot_fixture_tree(&destination);
+    let source = snapshot_fixture_tree(&old);
+    // Only the synthetic test bypasses the normal mutation fence to simulate
+    // unexpected changes to the recorded authority.
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('library.root', ?)")
+        .bind(root.join("wrong-root").to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(core.cancel_library_move(&pending.token).await.is_err());
+    sqlx::query("DELETE FROM settings WHERE key = 'library.root'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
+        .bind(root.join("wrong-mod").to_string_lossy().as_ref())
+        .bind(&installed.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(core.cancel_library_move(&pending.token).await.is_err());
+    sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
+        .bind(installed.library_path.to_string_lossy().as_ref())
+        .bind(&installed.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_cancel BEFORE UPDATE ON settings WHEN NEW.key = 'library.relocationJournal' AND NEW.value IS NULL BEGIN SELECT RAISE(ABORT, 'injected cancellation failure'); END").execute(&pool).await.unwrap();
+    assert!(core.cancel_library_move(&pending.token).await.is_err());
+    assert_eq!(
+        core.pending_library_move().await.unwrap().unwrap().token,
+        pending.token
+    );
+    let receipt: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'library.relocationOutcome'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(
+        receipt.is_none(),
+        "an uncommitted cancellation must not leave a terminal receipt"
+    );
+    sqlx::query("DROP TRIGGER fail_cancel")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Simulate a prepared journal produced by the earlier implementation,
+    // which recorded old trees/rows but no raw settings snapshot.
+    sqlx::query("UPDATE settings SET value = json_remove(value, '$.previous_settings') WHERE key = 'library.relocationJournal'").execute(&pool).await.unwrap();
+    pool.close().await;
+    // The destination remains unavailable at reopen and cancellation.
+    let detached = root.join("detached");
+    fs::rename(&destination, &detached).unwrap();
+    drop(core);
+    let restarted = Core::new(old.clone(), &db_url).await.unwrap();
+    assert_eq!(
+        restarted
+            .pending_library_move()
+            .await
+            .unwrap()
+            .unwrap()
+            .token,
+        pending.token
+    );
+    restarted.cancel_library_move(&pending.token).await.unwrap();
+    assert!(restarted.pending_library_move().await.unwrap().is_none());
+    assert_eq!(restarted.resolved_library_root().await.unwrap(), old);
+    assert_eq!(snapshot_fixture_tree(&old), source);
+    assert_eq!(snapshot_fixture_tree(&detached), retained);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_fresh_move_cannot_restart_a_cancelled_request() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let destination = root.join("destination");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    make_mod(&core, GameCode::Gimi, "Mod", &root.join("fixture")).await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+    let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(1);
+    let continue_rx = std::sync::Mutex::new(continue_rx);
+    let queued = core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == gmm_lib::core::crash_points::RELOCATE_AFTER_REQUEST_SNAPSHOT {
+                ready_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                continue_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .unwrap();
+            }
+        }));
+    let target = destination.clone();
+    let waiting = tokio::spawn(async move { queued.set_library_root(Some(&target)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(15), ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.root' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    assert!(core.set_library_root(Some(&destination)).await.is_err());
+    let pending = core.pending_library_move().await.unwrap().unwrap();
+    core.cancel_library_move(&pending.token).await.unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(Error::LibraryRelocationRequestChanged)
+    ));
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert!(core.pending_library_move().await.unwrap().is_none());
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_prepared_game_override_frees_other_games_without_changing_roots() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let global = root.join("global");
+    let custom = root.join("custom");
+    let destination = root.join("destination");
+    let detached = root.join("detached");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(global.clone(), &db_url).await.unwrap();
+    core.set_library_path_for_game(GameCode::Gimi, Some(&custom))
+        .await
+        .unwrap();
+    let installed = make_mod(&core, GameCode::Gimi, "A", &root.join("fixture")).await;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.gimi' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    assert!(core
+        .set_library_path_for_game(GameCode::Gimi, Some(&destination))
+        .await
+        .is_err());
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let old_bytes = snapshot_fixture_tree(&custom);
+    let copied_bytes = snapshot_fixture_tree(&destination);
+    fs::rename(&destination, &detached).unwrap();
+    drop(core);
+    let reopened = Core::new(global.clone(), &db_url).await.unwrap();
+    let pending = reopened.pending_library_move().await.unwrap().unwrap();
+    assert_eq!(pending.game, Some(GameCode::Gimi));
+    assert!(pending.can_cancel);
+    assert!(matches!(
+        reopened.begin_session_launch(GameCode::Srmi).await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    reopened.cancel_library_move(&pending.token).await.unwrap();
+    assert_eq!(reopened.library_root_override().await.unwrap(), None);
+    assert_eq!(
+        reopened
+            .library_root_override_for_game(GameCode::Gimi)
+            .await
+            .unwrap(),
+        Some(custom.clone())
+    );
+    assert_eq!(reopened.resolved_library_root().await.unwrap(), global);
+    assert_eq!(snapshot_fixture_tree(&custom), old_bytes);
+    assert_eq!(snapshot_fixture_tree(&detached), copied_bytes);
+    assert!(installed.library_path.join("merged.ini").is_file());
+    let claim = reopened.begin_session_launch(GameCode::Srmi).await.unwrap();
+    reopened.abandon_session_launch(&claim).await.unwrap();
+    let other = make_mod(&reopened, GameCode::Srmi, "B", &root.join("other-fixture")).await;
+    assert!(other.library_path.join("merged.ini").is_file());
 }

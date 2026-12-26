@@ -1,10 +1,18 @@
 import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
-import { getLibraryPaths, setLibraryPathForGame, setLibraryRoot, type GameCode, type GameSummary, type MoveReport } from "./api";
+import { cancelLibraryMove, getLibraryPaths, retryLibraryMove, setLibraryPathForGame, setLibraryRoot, type GameCode, type GameSummary, type MoveReport, type PendingLibraryMove } from "./api";
 import { CommandErrorNotice } from "./CommandErrorNotice";
 import { LibraryRootOverlapWarning } from "./LibraryRootOverlapWarning";
 import { PathField } from "./PathField";
 
 const moveKey = ["libraryMove"];
+type RecoveryAction = { action: "retry" | "cancel"; token: string };
+type MoveRequest = string | null | RecoveryAction;
+
+async function recoverMove(request: RecoveryAction): Promise<MoveReport | null> {
+  if (request.action === "retry") return retryLibraryMove(request.token);
+  await cancelLibraryMove(request.token);
+  return null;
+}
 
 export function GlobalLibraryRootEditor({ games, onGamePage }: {
   games: GameSummary[];
@@ -22,7 +30,7 @@ export function GlobalLibraryRootEditor({ games, onGamePage }: {
   const setRoot = useMutation({
     mutationKey: moveKey,
     meta: { libraryMoveScope: "gmm", libraryMoveName: "the global Library root" },
-    mutationFn: (next: string | null) => setLibraryRoot(next),
+    mutationFn: (next: MoveRequest) => next !== null && typeof next === "object" ? recoverMove(next) : setLibraryRoot(next),
     onSettled: refresh,
   });
   const p = paths.data;
@@ -46,7 +54,7 @@ export function GlobalLibraryRootEditor({ games, onGamePage }: {
           <PathField label="Global Library root" value={p.effectiveRoot} disabled={busy || !!p.pendingMove} pickerLabel="Change global root…" onApply={(path) => setRoot.mutate(path)} />
         </div>
         <button onClick={() => setRoot.mutate(null)} disabled={busy || !p.rootOverride || !!p.pendingMove}>Reset to default</button>
-        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope="gmm" busy={busy} retry={(path) => setRoot.mutate(path)} />}
+        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope="gmm" busy={busy} recover={(action) => setRoot.mutate(action)} />}
       </>}
     <LibraryMovePendingStatus scope="gmm" />
     <CommandErrorNotice error={setRoot.error} />
@@ -71,7 +79,7 @@ export function GameLibraryOverrideEditor({ game, displayName, onGlobalPage }: {
   const setPerGame = useMutation({
     mutationKey: moveKey,
     meta: { libraryMoveScope: game, libraryMoveName: displayName },
-    mutationFn: (path: string | null) => setLibraryPathForGame(game, path),
+    mutationFn: (path: MoveRequest) => path !== null && typeof path === "object" ? recoverMove(path) : setLibraryPathForGame(game, path),
     onSettled: refresh,
   });
   const p = paths.data;
@@ -89,7 +97,7 @@ export function GameLibraryOverrideEditor({ game, displayName, onGlobalPage }: {
           <PathField label={`${displayName} Library path`} value={p.perGameEffective[game] ?? ""} disabled={busy || !!p.pendingMove} pickerLabel="Change…" onApply={(path) => setPerGame.mutate(path)} />
         </div>
         <button onClick={() => setPerGame.mutate(null)} disabled={busy || !p.perGameOverrides[game] || !!p.pendingMove}>Reset override</button>
-        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope={game} busy={busy} retry={(path) => setPerGame.mutate(path)} />}
+        {p.pendingMove && <LibraryMoveRecovery pending={p.pendingMove} scope={game} busy={busy} recover={(action) => setPerGame.mutate(action)} />}
       </>}
     <LibraryMovePendingStatus scope={game} />
     <CommandErrorNotice error={setPerGame.error} />
@@ -97,17 +105,22 @@ export function GameLibraryOverrideEditor({ game, displayName, onGlobalPage }: {
   </section>;
 }
 
-function LibraryMoveRecovery({ pending, scope, busy, retry }: {
-  pending: { game: GameCode | null; path: string | null };
+function LibraryMoveRecovery({ pending, scope, busy, recover }: {
+  pending: PendingLibraryMove;
   scope: GameCode | "gmm";
   busy: boolean;
-  retry: (path: string | null) => void;
+  recover: (action: RecoveryAction) => void;
 }) {
   const here = (pending.game ?? "gmm") === scope;
   return <div className="error">
     <p>A Library move is awaiting recovery. Keep both copies and resolve any unavailable path or obstructed Junction.</p>
-    {here ? <button disabled={busy} onClick={() => retry(pending.path)}>Retry Library move</button>
-      : <p>Retry on {pending.game ? `${pending.game.toUpperCase()}'s Library override page` : "the global Library root page"}.</p>}
+    {here ? <>
+      <button disabled={busy} onClick={() => recover({ action: "retry", token: pending.token })}>Retry Library move</button>
+      {pending.canCancel ? <>
+        <p>Cancel keeps your current Library and Junctions. Any copied or partial files on the destination drive will remain. GMM will not delete them.</p>
+        <button disabled={busy} onClick={() => recover({ action: "cancel", token: pending.token })}>Cancel Library move</button>
+      </> : <p>The Library paths have already switched. Finish recovery to use the new Library.</p>}
+    </> : <p>Retry on {pending.game ? `${pending.game.toUpperCase()}'s Library override page` : "the global Library root page"}.</p>}
   </div>;
 }
 
@@ -116,7 +129,9 @@ function LibraryMovePendingStatus({ scope }: { scope: GameCode | "gmm" }) {
     filters: { mutationKey: moveKey, status: "pending" },
     select: (mutation) => {
       if (mutation.meta?.libraryMoveScope === scope) {
-        return mutation.state.variables === null ? "Resetting…" : "Moving…";
+        const request = mutation.state.variables as MoveRequest;
+        if (request !== null && typeof request === "object" && request.action === "cancel") return "Cancelling…";
+        return request === null ? "Resetting…" : "Moving…";
       }
       const name = mutation.meta?.libraryMoveName;
       return typeof name === "string"
@@ -135,7 +150,8 @@ function LibraryMoveExplanation() {
   </p>;
 }
 
-function LibraryMoveResult({ report }: { report?: MoveReport }) {
+function LibraryMoveResult({ report }: { report?: MoveReport | null }) {
+  if (report === null) return <p role="status">Library move cancelled. The current Library and Junctions were kept. Copied or partial destination files were left in place.</p>;
   if (!report) return null;
   return <>
     {report.overlap_repair ? <div className="reinstall-action-notice error" role="alert">
