@@ -220,15 +220,37 @@ fn unsafe_zip_and_external_ownership_refused() {
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
     }
 
+    // Start from a real generated descriptor and change only one digest
+    // nibble, keeping the fixture kind, JSON format and ZIP shape valid.
+    let generated_zip = f.root.join("generated-descriptor.zip");
+    f.ok(&["generate-zip", path(&generated_zip)]);
+    let mut generated = zip::ZipArchive::new(File::open(&generated_zip).unwrap()).unwrap();
+    let mut descriptor: serde_json::Value =
+        serde_json::from_reader(generated.by_name("fixture.json").unwrap()).unwrap();
+    let image_digest = descriptor["image_sha256"].as_str().unwrap();
+    let first = if image_digest.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    let wrong_digest = format!("{first}{}", &image_digest[1..]);
+    assert_ne!(wrong_digest, image_digest);
+    descriptor["image_sha256"] = wrong_digest.into();
+
     let wrong_zip = f.root.join("wrong-fixture.zip");
     let mut zip = zip::ZipWriter::new(File::create(&wrong_zip).unwrap());
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("fixture.json", options).unwrap();
-    zip.write_all(b"untrusted synthetic payload").unwrap();
+    zip.write_all(&serde_json::to_vec(&descriptor).unwrap())
+        .unwrap();
     zip.start_file("fixture.txt", options).unwrap();
     zip.write_all(b"GMM synthetic indie fixture v1\n").unwrap();
     zip.finish().unwrap();
-    f.refuse(&["add", path(&wrong_zip)]);
+    let refused = f.refuse(&["add", path(&wrong_zip)]);
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr).trim(),
+        "indie experiment: ZIP does not match this source-built fixture"
+    );
     assert!(!f.data.join("game").exists());
 
     // A directory selected through an alias or generated for another
