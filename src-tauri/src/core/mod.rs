@@ -3707,8 +3707,15 @@ impl Core {
         let pinned_version = updates::importer_pinned(&self.pool, game).await?;
         // Production commands and behavioural tests share this boundary. Disk
         // checks can wait on unavailable drives; keep them off async workers.
+        let deployment_cleanup_warnings = self.install_path_cleanup_warnings(game).await?;
         tokio::task::spawn_blocking(move || {
-            game_path::inspect(game, saved_path, record, pinned_version)
+            game_path::inspect(
+                game,
+                saved_path,
+                record,
+                pinned_version,
+                deployment_cleanup_warnings,
+            )
         })
         .await
         .map_err(|error| {

@@ -229,6 +229,15 @@ async fn interrupted_authority_commit_recovers_on_restart_and_blocks_stale_write
         .unwrap_err()
         .to_string()
         .contains("unfinished installation change"));
+    let blocked_move = fixture._tmp.path().join("blocked-library-move");
+    assert!(matches!(
+        fixture.core.set_library_root(Some(&blocked_move)).await,
+        Err(gmm_lib::core::Error::GameInstallPathChange { .. })
+    ));
+    assert_eq!(
+        fixture.core.resolved_library_root().await.unwrap(),
+        fixture.library
+    );
     fixture.assert_unrelated();
     sqlx::query("DROP TRIGGER refuse_install_path")
         .execute(&pool)
@@ -739,7 +748,13 @@ async fn post_authority_cleanup_is_recoverable_and_other_games_stay_available() 
     let other_result = reopened.set_game_install_path(GameCode::Srmi, &other).await;
     let other_launch = reopened.begin_session_launch(GameCode::Srmi).await;
     fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(result.is_err());
+    assert!(result.is_ok());
+    assert!(!reopened
+        .game_path_status(GameCode::Gimi)
+        .await
+        .unwrap()
+        .deployment_cleanup_warnings
+        .is_empty());
     assert!(other_result.is_ok());
     reopened
         .abandon_session_launch(&other_launch.unwrap())
@@ -822,5 +837,269 @@ async fn resaving_current_path_does_not_rebuild_an_obstructed_name() {
         fs::read(old.join("user.ini")).unwrap(),
         b"preexisting content"
     );
+    fixture.assert_unrelated();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_old_cleanup_allows_active_game_launch_repair_and_new_selection() {
+    use std::os::unix::fs::PermissionsExt;
+    for choose_original in [true, false] {
+        let fixture = Fixture::new().await;
+        let old_mods = fixture.old.join("Mods");
+        fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = fixture
+            .core
+            .set_game_install_path(GameCode::Gimi, &fixture.new)
+            .await;
+        if choose_original && result.is_ok() {
+            // Prior #513 stored a post-commit Cleaning record in the pending
+            // slot. Recreate that persisted shape from an actual switch, so
+            // startup must convert it without blocking active B.
+            let pool = sqlx::SqlitePool::connect(&fixture.db).await.unwrap();
+            let (key, value): (String, String) = sqlx::query_as("SELECT key, value FROM settings WHERE key GLOB 'game.install_path_cleanup.gimi.*' AND value IS NOT NULL").fetch_one(&pool).await.unwrap();
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('game.install_path_change.gimi', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(value).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE settings SET value = NULL WHERE key = ?")
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let reopened = Core::new(fixture.library.clone(), &fixture.db)
+            .await
+            .unwrap();
+        let saved = reopened.game_install_path(GameCode::Gimi).await.unwrap();
+        assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+        let warnings = reopened
+            .game_path_status(GameCode::Gimi)
+            .await
+            .unwrap()
+            .deployment_cleanup_warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Previous deployment")),
+            "cleanup warning missing: {warnings:?}"
+        );
+        let launch = reopened.begin_session_launch(GameCode::Gimi).await;
+        let launch_available = launch.is_ok();
+        if let Ok(claim) = launch {
+            reopened.abandon_session_launch(&claim).await.unwrap();
+        }
+        junction::remove(&fixture.new.join("Mods/Managed")).unwrap();
+        let repair = reopened
+            .reconcile_junctions(GameCode::Gimi, &fixture.new.join("Mods"))
+            .await;
+        let repaired = fs::read_link(fixture.new.join("Mods/Managed")).is_ok();
+        let launch_after_repair = reopened.begin_session_launch(GameCode::Gimi).await;
+        let launch_after_repair_available = launch_after_repair.is_ok();
+        if let Ok(claim) = launch_after_repair {
+            reopened.abandon_session_launch(&claim).await.unwrap();
+        }
+        let third = fixture._tmp.path().join("third");
+        support::seed_game_install(GameCode::Gimi, &third);
+        let selected = if choose_original {
+            &fixture.old
+        } else {
+            &third
+        };
+        let switched = reopened
+            .set_game_install_path(GameCode::Gimi, selected)
+            .await;
+        fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(saved, Some(fixture.new.clone()));
+        assert!(
+            launch_available,
+            "valid B must launch despite old cleanup: {result:?}"
+        );
+        assert!(
+            repair.is_ok() && repaired,
+            "missing B link must reconcile: {repair:?}"
+        );
+        assert!(launch_after_repair_available, "repaired B must launch");
+        assert!(
+            switched.is_ok(),
+            "valid A/C must be selectable: {switched:?}"
+        );
+        assert!(
+            result.is_ok(),
+            "authority switch is successful even when old cleanup is deferred: {result:?}"
+        );
+        assert_link(&selected.join("Mods/Managed"), &fixture.target);
+        assert_eq!(
+            reopened.game_install_path(GameCode::Gimi).await.unwrap(),
+            Some(selected.clone())
+        );
+        assert!(fs::symlink_metadata(fixture.new.join("Mods/Managed")).is_err());
+        if !choose_original {
+            assert_link(&fixture.old.join("Mods/Managed"), &fixture.target);
+            reopened
+                .set_game_install_path(GameCode::Gimi, selected)
+                .await
+                .unwrap();
+            assert!(fs::symlink_metadata(fixture.old.join("Mods/Managed")).is_err());
+        }
+        assert!(reopened
+            .game_path_status(GameCode::Gimi)
+            .await
+            .unwrap()
+            .deployment_cleanup_warnings
+            .is_empty());
+        fixture.assert_unrelated();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_cleanup_does_not_gate_library_move_and_respects_its_authority_lock() {
+    use gmm_lib::core::{crash_points, Error};
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    let fixture = Fixture::new().await;
+    let old_mods = fixture.old.join("Mods");
+    let old_link = old_mods.join("Managed");
+    let old_preexisting = fs::read_link(old_mods.join("preexisting")).unwrap();
+    let new_preexisting = fs::read_link(fixture.new.join("Mods/preexisting")).unwrap();
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o555)).unwrap();
+    let switched = fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await;
+    let library_new = fixture._tmp.path().join("moved-library");
+    let crashing = fixture.core.clone().with_crash_hook(Arc::new(|point| {
+        if point == crash_points::RELOCATE_AFTER_AUTHORITY_COMMIT {
+            panic!("synthetic stop after Library authority commit");
+        }
+    }));
+    let destination = library_new.clone();
+    let move_result =
+        tokio::spawn(async move { crashing.set_library_root(Some(&destination)).await }).await;
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        switched.is_ok(),
+        "deferred cleanup is independent of the saved path: {switched:?}"
+    );
+    assert!(
+        move_result.unwrap_err().is_panic(),
+        "the Library move must reach its actual commit seam"
+    );
+    assert!(fixture.core.pending_library_move().await.unwrap().is_some());
+    assert!(matches!(
+        fixture.core.begin_session_launch(GameCode::Gimi).await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    assert!(matches!(
+        fixture
+            .core
+            .set_game_install_path(GameCode::Gimi, &fixture.old)
+            .await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    assert!(matches!(
+        fixture
+            .core
+            .reconcile_junctions(GameCode::Gimi, &fixture.new.join("Mods"))
+            .await,
+        Err(Error::LibraryRelocationPending)
+    ));
+    assert_link(&old_link, &fixture.target);
+    assert_eq!(
+        fs::read(fixture.target.join("fixture.ini")).unwrap(),
+        MOD_BYTES
+    );
+    // Startup first finishes the unrelated relocation witness and repairs
+    // the active B deployment; only then may deferred old cleanup run.
+    let reopened = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    assert!(reopened.pending_library_move().await.unwrap().is_none());
+    let relocated = reopened
+        .list_mods(GameCode::Gimi)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == fixture.mod_id)
+        .unwrap();
+    assert!(relocated.library_path.starts_with(&library_new));
+    assert_link(&fixture.new.join("Mods/Managed"), &relocated.library_path);
+    assert_eq!(
+        fs::read(relocated.library_path.join("fixture.ini")).unwrap(),
+        MOD_BYTES
+    );
+    assert!(
+        fs::symlink_metadata(&old_link).is_err(),
+        "the verified dangling old link should be withdrawn after relocation"
+    );
+    assert_eq!(
+        fs::read_link(old_mods.join("preexisting")).unwrap(),
+        old_preexisting
+    );
+    assert_eq!(
+        fs::read_link(fixture.new.join("Mods/preexisting")).unwrap(),
+        new_preexisting
+    );
+    for game in [&fixture.old, &fixture.new] {
+        assert_eq!(
+            fs::read(game.join("Mods/user-folder/user.ini")).unwrap(),
+            b"user bytes"
+        );
+        assert_link(&game.join("Mods/external"), &fixture.external);
+    }
+    assert_eq!(
+        fs::read(fixture.external.join("outside.ini")).unwrap(),
+        b"external bytes"
+    );
+    assert!(reopened
+        .game_path_status(GameCode::Gimi)
+        .await
+        .unwrap()
+        .deployment_cleanup_warnings
+        .is_empty());
+    let launch = reopened.begin_session_launch(GameCode::Gimi).await.unwrap();
+    reopened.abandon_session_launch(&launch).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_cleanup_preserves_a_replacement_link_even_to_the_same_target() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let fixture = Fixture::new().await;
+    let old_mods = fixture.old.join("Mods");
+    let old_link = old_mods.join("Managed");
+    let original_id = fs::symlink_metadata(&old_link).unwrap().ino();
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o555)).unwrap();
+    let switched = fixture
+        .core
+        .set_game_install_path(GameCode::Gimi, &fixture.new)
+        .await;
+    fs::set_permissions(&old_mods, fs::Permissions::from_mode(0o755)).unwrap();
+    switched.unwrap();
+    // Allocate the replacement before removing the original to rule out an
+    // immediate inode reuse. Its target is deliberately byte-for-byte equal.
+    let replacement = old_mods.join("user-replacement");
+    junction::create(&replacement, &fixture.target).unwrap();
+    let replacement_id = fs::symlink_metadata(&replacement).unwrap().ino();
+    assert_ne!(original_id, replacement_id);
+    junction::remove(&old_link).unwrap();
+    fs::rename(replacement, &old_link).unwrap();
+    let restarted = Core::new(fixture.library.clone(), &fixture.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&old_link).unwrap().ino(),
+        replacement_id
+    );
+    assert_link(&old_link, &fixture.target);
+    assert_link(&fixture.new.join("Mods/Managed"), &fixture.target);
+    assert!(!restarted
+        .game_path_status(GameCode::Gimi)
+        .await
+        .unwrap()
+        .deployment_cleanup_warnings
+        .is_empty());
+    let claim = restarted
+        .begin_session_launch(GameCode::Gimi)
+        .await
+        .unwrap();
+    restarted.abandon_session_launch(&claim).await.unwrap();
     fixture.assert_unrelated();
 }

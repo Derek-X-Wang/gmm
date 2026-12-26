@@ -18,6 +18,7 @@ use super::{
 };
 
 const JOURNAL_KEY: &str = "game.install_path_change";
+const CLEANUP_KEY: &str = "game.install_path_cleanup";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Phase {
@@ -274,6 +275,34 @@ async fn clear_change(connection: &mut SqliteConnection, game: GameCode) -> Resu
     clear_legacy(connection, game).await
 }
 
+fn cleanup_prefix(game: GameCode) -> String {
+    format!("{CLEANUP_KEY}.{}.", game.as_str())
+}
+
+async fn deferred_records(
+    connection: &mut SqliteConnection,
+    game: GameCode,
+) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key GLOB ? AND value IS NOT NULL ORDER BY key",
+    )
+    .bind(format!("{}*", cleanup_prefix(game)))
+    .fetch_all(connection)
+    .await?)
+}
+
+/// The authority commit creates a separate, non-blocking record of old entry
+/// ownership. Do not read or merge other cleanup records to append this one.
+async fn defer_cleanup(connection: &mut SqliteConnection, change: &Change) -> Result<()> {
+    if change.old_mods.is_some() && change.links.iter().any(|link| link.old_identity.is_some()) {
+        let value = serde_json::to_string(change)
+            .map_err(|error| refusal(&change.new_path, error.to_string()))?;
+        let key = format!("{}{}", cleanup_prefix(change.game), ulid::Ulid::new());
+        settings::put(&mut *connection, &key, Some(&value)).await?;
+    }
+    clear_change(connection, change.game).await
+}
+
 fn pending_error(change: &Change) -> Error {
     refusal(&change.new_path, format!("{} has an unfinished installation change. Resolve the obstruction, then retry in Settings or restart GMM", change.game.profile().display_name))
 }
@@ -283,7 +312,9 @@ pub(super) async fn ensure_no_pending_change_for_game(
     game: GameCode,
 ) -> Result<()> {
     if let Some(change) = read_change(connection, game).await? {
-        return Err(pending_error(&change));
+        if change.phase != Phase::Cleaning {
+            return Err(pending_error(&change));
+        }
     }
     Ok(())
 }
@@ -295,8 +326,9 @@ pub(super) async fn ensure_launch_available(
     game: GameCode,
 ) -> Result<()> {
     if let Some(change) = read_change(connection, game).await? {
-        if change.phase != Phase::Cancelling
-            || saved_path(connection, game).await? != change.old_path
+        if change.phase != Phase::Cleaning
+            && (change.phase != Phase::Cancelling
+                || saved_path(connection, game).await? != change.old_path)
         {
             return Err(pending_error(&change));
         }
@@ -379,6 +411,11 @@ impl Core {
                 .await?;
             validate_install(game, path)?;
             if let Some(mut change) = read_change(&mut fence.transaction, game).await? {
+                if change.phase == Phase::Cleaning {
+                    defer_cleanup(&mut fence.transaction, &change).await?;
+                    fence.commit().await?;
+                    continue;
+                }
                 if change.phase == Phase::Preparing && !super::same_path(&change.new_path, path) {
                     change.phase = Phase::Cancelling;
                     write_change(&mut fence.transaction, &change).await?;
@@ -406,8 +443,7 @@ impl Core {
             {
                 // Re-detection or an alternate spelling of the same Game is
                 // a save, not a rebuild of its existing deployment.
-                persist_path(&mut fence, game, path).await?;
-                return fence.commit().await;
+                return self.save_path_and_retry_cleanup(fence, game, path).await;
             }
             let mut change = Change {
                 game,
@@ -425,8 +461,7 @@ impl Core {
                     .fetch_one(&mut *fence.transaction)
                     .await?;
             if !has_mods {
-                persist_path(&mut fence, game, path).await?;
-                return fence.commit().await;
+                return self.save_path_and_retry_cleanup(fence, game, path).await;
             }
             if let Some(old) = &change.old_path {
                 let old_valid = match game.profile().validate {
@@ -456,14 +491,12 @@ impl Core {
                     .as_ref()
                     .is_some_and(|old| old.identity == new.identity)
                 {
-                    persist_path(&mut fence, game, path).await?;
-                    return fence.commit().await;
+                    return self.save_path_and_retry_cleanup(fence, game, path).await;
                 }
             }
             self.plan_install_links(&mut fence, &mut change).await?;
             if change.links.is_empty() {
-                persist_path(&mut fence, game, path).await?;
-                return fence.commit().await;
+                return self.save_path_and_retry_cleanup(fence, game, path).await;
             }
             if change.links.iter().any(|link| link.enabled) {
                 change.new_mods = new_endpoint?;
@@ -490,6 +523,81 @@ impl Core {
             fence.commit().await?;
             return self.finish_install_path_change(game, Some(path)).await;
         }
+    }
+
+    async fn save_path_and_retry_cleanup(
+        &self,
+        mut fence: LibraryMutationFence,
+        game: GameCode,
+        path: &Path,
+    ) -> Result<()> {
+        persist_path(&mut fence, game, path).await?;
+        fence.commit().await?;
+        self.retry_deferred_cleanup(game).await;
+        Ok(())
+    }
+
+    /// Read-only status for Settings. A record may represent a permission
+    /// failure, an unverified endpoint or a prior interrupted cleanup. The
+    /// warning does not assert the leftover still exists on disk.
+    pub(super) async fn install_path_cleanup_warnings(
+        &self,
+        game: GameCode,
+    ) -> Result<Vec<String>> {
+        // The Settings path status stays read-only and does not inspect the
+        // former installation on its async worker. The journal is evidence of
+        // possible uncleared entries, not evidence they currently exist.
+        let records: Vec<String> = sqlx::query_scalar("SELECT value FROM settings WHERE (key GLOB ? OR key = ? OR key = ?) AND value IS NOT NULL ORDER BY key")
+            .bind(format!("{}*", cleanup_prefix(game)))
+            .bind(journal_key(game))
+            .bind(JOURNAL_KEY)
+            .fetch_all(&self.pool).await?;
+        let mut warnings = Vec::new();
+        for encoded in records {
+            match decode(&encoded) {
+                Ok(change) if change.game == game && change.phase == Phase::Cleaning => {
+                    if let Some(old) = change.old_mods { warnings.push(format!("Previous deployment may still contain GMM links at {}. GMM leaves unverified entries untouched. Restore access, then reselect your current installation or restart GMM to retry verified link cleanup.", old.physical_path().display())); }
+                }
+                Ok(_) => {}
+                Err(_) => warnings.push("A previous deployment cleanup record could not be read. GMM preserved its entries; the saved installation can still be used.".to_string()),
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok(warnings)
+    }
+
+    async fn retry_deferred_cleanup(&self, game: GameCode) {
+        if let Err(error) = self.clean_deferred_deployments(game).await {
+            tracing::warn!(game = %game.as_str(), %error, "previous installation link cleanup deferred; saved path remains authoritative");
+        }
+    }
+
+    async fn clean_deferred_deployments(&self, game: GameCode) -> Result<()> {
+        let mut fence = self
+            .begin_library_mutation(LibraryMutation::ChangeGameInstallPath)
+            .await?;
+        // A selection may have started while the previous authority commit
+        // was releasing its fence. Never touch a prepared destination.
+        if read_change(&mut fence.transaction, game).await?.is_some() {
+            return fence.commit().await;
+        }
+        for (key, encoded) in deferred_records(&mut fence.transaction, game).await? {
+            let change = match decode(&encoded) {
+                Ok(change) if change.game == game && change.phase == Phase::Cleaning => change,
+                _ => {
+                    tracing::warn!(game = %game.as_str(), "unreadable previous installation cleanup record; preserving its entries");
+                    continue;
+                }
+            };
+            match cleanup_old(&mut fence, &change).await {
+                Ok(()) => settings::put(&mut *fence.transaction, &key, None).await?,
+                Err(error) => {
+                    tracing::warn!(game = %game.as_str(), %error, "previous installation link cleanup deferred; saved path remains authoritative")
+                }
+            }
+        }
+        fence.commit().await
     }
 
     async fn plan_install_links(
@@ -558,6 +666,8 @@ impl Core {
                 if let Err(error) = self.finish_install_path_change(profile.code, None).await {
                     tracing::warn!(game = %profile.code.as_str(), %error, "could not finish installation change; retry in Settings");
                 }
+            } else {
+                self.retry_deferred_cleanup(profile.code).await;
             }
         }
         Ok(())
@@ -587,6 +697,12 @@ impl Core {
                 }
                 return fence.commit().await;
             };
+            if change.phase == Phase::Cleaning {
+                defer_cleanup(&mut fence.transaction, &change).await?;
+                fence.commit().await?;
+                self.retry_deferred_cleanup(game).await;
+                return Ok(());
+            }
             if requested.is_some_and(|path| !super::same_path(path, &change.new_path)) {
                 return Err(pending_error(&change));
             }
@@ -611,11 +727,6 @@ impl Core {
                 }
                 return Ok(());
             }
-            if change.phase == Phase::Cleaning {
-                cleanup_old(&mut fence, &change).await?;
-                clear_change(&mut fence.transaction, game).await?;
-                return fence.commit().await;
-            }
             if saved_path(&mut fence.transaction, game).await? != change.old_path {
                 return Err(refusal(
                     &change.new_path,
@@ -635,8 +746,10 @@ impl Core {
                     // authoritative together with the cleanup obligation.
                     persist_path(&mut fence, game, &change.new_path).await?;
                     change.phase = Phase::Cleaning;
-                    write_change(&mut fence.transaction, &change).await?;
+                    defer_cleanup(&mut fence.transaction, &change).await?;
                     fence.commit().await?;
+                    self.retry_deferred_cleanup(game).await;
+                    return Ok(());
                 }
                 Err(error) => {
                     // No successful creation means a plain preflight or
@@ -862,16 +975,6 @@ async fn cancel_preparing(fence: &mut LibraryMutationFence, change: &Change) -> 
 }
 
 async fn cleanup_old(fence: &mut LibraryMutationFence, change: &Change) -> Result<()> {
-    if saved_path(&mut fence.transaction, change.game)
-        .await?
-        .as_ref()
-        != Some(&change.new_path)
-    {
-        return Err(refusal(
-            &change.new_path,
-            "the saved installation changed before old deployment cleanup",
-        ));
-    }
     let Some(old) = &change.old_mods else {
         return Ok(());
     };
@@ -887,62 +990,77 @@ async fn cleanup_old(fence: &mut LibraryMutationFence, change: &Change) -> Resul
             "the old deployment does not match its recorded installation",
         ));
     }
-    // A removed installation or a changed/retargeted alias gives us no
-    // current claim to that directory. Never write through the replacement.
-    if !target_matches(old) {
+    let active = saved_path(&mut fence.transaction, change.game)
+        .await?
+        .ok_or_else(|| {
+            refusal(
+                &old.path,
+                "no current installation is saved; preserving old links",
+            )
+        })?;
+    validate_install(change.game, &active)?;
+    let current = effective_directory(&active.join("Mods"))?.ok_or_else(|| {
+        refusal(
+            &active,
+            "current Mods directory unavailable; preserving old links",
+        )
+    })?;
+    if current.identity == old.identity {
+        // Returning to A, including through an alias, supersedes the old
+        // cleanup claim. Its links are now the active deployment.
         return Ok(());
     }
-    let current = match effective_directory(&change.new_path.join("Mods")) {
-        Ok(current) => current,
-        Err(error) => {
-            tracing::warn!(%error, "current deployment endpoint uncertain; preserving old links");
+    if !old.matches()? {
+        if effective_directory(old.physical_path())?.is_none() {
             return Ok(());
         }
-    };
-    if current
-        .as_ref()
-        .is_some_and(|new| new.identity == old.identity)
-    {
-        return Ok(());
+        return Err(refusal(
+            &old.path,
+            "the old deployment endpoint changed; its entries were preserved",
+        ));
     }
-    if let Some(new) = &change.new_mods {
-        if !new.matches()? {
-            tracing::warn!(path = ?new.path, "new deployment endpoint changed after save; preserving old links");
-            return Ok(());
-        }
-    }
+    let mut unverified = None;
     for link in &change.links {
         let Some(identity) = &link.old_identity else {
             continue;
         };
         validate_name(&link.name)?;
-        if !target_matches(old) {
-            break;
-        }
-        if !target_matches(&link.target) {
-            continue;
-        }
-        if link.enabled {
-            let new = change
-                .new_mods
-                .as_ref()
-                .ok_or_else(|| refusal(&change.new_path, "missing recorded new deployment"))?;
-            if matching_link_identity(&new.physical_path().join(&link.name), &link.target.path)?
-                .is_none()
-            {
-                return Err(refusal(
-                    &new.path.join(&link.name),
-                    "new deployment changed after saving; restore it and retry old link cleanup",
-                ));
-            }
-        }
+        old.verify()?;
+        // The active installation may have been retargeted by an external
+        // actor since the earlier check. Never withdraw its current links.
+        current.verify()?;
         if another_game_claims_link(&mut fence.transaction, change.game, old, &link.name).await? {
             continue;
         }
         let source = old.physical_path().join(&link.name);
-        if matching_link_identity(&source, &link.target.path)?.as_ref() == Some(identity) {
-            junction::remove(&source)?;
+        let matching = matching_link_identity(&source, &link.target.path)?.as_ref()
+            == Some(identity)
+            || matching_link_identity(&source, link.target.physical_path())?.as_ref()
+                == Some(identity);
+        if !matching {
+            if super::link_exists(&source)? {
+                unverified = Some(refusal(
+                    &source,
+                    "previous deployment entry changed or is unowned; preserving it",
+                ));
+            }
+            continue;
         }
+        // A missing Library target (e.g. a completed Library relocation)
+        // cannot receive a deletion. The exact witnessed link entry and its
+        // separately read, unchanged target prove the dangling link itself.
+        // A different or unreadable target directory defeats that proof.
+        if effective_directory(&link.target.path)?.is_some() && !link.target.matches()? {
+            unverified = Some(refusal(
+                &source,
+                "the recorded Library target changed; preserving the old link",
+            ));
+            continue;
+        }
+        junction::remove(&source)?;
+    }
+    if let Some(error) = unverified {
+        return Err(error);
     }
     Ok(())
 }
