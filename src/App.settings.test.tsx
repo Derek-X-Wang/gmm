@@ -502,6 +502,21 @@ it("restores the same Mod row when content above it changes during Settings", as
   }
 });
 
+it("shows deferred old link cleanup without obstructing the current installation picker", async () => {
+  const warning = "Previous deployment may still contain GMM links at C:\\OldGame\\Mods. Reselect your current installation or restart GMM to retry verified link cleanup.";
+  states.srmi = {
+    game: "srmi", savedPath: "C:\\StarRail", pinnedVersion: null,
+    gamePath: { status: "readable" },
+    modelImporter: { status: "unverified", path: null, error: "Not checked", record: null },
+    deploymentCleanupWarnings: [warning],
+  };
+  renderApp();
+  await openGame();
+  expect(await screen.findByText(warning)).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Honkai: Star Rail install path" })).toHaveValue("C:\\StarRail");
+  expect(screen.getByRole("textbox", { name: "Honkai: Star Rail install path" })).toBeEnabled();
+});
+
 it("keeps unavailable checks distinct from absence and preserves the saved-path repair route", async () => {
   const original = invoke.getMockImplementation()!;
   invoke.mockImplementation(async (command, args) => {

@@ -17,6 +17,7 @@ pub mod gamebanana;
 pub mod games;
 pub mod importer;
 pub mod importer_origin;
+mod install_path_change;
 pub mod instance_lock;
 pub mod junction;
 pub mod library_audit;
@@ -225,6 +226,9 @@ impl Core {
                 error = %recovery,
                 "could not resolve interrupted enable/disable transitions at startup",
             );
+        }
+        if let Err(recovery) = core.recover_install_path_change().await {
+            tracing::warn!(error = %recovery, "could not finish interrupted installation path change; retry in Settings");
         }
         if let Err(recovery) = core.resolve_interrupted_staging_at_startup().await {
             tracing::warn!(
@@ -3703,8 +3707,15 @@ impl Core {
         let pinned_version = updates::importer_pinned(&self.pool, game).await?;
         // Production commands and behavioural tests share this boundary. Disk
         // checks can wait on unavailable drives; keep them off async workers.
+        let deployment_cleanup_warnings = self.install_path_cleanup_warnings(game).await?;
         tokio::task::spawn_blocking(move || {
-            game_path::inspect(game, saved_path, record, pinned_version)
+            game_path::inspect(
+                game,
+                saved_path,
+                record,
+                pinned_version,
+                deployment_cleanup_warnings,
+            )
         })
         .await
         .map_err(|error| {
@@ -3714,33 +3725,7 @@ impl Core {
 
     /// Validate and persist a game's install path.
     pub async fn set_game_install_path(&self, game: GameCode, path: &Path) -> Result<()> {
-        self.ensure_no_importer_evacuation(game).await?;
-        let profile = game.profile();
-        let valid = match profile.validate {
-            Some(validate) => validate(path)?,
-            None => false,
-        };
-        if !valid {
-            return Err(Error::InvalidGameInstallPath {
-                path: path.to_path_buf(),
-                game: profile.display_name,
-                expected: profile.executable_candidates.join(" or "),
-            });
-        }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if get_setting(&mut *transaction, library_move::JOURNAL_KEY)
-            .await?
-            .is_some()
-        {
-            return Err(Error::LibraryRelocationPending);
-        }
-        sqlx::query("UPDATE games SET install_path = ? WHERE code = ?")
-            .bind(path.to_string_lossy().as_ref())
-            .bind(game.as_str())
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
+        self.change_game_install_path(game, path).await
     }
 
     /// Run the startup reconcile pass across every game whose
@@ -4308,7 +4293,6 @@ impl Core {
     /// bounded injection wait. The committed row is the durable bridge across
     /// that unbounded work; every ordinary Library fence observes it.
     pub async fn begin_session_launch(&self, game: GameCode) -> Result<SessionLaunchClaim> {
-        self.ensure_no_importer_evacuation(game).await?;
         let claim = SessionLaunchClaim {
             token: Ulid::new().to_string(),
             game,
@@ -4316,6 +4300,8 @@ impl Core {
         };
         let owner_started_at = session::process_started_at(std::process::id());
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        library_mutation::ensure_no_importer_evacuation_in(&mut transaction, game).await?;
+        install_path_change::ensure_launch_available(&mut transaction, game).await?;
         self.prune_stale_session_launch_claims(&mut transaction)
             .await?;
         if get_setting(&mut *transaction, library_move::JOURNAL_KEY)

@@ -68,6 +68,7 @@ pub(super) enum LibraryMutation {
     SetActiveVariant,
     ReconcileJunction,
     ResolveDuplicateMods,
+    ChangeGameInstallPath,
 }
 
 impl LibraryMutation {
@@ -92,6 +93,7 @@ impl LibraryMutation {
             Self::SetActiveVariant => "set_active_variant",
             Self::ReconcileJunction => "reconcile_junction",
             Self::ResolveDuplicateMods => "resolve_duplicate_mods",
+            Self::ChangeGameInstallPath => "set_game_install_path",
         }
     }
 }
@@ -1452,6 +1454,16 @@ impl Core {
         mutation: LibraryMutation,
     ) -> Result<LibraryMutationFence> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if matches!(
+            mutation,
+            LibraryMutation::SetLibraryRoot
+                | LibraryMutation::SetLibraryPathForGame
+                | LibraryMutation::ReinstallGamebananaMod
+                | LibraryMutation::ResolveDuplicateMods
+                | LibraryMutation::DeleteUnreferencedLibraryDir
+        ) {
+            super::install_path_change::ensure_no_pending_change(&mut transaction).await?;
+        }
         if !matches!(
             mutation,
             LibraryMutation::AuditLibrary | LibraryMutation::ResumeLibraryMove
@@ -1904,6 +1916,12 @@ impl Core {
         let mut fence = self
             .begin_library_mutation(LibraryMutation::SetEnabled)
             .await?;
+        super::install_path_change::require_current_deployment_dir(
+            &mut fence.transaction,
+            id,
+            game_mods_dir,
+        )
+        .await?;
         self.ensure_mod_reinstall_is_usable(
             id,
             &mut fence.transaction,
@@ -2483,6 +2501,20 @@ impl Core {
             ))
         })?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::install_path_change::ensure_no_pending_change_for_game(&mut transaction, game)
+            .await?;
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT install_path FROM games WHERE code = ?")
+                .bind(game.as_str())
+                .fetch_one(&mut *transaction)
+                .await?;
+        if saved.is_some_and(|path| !super::same_path(&PathBuf::from(path), game_path)) {
+            return Err(Error::GameInstallPathChange {
+                path: game_path.to_path_buf(),
+                reason: "the configured installation changed; retry the importer operation"
+                    .to_string(),
+            });
+        }
         // The validated read is the trust boundary for any pre-existing row;
         // the UNIQUE game constraint is only the final concurrency backstop.
         if load_importer_evacuation_witnesses(&mut transaction)
@@ -2767,6 +2799,8 @@ impl Core {
 
     pub(super) async fn ensure_no_importer_evacuation(&self, game: GameCode) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
+        super::install_path_change::ensure_no_pending_change_for_game(&mut connection, game)
+            .await?;
         ensure_no_importer_evacuation_in(&mut connection, game).await
     }
 
@@ -2836,6 +2870,12 @@ impl Core {
         let mut fence = self
             .begin_library_mutation(LibraryMutation::SetActiveVariant)
             .await?;
+        super::install_path_change::require_current_deployment_dir(
+            &mut fence.transaction,
+            mod_id,
+            game_mods_dir,
+        )
+        .await?;
         self.ensure_mod_reinstall_is_usable(
             mod_id,
             &mut fence.transaction,
@@ -2908,6 +2948,15 @@ impl Core {
             }
             Err(error) => return Err(error),
         };
+        if !super::install_path_change::deployment_dir_is_current(
+            &mut fence.transaction,
+            mod_id,
+            game_mods_dir,
+        )
+        .await?
+        {
+            return Ok(ReconciledJunctionMutation::Stale);
+        }
         let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM mods WHERE id = ?")
             .bind(mod_id)
             .fetch_one(&mut *fence.transaction)
@@ -2958,6 +3007,18 @@ impl Core {
             }
             Err(error) => return Err(error),
         };
+        let Some(mods_dir) = link.parent() else {
+            return Ok(ReconciledJunctionMutation::Stale);
+        };
+        if !super::install_path_change::deployment_dir_is_current(
+            &mut fence.transaction,
+            mod_id,
+            mods_dir,
+        )
+        .await?
+        {
+            return Ok(ReconciledJunctionMutation::Stale);
+        }
         let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM mods WHERE id = ?")
             .bind(mod_id)
             .fetch_one(&mut *fence.transaction)
