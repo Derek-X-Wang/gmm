@@ -23,7 +23,8 @@
 //! orchestrator accepts a local ZIP path so integration tests can
 //! exercise the install/rollback flow without making HTTP calls.
 
-use std::ffi::OsString;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -331,6 +332,10 @@ const EXECUTABLE_IMAGE_EXTENSIONS: &[&str] = &["dll", "exe", "sys"];
 /// downloaded asset against upstream's signed `Manifest.json` is a real
 /// gap and a different concern, tracked separately.
 pub fn validate_importer_archive(zip_path: &Path) -> Result<()> {
+    validated_importer_entries(zip_path).map(|_| ())
+}
+
+fn validated_importer_entries(zip_path: &Path) -> Result<Vec<zip_import::EntryName>> {
     let entries = zip_import::entry_names(zip_path, zip_import::ImportZipOptions::default())?;
 
     let mut missing: Vec<String> = Vec::new();
@@ -395,6 +400,79 @@ pub fn validate_importer_archive(zip_path: &Path) -> Result<()> {
         });
     }
 
+    Ok(entries)
+}
+
+fn install_root_conflict(path: &Path) -> Error {
+    Error::Importer(format!(
+        "installing this Model Importer would overwrite an existing entry at {}; \
+         move or rename that entry to keep it, then retry the install",
+        path.display()
+    ))
+}
+
+/// A case-insensitive name match alone does not prove that the fixed backup
+/// spelling will evacuate this destination. On a case-sensitive volume two
+/// spellings can name separate entries, even hard links to the same file.
+fn covered_install_root(game_dir: &Path, name: &OsStr) -> Result<bool> {
+    let Some(known) = IMPORTER_ROOT_FILES
+        .iter()
+        .chain(IMPORTER_ROOT_DIRS.iter())
+        .find(|known| name.eq_ignore_ascii_case(known))
+    else {
+        return Ok(false);
+    };
+    if name == OsStr::new(known) {
+        return Ok(true);
+    }
+    if !entry_present(&game_dir.join(known))? {
+        return Ok(false);
+    }
+    // Both spellings resolve, and there must be exactly one directory entry
+    // with this folded name. Do not canonicalize through a link's target.
+    let mut matching_entries = 0;
+    for entry in fs::read_dir(game_dir).map_err(|source| Error::Io {
+        path: game_dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: game_dir.to_path_buf(),
+            source,
+        })?;
+        if entry.file_name().eq_ignore_ascii_case(known) {
+            matching_entries += 1;
+        }
+    }
+    Ok(matching_entries == 1)
+}
+
+fn check_install_root_conflicts<'a>(
+    game_dir: &Path,
+    roots: impl IntoIterator<Item = &'a OsStr>,
+) -> Result<()> {
+    for name in roots {
+        let destination = game_dir.join(name);
+        if name.eq_ignore_ascii_case(".gmm-staging") {
+            return Err(Error::Importer(format!(
+                "the Model Importer archive contains GMM's reserved staging name {}; \
+                 use an archive without that root entry",
+                name.to_string_lossy()
+            )));
+        }
+        // Mods is merged with the user-owned tree. Every other existing
+        // destination must be covered by the fixed evacuation plan. Use
+        // the filesystem's actual lookup (including NTFS aliases and
+        // dangling links) instead of guessing its casing rules.
+        if USER_OWNED_DIRS
+            .iter()
+            .any(|dir| name.eq_ignore_ascii_case(dir))
+        {
+            continue;
+        }
+        if entry_present(&destination)? && !covered_install_root(game_dir, name)? {
+            return Err(install_root_conflict(&destination));
+        }
+    }
     Ok(())
 }
 
@@ -547,7 +625,12 @@ where
     //    rejection has to be a no-op, because the alternative is a
     //    destroyed working setup that `rollback_to` can only repair if
     //    the user realises what happened (#113).
-    validate_importer_archive(zip_path)?;
+    let entries = validated_importer_entries(zip_path)?;
+    let roots: BTreeSet<&OsStr> = entries
+        .iter()
+        .filter_map(|entry| entry.path.components().next().map(|part| part.as_os_str()))
+        .collect();
+    check_install_root_conflicts(game_dir, roots)?;
 
     let sha256 = sha256_of_file(zip_path)?;
 
@@ -570,6 +653,26 @@ where
         })?;
     }
     zip_import::extract(zip_path, &staging, zip_import::ImportZipOptions::default())?;
+
+    // The archive could have changed since its headers were read, and the
+    // extraction filesystem decides which spellings actually materialize.
+    // Check the staged root as well, while the live importer is still intact.
+    let staged_roots = fs::read_dir(&staging)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|source| Error::Io {
+            path: staging.clone(),
+            source,
+        })?;
+    if let Err(error) =
+        check_install_root_conflicts(game_dir, staged_roots.iter().map(OsString::as_os_str))
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     // 2. Resolve the whole backup plan. No importer entry moves until the
     //    caller commits the durable witness for this exact plan.
@@ -1019,9 +1122,9 @@ fn recover_evacuated_importer_with(
     Ok(())
 }
 
-/// Swap files staged in `staging` into `game_dir`. Existing files are
-/// already in the backup folder at this point; we just `rename` from
-/// staging into the game directory.
+/// Swap files staged in `staging` into `game_dir`. The managed entries
+/// are already in the backup folder, so every non-merge destination must
+/// be vacant. A new collision after evacuation is also an install failure.
 fn swap_in(staging: &Path, game_dir: &Path) -> Result<()> {
     swap_in_with_destination_probe(staging, game_dir, symlink_metadata_if_exists)
 }
@@ -1064,14 +1167,82 @@ where
         }
 
         if destination_present.is_some() {
-            remove_any(&to)?;
+            return Err(install_root_conflict(&to));
         }
-        if let Err(_rename_err) = fs::rename(&from, &to) {
-            copy_any(&from, &to)?;
-            remove_any(&from)?;
+        // Staging is on the game volume. Publish without replacement so a
+        // destination created after the lookup cannot be silently removed
+        // by rename (or by the old copy fallback).
+        if let Err(source) = rename_install_entry(&from, &to) {
+            if entry_present(&to)? {
+                return Err(install_root_conflict(&to));
+            }
+            return Err(Error::Io { path: to, source });
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn rename_install_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    // Canonicalize the parents only, retaining the actual entry spelling.
+    // Windows canonical paths use the extended-length path prefix.
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(fs::canonicalize(parent)?
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect())
+    };
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // No MOVEFILE_REPLACE_EXISTING or MOVEFILE_COPY_ALLOWED flag.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_install_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn rename_install_entry(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Copy everything under `from` into the existing directory `to`,
@@ -2345,6 +2516,44 @@ mod tests {
                 if source.kind() == io::ErrorKind::PermissionDenied),
             "swap destination uncertainty must stop before mutation, got {result:?}",
         );
+    }
+
+    #[test]
+    fn swap_does_not_replace_a_destination_created_after_its_lookup() {
+        for directory in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("staging");
+            let game = temp.path().join("game");
+            fs::create_dir(&staging).unwrap();
+            fs::create_dir(&game).unwrap();
+            let from = staging.join("Extras");
+            let to = game.join("Extras");
+            if directory {
+                fs::create_dir(&from).unwrap();
+                fs::write(from.join("package.ini"), b"package bytes").unwrap();
+                // Even an empty directory is an occupied namespace entry.
+                fs::create_dir(&to).unwrap();
+            } else {
+                fs::write(&from, b"package bytes").unwrap();
+                fs::write(&to, b"user bytes").unwrap();
+            }
+
+            // Simulate the destination appearing immediately after the
+            // lookup reported absence. Publication itself must refuse it.
+            let error = swap_in_with_destination_probe(&staging, &game, |_| Ok(None))
+                .expect_err("exclusive publication must detect the late collision");
+            assert!(error.to_string().contains("move or rename"));
+            if directory {
+                assert_eq!(
+                    fs::read(from.join("package.ini")).unwrap(),
+                    b"package bytes"
+                );
+                assert!(names(&to).is_empty());
+            } else {
+                assert_eq!(fs::read(&from).unwrap(), b"package bytes");
+                assert_eq!(fs::read(&to).unwrap(), b"user bytes");
+            }
+        }
     }
 
     #[test]
