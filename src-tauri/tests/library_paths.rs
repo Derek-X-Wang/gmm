@@ -253,6 +253,284 @@ async fn global_relocation_preserves_custom_library_paths_at_component_boundarie
     assert!(!new.join("custom-storage").exists());
 }
 
+async fn make_enabled_relocation_mod(
+    core: &Core,
+    root: &std::path::Path,
+    game: GameCode,
+    name: &str,
+) -> (gmm_lib::core::Mod, std::path::PathBuf) {
+    let game_install = root.join(format!("game-{}", game.as_str()));
+    let game_mods = game_install.join("Mods");
+    fs::create_dir_all(&game_mods).unwrap();
+    core.set_game_install_path(game, support::seed_game_install(game, &game_install))
+        .await
+        .unwrap();
+    let installed = make_mod(
+        core,
+        game,
+        name,
+        &root.join(format!("fixture-{}", game.as_str())),
+    )
+    .await;
+    fs::write(
+        installed.library_path.join("merged.ini"),
+        b"[TextureOverride]\r\nhash=1\r\n",
+    )
+    .unwrap();
+    fs::create_dir_all(installed.library_path.join("nested/empty")).unwrap();
+    fs::write(
+        installed.library_path.join("nested/文件.bin"),
+        [0, 255, 3, 7],
+    )
+    .unwrap();
+    core.set_enabled(&installed.id, true, &game_mods)
+        .await
+        .unwrap();
+    (installed, game_mods.join(name))
+}
+
+async fn assert_repaired_relocation(
+    core: &Core,
+    installed: &gmm_lib::core::Mod,
+    destination: &std::path::Path,
+    link: &std::path::Path,
+) {
+    let rows = core.list_mods(installed.game).await.unwrap();
+    let row = rows.iter().find(|row| row.id == installed.id).unwrap();
+    assert_eq!(
+        row.library_path, destination,
+        "already-moved Mod must be reconnected to its exact destination"
+    );
+    assert!(row.enabled);
+    assert!(!installed.library_path.exists());
+    assert_eq!(
+        fs::canonicalize(link).unwrap(),
+        fs::canonicalize(destination).unwrap()
+    );
+    for path in [destination, link] {
+        assert_eq!(
+            fs::read(path.join("merged.ini")).unwrap(),
+            b"[TextureOverride]\r\nhash=1\r\n"
+        );
+        assert_eq!(
+            fs::read(path.join("nested/文件.bin")).unwrap(),
+            [0, 255, 3, 7]
+        );
+        assert!(path.join("nested/empty").is_dir());
+    }
+    assert!(core
+        .audit_library(installed.game)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+    let reveal = core
+        .unreferenced_library_dir_for_reveal(installed.game, destination)
+        .await;
+    assert!(
+        matches!(reveal, Err(Error::NotAnUnreferencedLibraryDir {ref reason, ..}) if reason.contains("a Mod now references it")),
+        "{reveal:?}"
+    );
+}
+
+#[tokio::test]
+async fn global_relocation_retry_repairs_mods_after_a_partial_move() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let (first, first_link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "First").await;
+    let (second, second_link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Srmi, "Second").await;
+    fs::create_dir_all(&new).unwrap();
+    fs::write(new.join("srmi"), b"generated obstruction").unwrap();
+
+    core.set_library_root(Some(&new))
+        .await
+        .expect_err("second game obstruction must interrupt the move");
+    assert!(!first.library_path.exists());
+    assert!(new.join("gimi").join(&first.id).is_dir());
+    assert!(second.library_path.is_dir());
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    fs::rename(new.join("srmi"), root.join("obstruction")).unwrap();
+
+    let report = core
+        .set_library_root(Some(&new))
+        .await
+        .expect("retry must repair both games");
+    assert_repaired_relocation(
+        &core,
+        &first,
+        &new.join("gimi").join(&first.id),
+        &first_link,
+    )
+    .await;
+    assert_repaired_relocation(
+        &core,
+        &second,
+        &new.join("srmi").join(&second.id),
+        &second_link,
+    )
+    .await;
+    assert_eq!(report.relocated.len(), 2);
+    assert!(report.relocated.contains(&first.id) && report.relocated.contains(&second.id));
+    assert_eq!(report.moved_directories, vec![new.join("srmi")]);
+    assert!(report.failed_junction_restores.is_empty());
+    assert_eq!(
+        fs::read(root.join("obstruction")).unwrap(),
+        b"generated obstruction"
+    );
+}
+
+#[tokio::test]
+async fn relocation_repairs_manually_moved_global_and_per_game_libraries() {
+    for per_game in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let old = root.join("library");
+        let new = root.join("relocated");
+        let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+        let core = Core::new(old.clone(), &db_url).await.unwrap();
+        let old_game = if per_game {
+            root.join("custom")
+        } else {
+            old.join("gimi")
+        };
+        core.set_library_path_for_game(GameCode::Gimi, Some(&old_game))
+            .await
+            .unwrap();
+        let (installed, link) =
+            make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Manual").await;
+        let new_game = if per_game {
+            new.clone()
+        } else {
+            new.join("gimi")
+        };
+        fs::rename(if per_game { &old_game } else { &old }, &new).unwrap();
+        let report = if per_game {
+            core.set_library_path_for_game(GameCode::Gimi, Some(&new))
+                .await
+        } else {
+            core.set_library_root(Some(&new)).await
+        }
+        .expect("manual move must reconnect existing bytes");
+        assert_repaired_relocation(&core, &installed, &new_game.join(&installed.id), &link).await;
+        assert_eq!(
+            core.resolved_library_root_for(GameCode::Gimi)
+                .await
+                .unwrap(),
+            new_game
+        );
+        assert_eq!(report.relocated, vec![installed.id]);
+        assert!(report.moved_directories.is_empty());
+        assert!(report.failed_junction_restores.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn relocation_refuses_when_missing_mod_has_no_verified_destination() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let (installed, link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "Missing").await;
+    let detached = root.join("detached");
+    fs::rename(&old, &detached).unwrap();
+
+    core.set_library_root(Some(&new))
+        .await
+        .expect_err("missing source without destination must refuse");
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert_eq!(
+        core.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
+        installed.library_path
+    );
+    assert!(fs::symlink_metadata(&link).is_ok());
+    assert_eq!(
+        fs::read(
+            detached
+                .join("gimi")
+                .join(&installed.id)
+                .join("nested/文件.bin")
+        )
+        .unwrap(),
+        [0, 255, 3, 7]
+    );
+    assert!(!new.exists());
+
+    // An alias at the expected address is still uncertain evidence.
+    let destination = new.join("gimi").join(&installed.id);
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    let detached_mod = detached.join("gimi").join(&installed.id);
+    gmm_lib::core::junction::create(&destination, &detached_mod).unwrap();
+    let error = core
+        .set_library_root(Some(&new))
+        .await
+        .expect_err("destination alias must refuse");
+    assert!(
+        matches!(error, Error::Io { ref path, ref source } if path == &destination && source.kind() == std::io::ErrorKind::InvalidInput),
+        "{error}"
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert!(fs::symlink_metadata(&link).is_ok());
+    assert_eq!(
+        fs::read(detached_mod.join("nested/文件.bin")).unwrap(),
+        [0, 255, 3, 7]
+    );
+}
+
+#[tokio::test]
+async fn relocation_refuses_already_moved_destination_owned_by_another_mod() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.unwrap();
+    let (first, first_link) =
+        make_enabled_relocation_mod(&core, &root, GameCode::Gimi, "First").await;
+    let second = make_mod(
+        &core,
+        GameCode::Srmi,
+        "Other owner",
+        &root.join("fixture-other"),
+    )
+    .await;
+    fs::create_dir_all(&new).unwrap();
+    fs::rename(old.join("gimi"), new.join("gimi")).unwrap();
+    let destination = new.join("gimi").join(&first.id);
+    persist_mod_library_path(&tmp, &second.id, &destination).await;
+    let error = core
+        .set_library_root(Some(&new))
+        .await
+        .expect_err("another owner must prevent recovery");
+    assert!(
+        matches!(error, Error::Io { ref path, ref source } if path == &destination && source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{error}"
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert_eq!(
+        core.list_mods(GameCode::Gimi).await.unwrap()[0].library_path,
+        first.library_path
+    );
+    assert_eq!(
+        core.list_mods(GameCode::Srmi).await.unwrap()[0].library_path,
+        destination
+    );
+    assert!(fs::symlink_metadata(&first_link).is_ok());
+    assert_eq!(
+        fs::read(destination.join("nested/文件.bin")).unwrap(),
+        [0, 255, 3, 7]
+    );
+    assert!(second.library_path.join("merged.ini").is_file());
+}
+
 #[tokio::test]
 async fn global_relocation_resolves_a_legacy_alias_before_moving() {
     let tmp = TempDir::new().expect("tmp");

@@ -776,36 +776,69 @@ impl Core {
             }
         };
 
-        // Resolve the actual source subtrees while they still exist. A
-        // global move transfers only the named game directories. A custom
-        // sibling or an unrelated child of the old root stays where it is.
+        // Resolve the intended game subtrees before moving anything. Even a
+        // proven absent source matters: a previous attempt or a manual move
+        // may already have put the Mod at its exact destination.
         let mut resolved_moves = Vec::new();
         for (from, to) in &moves {
-            let Some(metadata) =
+            if let Some(metadata) =
                 filesystem::symlink_metadata_if_exists(from).map_err(|source| Error::Io {
                     path: from.clone(),
                     source,
                 })?
-            else {
-                continue;
-            };
-            if !metadata.is_dir() || library_audit::is_link_or_reparse_point(&metadata) {
-                return Err(Error::Io {
-                    path: from.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Library relocation requires an ordinary source directory",
-                    ),
-                });
+            {
+                if !metadata.is_dir() || library_audit::is_link_or_reparse_point(&metadata) {
+                    return Err(Error::Io {
+                        path: from.clone(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Library relocation requires an ordinary source directory",
+                        ),
+                    });
+                }
             }
             resolved_moves.push((filesystem::library_namespace(from)?, to.clone()));
         }
         let mut rewritten_mods = Vec::new();
+        let mut recovery_ownership = None;
         for row in &rows {
             let path: String = row.try_get("library_path")?;
-            if let Some(destination) = relocation_destination(Path::new(&path), &resolved_moves)? {
+            if let Some(mapping) = relocation_destination(Path::new(&path), &resolved_moves)? {
                 let id: String = row.try_get("id")?;
-                rewritten_mods.push((id, destination));
+                if let Some(directory) = mapping.already_moved {
+                    // The Mod row has no durable filesystem identity. Its
+                    // generated ID and exact projected path are the evidence
+                    // for recovery, and no other row or witness may own it.
+                    if Ulid::from_string(&id).is_err()
+                        || directory.path().file_name() != Some(std::ffi::OsStr::new(&id))
+                    {
+                        return Err(Error::Io {
+                            path: directory.path().to_path_buf(),
+                            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "Already-moved Library directory does not match the recorded Mod ID"),
+                        });
+                    }
+                    if recovery_ownership.is_none() {
+                        recovery_ownership = Some(
+                            library_ownership::LibraryOwnershipSnapshot::load(
+                                &mut fence.transaction,
+                            )
+                            .await?,
+                        );
+                    }
+                    if recovery_ownership
+                        .as_ref()
+                        .is_some_and(|ownership| ownership.owner_of(directory.identity()).is_some())
+                    {
+                        return Err(Error::Io {
+                            path: directory.path().to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "Already-moved Library directory has another owner",
+                            ),
+                        });
+                    }
+                }
+                rewritten_mods.push((id, mapping.destination));
             }
         }
         let mut rewritten_overrides = Vec::new();
@@ -813,10 +846,10 @@ impl Core {
             for profile in games::GAME_PROFILES {
                 let key = keys::library_root_for_game(profile.code);
                 if let Some(path) = get_setting(&mut *fence.transaction, &key).await? {
-                    if let Some(destination) =
+                    if let Some(mapping) =
                         relocation_destination(Path::new(&path), &resolved_moves)?
                     {
-                        rewritten_overrides.push((key, destination));
+                        rewritten_overrides.push((key, mapping.destination));
                     }
                 }
             }
@@ -4920,18 +4953,58 @@ pub struct JunctionRestoreFailure {
     pub error: String,
 }
 
-/// Map a recorded path to the destination of an actual moved subtree. The
+struct RelocationMapping {
+    destination: PathBuf,
+    already_moved: Option<library_identity::IdentifiedDirectory>,
+}
+
+/// Map a recorded path to the destination of an intended moved subtree. The
 /// namespace lookup resolves existing Windows drive/case and alias spellings
-/// and preserves only proven ordinary missing suffixes.
-fn relocation_destination(path: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<Option<PathBuf>> {
-    if moves.is_empty() {
-        return Ok(None);
-    }
+/// and preserves only proven ordinary missing suffixes. Missing old entries
+/// additionally require an ordinary directory at the exact projected location.
+fn relocation_destination(
+    path: &Path,
+    moves: &[(PathBuf, PathBuf)],
+) -> Result<Option<RelocationMapping>> {
     let resolved = filesystem::library_namespace(path)?;
     for (from, to) in moves {
         if let Ok(suffix) = resolved.strip_prefix(from) {
-            return Ok(Some(to.join(suffix)));
+            let destination = to.join(suffix);
+            let already_moved = if filesystem::symlink_metadata_if_exists(path)
+                .map_err(|source| Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?
+                .is_none()
+            {
+                Some(verify_relocation_destination(to, &destination)?)
+            } else {
+                None
+            };
+            return Ok(Some(RelocationMapping {
+                destination,
+                already_moved,
+            }));
         }
+    }
+    // A missing suffix has no filesystem-proven case spelling. Refuse a
+    // possible case-only match without claiming that it belongs to the move.
+    if moves.iter().any(|(from, _)| {
+        case_folded_components(&resolved).starts_with(&case_folded_components(from))
+    }) && filesystem::symlink_metadata_if_exists(path)
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .is_none()
+    {
+        return Err(Error::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Cannot verify the spelling of a missing Library path for relocation",
+            ),
+        });
     }
     // A path through a moved directory can resolve outside it via a link.
     // Moving that directory would also move the link spelling, but not the
@@ -4954,6 +5027,36 @@ fn relocation_destination(path: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<O
         }
     }
     Ok(None)
+}
+
+fn verify_relocation_destination(
+    root: &Path,
+    destination: &Path,
+) -> Result<library_identity::IdentifiedDirectory> {
+    // Verify each destination component below the explicitly selected game
+    // root, including that root. A link is not evidence that bytes moved.
+    for current in destination
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+    {
+        let metadata = std::fs::symlink_metadata(current).map_err(|source| Error::Io {
+            path: current.to_path_buf(),
+            source,
+        })?;
+        if !metadata.is_dir() || library_audit::is_link_or_reparse_point(&metadata) {
+            return Err(Error::Io {
+                path: current.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Cannot verify already-moved Library directory",
+                ),
+            });
+        }
+    }
+    library_identity::IdentifiedDirectory::open(destination).map_err(|source| Error::Io {
+        path: destination.to_path_buf(),
+        source,
+    })
 }
 
 /// Move `from` to `to`. Prefer atomic rename; fall back to recursive
