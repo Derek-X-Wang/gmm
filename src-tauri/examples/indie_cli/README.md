@@ -1,6 +1,6 @@
 # Synthetic indie CLI experiment
 
-Linux only, with procfs, directory fsync, flock and filesystem support for
+Linux only, with procfs, directory fsync, flock, filesystem birth times and
 renameat2 exclusive publication and atomic exchange. Other platforms refuse
 before accessing data. One generated ZIP, one explicitly selected fixture
 and one explicitly selected generated external save directory per independent

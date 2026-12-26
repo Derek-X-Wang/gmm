@@ -19,14 +19,21 @@ pub const ZIP_LIMIT: u64 = 256 * 1024 * 1024;
 pub struct Identity {
     device: u64,
     inode: u64,
+    created_seconds: u64,
+    created_nanos: u32,
 }
 
 impl Identity {
-    fn of(meta: &Metadata) -> Self {
-        Self {
+    fn of(meta: &Metadata) -> Result<Self> {
+        // An inode number can be reused after deletion. Require filesystem
+        // birth time as well, or refuse this experimental filesystem.
+        let created = meta.created()?.duration_since(std::time::UNIX_EPOCH)?;
+        Ok(Self {
             device: meta.dev(),
             inode: meta.ino(),
-        }
+            created_seconds: created.as_secs(),
+            created_nanos: created.subsec_nanos(),
+        })
     }
 }
 
@@ -75,7 +82,7 @@ impl Dir {
     }
 
     pub fn identity(&self) -> Result<Identity> {
-        Ok(Identity::of(&self.0.metadata()?))
+        Identity::of(&self.0.metadata()?)
     }
 
     pub fn private(&self) -> Result<()> {
@@ -222,7 +229,7 @@ pub fn regular(file: File) -> Result<File> {
 }
 
 pub fn identity(file: &File) -> Result<Identity> {
-    Ok(Identity::of(&file.metadata()?))
+    Identity::of(&file.metadata()?)
 }
 
 pub fn fd_path(file: &File) -> PathBuf {

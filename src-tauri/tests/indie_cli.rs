@@ -32,15 +32,16 @@ impl Fixture {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("examples/indie_cli"),
+        // As with the workspace's standalone helper fixtures, use the
+        // stable Cargo artifact path. The test executable itself may be in
+        // Cargo's internal build directory.
+        let executable =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/examples/indie_cli");
+        assert!(
+            executable.is_file(),
+            "build the indie_cli example first: {executable:?}"
         );
+        let mut command = Command::new(executable);
         command
             .arg("--data-dir")
             .arg(&self.data)
@@ -252,6 +253,12 @@ fn unsafe_zip_and_external_ownership_refused() {
     let moved = f.root.join("moved-save");
     fs::rename(&f.save, &moved).unwrap();
     fs::create_dir(&f.save).unwrap();
+    fs::set_permissions(&f.save, fs::metadata(&moved).unwrap().permissions()).unwrap();
+    fs::copy(
+        moved.join("indie-generated-save-v1.json"),
+        f.save.join("indie-generated-save-v1.json"),
+    )
+    .unwrap();
     fs::write(f.save.join("slot.dat"), b"unknown replacement").unwrap();
     f.refuse(&["backup", "slot.dat"]);
     assert_eq!(
