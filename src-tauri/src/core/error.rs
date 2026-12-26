@@ -456,6 +456,18 @@ pub enum Error {
     )]
     LibraryRelocationBlockedByCleanup,
 
+    #[error("A Library move is awaiting recovery. Keep both copies, resolve any unavailable paths or obstructed Junctions, then restart GMM or retry the Library move in Settings.")]
+    LibraryRelocationPending,
+
+    #[error("The Library move was cancelled before switching paths. Existing and copied files remain in place.")]
+    LibraryRelocationCancelled,
+
+    #[error("This Library move has already switched paths and cannot be cancelled. Retry its recovery in Settings.")]
+    LibraryRelocationAlreadyCommitted,
+
+    #[error("This Library move request is no longer current. Refresh Library Settings before retrying or cancelling.")]
+    LibraryRelocationRequestChanged,
+
     #[error(
         "GMM cannot use {path:?} as a Library root because it overlaps the Model Importer \
          backup tree at {backups:?}. Importer backups and their sidecar markers are app-owned \

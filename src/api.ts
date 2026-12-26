@@ -400,6 +400,14 @@ export interface LibraryPaths {
   perGameEffective: Record<string, string>;
   overlaps: LibraryRootOverlap[];
   modOverlaps: LibraryModPathOverlap[];
+  pendingMove?: PendingLibraryMove | null;
+}
+
+export interface PendingLibraryMove {
+  game: GameCode | null;
+  path: string | null;
+  token: string;
+  canCancel: boolean;
 }
 
 export interface LibraryRootOverlap {
@@ -566,6 +574,14 @@ export async function setLibraryPathForGame(
   return fromRawMoveReport(
     await invoke<Partial<MoveReport>>("set_library_path_for_game", { game, path }),
   );
+}
+
+export async function retryLibraryMove(token: string): Promise<MoveReport> {
+  return fromRawMoveReport(await invoke<Partial<MoveReport>>("retry_library_move", { token }));
+}
+
+export async function cancelLibraryMove(token: string): Promise<void> {
+  await invoke<void>("cancel_library_move", { token });
 }
 
 export interface LatestRelease {

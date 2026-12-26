@@ -1,9 +1,11 @@
 //! One writer-fence protocol for every mutation of Library-owned bytes or a
 //! Mod's enabled deployment state.
 //!
-//! Root relocation is the exclusive form: it holds SQLite's writer claim
-//! from the row snapshot through the filesystem move and the setting/row
-//! commit. Potentially unbounded producers (`adopt_folder` and `import_zip`)
+//! Root relocation holds SQLite's writer claim while preparing verified
+//! copies. Its committed relocation journal bridges the later writer claims
+//! across publication, the setting/row commit, and Junction recovery. Other
+//! Library mutations and game launches cannot enter while it owns the move.
+//! Potentially unbounded producers (`adopt_folder` and `import_zip`)
 //! use the staged form: resolve and identify the root under a short claim,
 //! perform their copy/extract without blocking SQLite, then reacquire the
 //! claim and prove both the configured root name and its filesystem identity
@@ -55,6 +57,7 @@ pub(super) enum LibraryMutation {
     RetryReinstallRecovery,
     WithdrawQuarantinedReinstallJunction,
     SetLibraryRoot,
+    ResumeLibraryMove,
     SetLibraryPathForGame,
     AdoptFolder,
     ImportZip,
@@ -79,6 +82,7 @@ impl LibraryMutation {
             Self::RetryReinstallRecovery => "retry_reinstall_recovery",
             Self::WithdrawQuarantinedReinstallJunction => "withdraw_quarantined_reinstall_junction",
             Self::SetLibraryRoot => "set_library_root",
+            Self::ResumeLibraryMove => "resume_library_move",
             Self::SetLibraryPathForGame => "set_library_path_for_game",
             Self::AdoptFolder => "adopt_folder",
             Self::ImportZip => "import_zip",
@@ -1429,6 +1433,12 @@ impl Core {
     /// for each Mod, including transitions created after this snapshot.
     pub(super) async fn ensure_no_pending_enabled_transition(&self) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
+        if super::settings::get(&mut *connection, super::library_move::JOURNAL_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(Error::LibraryRelocationPending);
+        }
         if let Some(mod_id) = LibraryOwnershipSnapshot::enabled_transition_mod_ids(&mut connection)
             .await?
             .into_iter()
@@ -1453,6 +1463,15 @@ impl Core {
                 | LibraryMutation::DeleteUnreferencedLibraryDir
         ) {
             super::install_path_change::ensure_no_pending_change(&mut transaction).await?;
+        }
+        if !matches!(
+            mutation,
+            LibraryMutation::AuditLibrary | LibraryMutation::ResumeLibraryMove
+        ) && super::settings::get(&mut *transaction, super::library_move::JOURNAL_KEY)
+            .await?
+            .is_some()
+        {
+            return Err(Error::LibraryRelocationPending);
         }
         if !matches!(
             mutation,
