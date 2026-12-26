@@ -62,7 +62,9 @@ impl<'ast> Visit<'ast> for InspectionBoundary {
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         match call.method.to_string().as_str() {
-            "game_install_path" if path_name(&call.receiver) == ["self"] => {
+            "game_install_path" | "install_path_cleanup_warnings"
+                if path_name(&call.receiver) == ["self"] =>
+            {
                 self.database_reads += 1
             }
             "map_err" => {}
@@ -132,8 +134,8 @@ fn settings_path_status_inspection_runs_inside_spawn_blocking() {
         boundary.errors
     );
     assert_eq!(
-        boundary.database_reads, 3,
-        "read the saved path, local receipt and pin once each"
+        boundary.database_reads, 4,
+        "read the saved path, local receipt, pin and deferred cleanup record once each"
     );
     assert_eq!(
         boundary.blocking_calls, 1,
@@ -369,4 +371,87 @@ fn install_receipt_reader_is_only_a_local_sqlite_read_and_decode() {
         })
         .unwrap();
     ReceiptBoundary.visit_block(&reader.block);
+}
+
+#[test]
+fn deferred_cleanup_warning_reader_only_reads_local_journals() {
+    struct WarningBoundary;
+    impl<'ast> Visit<'ast> for WarningBoundary {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            let path = path_name(&call.func).join("::");
+            assert!(
+                [
+                    "sqlx::query_scalar",
+                    "cleanup_prefix",
+                    "journal_key",
+                    "decode",
+                    "Vec::new",
+                    "Ok"
+                ]
+                .contains(&path.as_str()),
+                "unreviewed cleanup warning call: {path}"
+            );
+            if path == "sqlx::query_scalar" {
+                let Some(syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(sql),
+                    ..
+                })) = call.args.first()
+                else {
+                    panic!("cleanup warning query must be a fixed read");
+                };
+                assert_eq!(sql.value(), "SELECT value FROM settings WHERE (key GLOB ? OR key = ? OR key = ?) AND value IS NOT NULL ORDER BY key");
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            assert!(
+                [
+                    "bind",
+                    "fetch_all",
+                    "push",
+                    "physical_path",
+                    "display",
+                    "to_string",
+                    "sort",
+                    "dedup"
+                ]
+                .contains(&call.method.to_string().as_str()),
+                "unreviewed cleanup warning method: {}",
+                call.method
+            );
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            assert!(
+                mac.path.is_ident("format"),
+                "unreviewed cleanup warning macro"
+            );
+            // `format!` arguments can themselves hide a filesystem call.
+            let args = mac
+                .parse_body_with(
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                )
+                .unwrap();
+            for arg in &args {
+                self.visit_expr(arg);
+            }
+        }
+    }
+    let file = syn::parse_file(include_str!("../src/core/install_path_change.rs")).unwrap();
+    let reader = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Impl(item) => Some(item),
+            _ => None,
+        })
+        .flat_map(|item| &item.items)
+        .find_map(|item| match item {
+            syn::ImplItem::Fn(method) if method.sig.ident == "install_path_cleanup_warnings" => {
+                Some(method)
+            }
+            _ => None,
+        })
+        .unwrap();
+    WarningBoundary.visit_block(&reader.block);
 }
