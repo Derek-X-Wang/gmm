@@ -2,7 +2,7 @@
 
 mod support;
 
-use gmm_lib::core::{junction, Core, GameCode, Mod};
+use gmm_lib::core::{crash_points, junction, Core, Error, GameCode, Mod};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -25,7 +25,7 @@ impl Fixture {
     async fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
-        let db_url = format!("sqlite://{}/gmm.db?mode=rwc", root.display());
+        let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
         let core = Core::new(root.join("library"), &db_url).await.unwrap();
         let shared = root.join("storage/shared");
         for game in [GameCode::Gimi, GameCode::Srmi] {
@@ -97,6 +97,15 @@ impl Fixture {
     async fn assert_moved(&self, destination: &Path, other_root: &Path, other_path: &Path) {
         // Check the other Game first: its DB record and deployment must still
         // refer to its original bytes even though the moving Game has left.
+        assert!(self.core.pending_library_move().await.unwrap().is_none());
+        assert_eq!(
+            fs::canonicalize(&self.other_link).unwrap(),
+            fs::canonicalize(other_path).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(&self.moving_link).unwrap(),
+            fs::canonicalize(destination.join(&self.moving.id)).unwrap()
+        );
         let core = self.reopen().await;
         assert_mod(
             &core,
@@ -131,6 +140,18 @@ impl Fixture {
                 .unwrap(),
             other_root
         );
+        let audit = core.audit_library(GameCode::Srmi).await.unwrap();
+        assert_eq!(audit.unreferenced.len(), 1);
+        assert_eq!(
+            fs::canonicalize(&audit.unreferenced[0].path).unwrap(),
+            self.shared.join("orphan")
+        );
+        assert!(core
+            .audit_library(GameCode::Gimi)
+            .await
+            .unwrap()
+            .unreferenced
+            .is_empty());
     }
 }
 
@@ -174,7 +195,7 @@ async fn assert_mod(core: &Core, installed: &Mod, expected: &Path, link: &Path, 
         fs::canonicalize(expected).unwrap()
     );
     assert_eq!(fs::read(link.join("nested/payload.bin")).unwrap(), payload);
-    assert!(expected.join("nested").is_dir());
+    assert!(expected.join("nested/empty").is_dir());
 }
 
 #[tokio::test]
@@ -313,8 +334,10 @@ async fn assert_nested_root_refusal(inside: bool, via_alias: bool) {
         .to_string()
         .to_lowercase();
     assert!(
-        (error.contains("inside") || error.contains("nested"))
-            && (error.contains("choose") || error.contains("different")),
+        (error.contains("inside") || error.contains("nested") || error.contains("overlap"))
+            && (error.contains("choose")
+                || error.contains("different")
+                || error.contains("resolve the path, then retry")),
         "expected actionable nested-root refusal, got {error}"
     );
 }
@@ -361,7 +384,7 @@ async fn per_game_move_between_exclusive_roots_still_moves_mod_and_rebuilds_link
     let tmp = TempDir::new().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let default = root.join("library");
-    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", root.display());
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
     let core = Core::new(default.clone(), &db_url).await.unwrap();
     let (moving, moving_link) = make_mod(&core, &root, GameCode::Gimi, b"moving").await;
     let (other, other_link) = make_mod(&core, &root, GameCode::Srmi, b"other").await;
@@ -444,8 +467,10 @@ async fn assert_missing_descendant_refusal(via_alias: bool) {
         .to_string()
         .to_lowercase();
     assert!(
-        (error.contains("inside") || error.contains("nested"))
-            && (error.contains("choose") || error.contains("different")),
+        (error.contains("inside") || error.contains("nested") || error.contains("overlap"))
+            && (error.contains("choose")
+                || error.contains("different")
+                || error.contains("resolve the path, then retry")),
         "expected actionable nested-root refusal, got {error}"
     );
 }
@@ -518,5 +543,275 @@ async fn per_game_shared_move_refuses_two_games_claiming_the_same_mod_directory(
     assert!(
         error.contains("owner") || error.contains("claim") || error.contains("shared"),
         "expected ownership refusal, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn per_game_move_splits_a_legacy_shared_source_alias() {
+    let f = Fixture::new().await;
+    let alias = f.root.join("legacy-source-alias");
+    junction::create(&alias, &f.shared).unwrap();
+    let moving_path = alias.join(&f.moving.id);
+    let pool = sqlx::SqlitePool::connect(&f.db_url).await.unwrap();
+    sqlx::query("UPDATE settings SET value = ? WHERE key = 'library.gimi'")
+        .bind(alias.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
+        .bind(moving_path.to_string_lossy().as_ref())
+        .bind(&f.moving.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let destination = f.root.join("separate");
+    let report = f
+        .core
+        .set_library_path_for_game(GameCode::Gimi, Some(&destination))
+        .await
+        .unwrap();
+    assert_eq!(report.relocated, vec![f.moving.id.clone()]);
+    assert!(report.failed_junction_restores.is_empty());
+    f.assert_moved(&destination, &f.shared, &f.other.library_path)
+        .await;
+    assert_eq!(
+        fs::canonicalize(alias).unwrap(),
+        fs::canonicalize(f.shared).unwrap()
+    );
+}
+
+// An unavailable source must not bypass the overlap validation when its
+// namespace can still be determined from existing ordinary ancestors.
+async fn assert_missing_source_nested_refusal(suffix: &str, via_alias: bool) {
+    let f = Fixture::new().await;
+    let detached = f.root.join("detached");
+    fs::rename(&f.shared, &detached).unwrap();
+    let parent = f.shared.parent().unwrap();
+    let anchor = if via_alias {
+        let alias = f.root.join("parent-alias");
+        junction::create(&alias, parent).unwrap();
+        alias
+    } else {
+        parent.to_path_buf()
+    };
+    let destination = if suffix.is_empty() {
+        anchor
+    } else {
+        anchor.join(suffix)
+    };
+    let result = f
+        .core
+        .set_library_path_for_game(GameCode::Gimi, Some(&destination))
+        .await;
+    eprintln!("Missing source nested move result: {result:?}");
+    assert!(!f.shared.exists());
+    assert_eq!(
+        f.core
+            .resolved_library_root_for(GameCode::Gimi)
+            .await
+            .unwrap(),
+        f.shared
+    );
+    assert_eq!(
+        f.core
+            .resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        f.shared
+    );
+    for (installed, link, payload) in [
+        (&f.moving, &f.moving_link, b"moving\x00\xff".as_slice()),
+        (&f.other, &f.other_link, b"other\xff\x00".as_slice()),
+    ] {
+        let rows = f.core.list_mods(installed.game).await.unwrap();
+        assert_eq!(rows[0].library_path, installed.library_path);
+        assert!(rows[0].enabled);
+        assert!(fs::symlink_metadata(link).is_ok());
+        assert_eq!(
+            fs::read(detached.join(&installed.id).join("nested/payload.bin")).unwrap(),
+            payload
+        );
+    }
+    assert_eq!(
+        fs::read(detached.join("notes.txt")).unwrap(),
+        b"unowned root file"
+    );
+    assert_eq!(
+        fs::read(detached.join("orphan/keep.bin")).unwrap(),
+        [0, 19, 255]
+    );
+    let error = result
+        .expect_err("nested roots must refuse even with the source absent")
+        .to_string()
+        .to_lowercase();
+    assert!(
+        error.contains("overlap") && error.contains("retry"),
+        "expected actionable nested-root refusal, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn per_game_move_refuses_nested_destination_when_source_is_absent() {
+    assert_missing_source_nested_refusal("shared/new", false).await;
+}
+
+#[tokio::test]
+async fn per_game_move_refuses_ancestor_when_source_is_absent_through_alias() {
+    assert_missing_source_nested_refusal("", true).await;
+}
+
+#[tokio::test]
+async fn per_game_move_refuses_same_missing_namespace_through_alias() {
+    assert_missing_source_nested_refusal("shared", true).await;
+}
+
+#[tokio::test]
+async fn shared_move_prepared_cancellation_preserves_originals_and_private_copy() {
+    let f = Fixture::new().await;
+    let destination = f.root.join("separate");
+    let stopping = f.core.clone().with_crash_hook(std::sync::Arc::new(|point| {
+        if point == crash_points::RELOCATE_AFTER_PREPARED_JOURNAL {
+            panic!("simulated stop after shared move preparation");
+        }
+    }));
+    let target = destination.clone();
+    assert!(tokio::spawn(async move {
+        stopping
+            .set_library_path_for_game(GameCode::Gimi, Some(&target))
+            .await
+    })
+    .await
+    .unwrap_err()
+    .is_panic());
+    f.assert_unchanged().await;
+    let pending = f.core.pending_library_move().await.unwrap().unwrap();
+    assert_eq!(pending.game, Some(GameCode::Gimi));
+    assert!(pending.can_cancel);
+    let stages: Vec<_> = fs::read_dir(&f.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".gmm-relocation-")
+        })
+        .collect();
+    assert_eq!(stages.len(), 1, "stage only the moving Game's Mod");
+    let staged_payload = stages[0].join("payload/nested/payload.bin");
+    assert_eq!(fs::read(&staged_payload).unwrap(), b"moving\x00\xff");
+    f.core.cancel_library_move(&pending.token).await.unwrap();
+    assert!(matches!(
+        f.core.retry_library_move(&pending.token).await,
+        Err(Error::LibraryRelocationCancelled)
+    ));
+    assert!(f.core.pending_library_move().await.unwrap().is_none());
+    f.assert_unchanged().await;
+    assert_eq!(fs::read(&staged_payload).unwrap(), b"moving\x00\xff");
+    assert!(!destination.join(&f.moving.id).exists());
+    let alternate = f.root.join("alternate");
+    f.core
+        .set_library_path_for_game(GameCode::Gimi, Some(&alternate))
+        .await
+        .unwrap();
+    f.assert_moved(&alternate, &f.shared, &f.other.library_path)
+        .await;
+    assert_eq!(fs::read(&staged_payload).unwrap(), b"moving\x00\xff");
+}
+
+#[tokio::test]
+async fn shared_move_committed_recovery_reclaims_only_the_recorded_mod() {
+    let f = Fixture::new().await;
+    let destination = f.root.join("separate");
+    let stopping = f.core.clone().with_crash_hook(std::sync::Arc::new(|point| {
+        if point == crash_points::RELOCATE_AFTER_AUTHORITY_COMMIT {
+            panic!("simulated stop after shared move authority commit");
+        }
+    }));
+    let target = destination.clone();
+    assert!(tokio::spawn(async move {
+        stopping
+            .set_library_path_for_game(GameCode::Gimi, Some(&target))
+            .await
+    })
+    .await
+    .unwrap_err()
+    .is_panic());
+    let pending = f.core.pending_library_move().await.unwrap().unwrap();
+    assert_eq!(pending.game, Some(GameCode::Gimi));
+    assert!(!pending.can_cancel);
+    assert!(matches!(
+        f.core.cancel_library_move(&pending.token).await,
+        Err(Error::LibraryRelocationAlreadyCommitted)
+    ));
+    assert_eq!(
+        fs::read(f.moving.library_path.join("nested/payload.bin")).unwrap(),
+        b"moving\x00\xff"
+    );
+    assert_eq!(
+        fs::read(destination.join(&f.moving.id).join("nested/payload.bin")).unwrap(),
+        b"moving\x00\xff"
+    );
+    assert_mod(
+        &f.core,
+        &f.other,
+        &f.other.library_path,
+        &f.other_link,
+        b"other\xff\x00",
+    )
+    .await;
+    f.assert_unowned();
+    let report = f.core.retry_library_move(&pending.token).await.unwrap();
+    assert_eq!(report.relocated, vec![f.moving.id.clone()]);
+    assert!(report.failed_junction_restores.is_empty());
+    f.assert_moved(&destination, &f.shared, &f.other.library_path)
+        .await;
+}
+
+#[tokio::test]
+async fn per_game_move_to_alias_of_same_existing_shared_root_does_not_copy() {
+    let f = Fixture::new().await;
+    let alias = f.root.join("same-root-alias");
+    junction::create(&alias, &f.shared).unwrap();
+    let report = f
+        .core
+        .set_library_path_for_game(GameCode::Gimi, Some(&alias))
+        .await
+        .unwrap();
+    assert_eq!(report.relocated, vec![f.moving.id.clone()]);
+    assert!(report.moved_directories.is_empty());
+    assert!(report.failed_junction_restores.is_empty());
+    let reopened = f.reopen().await;
+    assert_mod(
+        &reopened,
+        &f.moving,
+        &alias.join(&f.moving.id),
+        &f.moving_link,
+        b"moving\x00\xff",
+    )
+    .await;
+    assert_mod(
+        &reopened,
+        &f.other,
+        &f.other.library_path,
+        &f.other_link,
+        b"other\xff\x00",
+    )
+    .await;
+    f.assert_unowned();
+    assert_eq!(
+        reopened
+            .resolved_library_root_for(GameCode::Gimi)
+            .await
+            .unwrap(),
+        alias
+    );
+    assert_eq!(
+        reopened
+            .resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        f.shared
     );
 }

@@ -12,10 +12,11 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use ulid::Ulid;
 
-use super::filesystem::{library_path_within, symlink_metadata_if_exists};
+use super::filesystem::{library_namespace, library_path_within, symlink_metadata_if_exists};
 use super::library_audit::is_link_or_reparse_point;
 use super::library_identity::{DirectoryIdentity, IdentifiedDirectory};
 use super::library_mutation::{LibraryMutation, LibraryMutationFence};
+use super::library_ownership::{LibraryDirectoryOwner, LibraryOwnershipSnapshot};
 use super::{
     crash_points, junction, settings, volume, Core, Error, GameCode, JunctionRestoreFailure,
     MoveReport, Result,
@@ -153,6 +154,18 @@ struct SourceTree {
     destination_identity: Option<String>,
     children: Option<Vec<PathBuf>>,
     root_alias: bool,
+    // A shared root has a complete entry snapshot, but only the uniquely
+    // owned children in `children` are copied and later reclaimed. Older
+    // journals and exclusive roots use `children` for both purposes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_source: Option<SharedSource>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedSource {
+    entries: Vec<PathBuf>,
+    root_is_alias: bool,
 }
 
 impl SourceTree {
@@ -161,7 +174,13 @@ impl SourceTree {
             return Err(uncertain(&self.from, "the original game directory changed"));
         }
         if let Some(children) = &self.children {
-            if !self.root_alias && entries(&self.from)? != *children {
+            let snapshot = if let Some(shared) = &self.shared_source {
+                self.verify_shared_root_kind(shared)?;
+                &shared.entries
+            } else {
+                children
+            };
+            if !self.root_alias && entries(&self.from)? != *snapshot {
                 return Err(uncertain(&self.from, "the original game's entries changed"));
             }
         }
@@ -174,7 +193,14 @@ impl SourceTree {
     fn verify_cleanup_root(&self) -> Result<()> {
         if self.children.is_some() && !self.root_alias {
             if let Some(current) = existing_directory_identity(&self.from)? {
-                ordinary(&self.from)?;
+                // A selective move can start from a configured alias, but
+                // never reclaims that alias; each selected child has its own
+                // identity and content proof before cleanup.
+                if let Some(shared) = &self.shared_source {
+                    self.verify_shared_root_kind(shared)?;
+                } else {
+                    ordinary(&self.from)?;
+                }
                 if self.source_identity.as_ref() != Some(&current) {
                     return Err(uncertain(
                         &self.from,
@@ -182,6 +208,20 @@ impl SourceTree {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn verify_shared_root_kind(&self, shared: &SharedSource) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.from).map_err(|e| io_error(&self.from, e))?;
+        if is_link_or_reparse_point(&metadata) != shared.root_is_alias {
+            return Err(uncertain(
+                &self.from,
+                "the shared Library root entry changed",
+            ));
+        }
+        if !shared.root_is_alias {
+            ordinary(&self.from)?;
         }
         Ok(())
     }
@@ -296,6 +336,23 @@ fn paths_overlap(a: &Path, b: &Path) -> Result<bool> {
     Ok(library_path_within(a, b)? || library_path_within(b, a)?)
 }
 
+/// A missing original is still a known namespace if its existing ancestors
+/// can be resolved. Even an empty relocation must not create its own source
+/// or switch authority to an ancestor. Preserve the existing off-line drive
+/// repair for a genuinely unavailable original spelling.
+fn missing_source_overlaps(from: &Path, to: &Path) -> Result<bool> {
+    let destination = library_namespace(to)?;
+    match library_namespace(from) {
+        // Unlike equal existing directories, two spellings of one missing
+        // directory cannot be reconciled by creating the destination.
+        Ok(source) => Ok(source.starts_with(&destination) || destination.starts_with(&source)),
+        Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => Ok(from != to
+            && (super::relocation_suffix(from, to).is_some()
+                || super::relocation_suffix(to, from).is_some())),
+        Err(error) => Err(error),
+    }
+}
+
 fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| io_error(path, e))? {
@@ -303,6 +360,60 @@ fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     }
     paths.sort();
     Ok(paths)
+}
+
+/// Select only whole immediate Mod directories whose global ownership is
+/// uniquely proved. In a shared root an unreferenced entry belongs to no
+/// particular Game. It must stay where the user left it.
+fn shared_children(
+    from: &Path,
+    to: &Path,
+    all_children: &[PathBuf],
+    changes: &[ModRewrite],
+    ownership: &LibraryOwnershipSnapshot,
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut selected = Vec::new();
+    for change in changes {
+        let source = from.join(&change.id);
+        if Ulid::from_string(&change.id).is_err() || change.new != to.join(&change.id) {
+            return Err(uncertain(
+                &change.old,
+                "the shared Library Mod is not a whole directory with its recorded ID",
+            ));
+        }
+        let old_present = entry_metadata(&change.old)?.is_some();
+        let source_present = entry_metadata(&source)?.is_some();
+        if !old_present && !source_present {
+            // The ordinary relocation classifier already validated a
+            // possible manually moved destination. There is nothing to copy.
+            continue;
+        }
+        if !old_present
+            || !source_present
+            || !all_children.contains(&source)
+            || !ordinary(&source)?.is_dir()
+        {
+            return Err(uncertain(
+                &source,
+                "the shared Library Mod directory cannot be identified safely",
+            ));
+        }
+        let directory = IdentifiedDirectory::open(&source).map_err(|e| io_error(&source, e))?;
+        let identity = directory.identity();
+        let key = identity.durable_key();
+        if existing_directory_identity(&change.old)?.as_deref() != Some(key.as_str())
+            || ownership.owner_of(identity) != Some(LibraryDirectoryOwner::Mod)
+            || !matches!(ownership.mod_ids_for(identity), [id] if id == &change.id)
+        {
+            return Err(uncertain(
+                &source,
+                "the shared Library Mod does not have one verified owner",
+            ));
+        }
+        selected.push((source, key));
+    }
+    selected.sort();
+    Ok(selected)
 }
 
 // Hash names, directory boundaries, lengths and the exact bytes. A second
@@ -686,10 +797,34 @@ impl MoveJournal {
             journal.links.push(deployment);
         }
 
+        let game_scope = journal.game_scope()?;
+        // Collect the unaffected configured roots once, under the same
+        // writer fence that protects Mod ownership and the copy plan.
+        let mut configured_roots = Vec::new();
+        for profile in super::games::GAME_PROFILES {
+            let key = settings::keys::library_root_for_game(profile.code);
+            if key == journal.setting
+                || journal.overrides.iter().any(|(changed, _)| changed == &key)
+            {
+                continue;
+            }
+            let custom = settings::get(&mut *fence.transaction, &key).await?;
+            let path = if let Some(custom) = custom {
+                PathBuf::from(custom)
+            } else if game_scope.is_none() {
+                continue;
+            } else {
+                core.configured_library_root_for_in_mutation(profile.code, fence)
+                    .await?
+            };
+            configured_roots.push(path);
+        }
+
         // Plan every copy before writing anything. Comparing followed root
         // identities first prevents self-copy through a symlink, Junction,
         // drive spelling, or an alias in an ancestor of either path.
         let mut planned = Vec::new();
+        let mut shared_roots = Vec::new();
         for (from, to) in moves {
             let source_identity = existing_directory_identity(from)?;
             let destination_identity = existing_directory_identity(to)?;
@@ -700,12 +835,39 @@ impl MoveJournal {
                 destination_identity,
                 children: None,
                 root_alias: false,
+                shared_source: None,
             };
+            if game_scope.is_some()
+                && tree.source_identity.is_none()
+                && missing_source_overlaps(from, to)?
+            {
+                return Err(uncertain(to, "the source and destination overlap"));
+            }
             if tree.source_identity.is_none() || tree.source_identity == tree.destination_identity {
                 journal.trees.push(tree);
                 continue;
             }
-            if entry_metadata(from)?.is_some_and(|metadata| is_link_or_reparse_point(&metadata)) {
+            if game_scope.is_some() {
+                for path in &configured_roots {
+                    match existing_directory_identity(path) {
+                        Ok(identity) if identity == tree.source_identity => {
+                            shared_roots.push(path.clone())
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            // An invalid but demonstrably disjoint setting
+                            // cannot make this Game's ordinary move unsafe.
+                            if paths_overlap(path, from)? {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+            let shared = !shared_roots.is_empty();
+            let root_is_alias =
+                entry_metadata(from)?.is_some_and(|metadata| is_link_or_reparse_point(&metadata));
+            if !shared && root_is_alias {
                 if tree.destination_identity.is_some() {
                     return Err(uncertain(to, "the alias destination is occupied"));
                 }
@@ -727,7 +889,9 @@ impl MoveJournal {
             if paths_overlap(from, to)? {
                 return Err(uncertain(to, "the source and destination overlap"));
             }
-            ordinary(from)?;
+            if !shared {
+                ordinary(from)?;
+            }
             if entry_metadata(to)?.is_some() {
                 ordinary(to)?;
             }
@@ -741,7 +905,19 @@ impl MoveJournal {
                     }
                 }
             }
-            let children = entries(from)?;
+            let mut children = entries(from)?;
+            let verified_children = if shared {
+                let ownership = LibraryOwnershipSnapshot::load(&mut fence.transaction).await?;
+                let selected = shared_children(from, to, &children, &journal.changes, &ownership)?;
+                tree.shared_source = Some(SharedSource {
+                    entries: children,
+                    root_is_alias,
+                });
+                children = selected.iter().map(|(path, _)| path.clone()).collect();
+                selected
+            } else {
+                Vec::new()
+            };
             for source in &children {
                 let destination = to.join(source.file_name().expect("Library entry name"));
                 if entry_metadata(&destination)?.is_some() {
@@ -749,17 +925,28 @@ impl MoveJournal {
                 }
                 let alias = entry_metadata(source)?
                     .is_some_and(|metadata| is_link_or_reparse_point(&metadata));
+                let source_identity = copy_identity(source, alias)?;
+                if shared
+                    && (alias
+                        || !verified_children
+                            .iter()
+                            .any(|(path, key)| path == source && key == &source_identity))
+                {
+                    return Err(uncertain(source, "the shared Library Mod identity changed"));
+                }
                 planned.push((
                     source.clone(),
                     destination,
-                    copy_identity(source, alias)?,
+                    source_identity,
                     copy_digest(source, alias)?,
                     alias,
                 ));
             }
+            if !shared || !children.is_empty() {
+                journal.report.moved_directories.push(to.clone());
+            }
             tree.children = Some(children);
             journal.trees.push(tree);
-            journal.report.moved_directories.push(to.clone());
         }
         for (source, destination, _, _, alias) in &planned {
             if !alias {
@@ -787,28 +974,19 @@ impl MoveJournal {
         // A custom or other game's configured root must not be silently
         // included in a copy or later reclaimed by cleanup.
         let mut retained_aliases = std::collections::HashSet::new();
-        for profile in super::games::GAME_PROFILES {
-            let key = settings::keys::library_root_for_game(profile.code);
-            if key == journal.setting
-                || journal.overrides.iter().any(|(changed, _)| changed == &key)
-            {
-                continue;
-            }
-            let custom = settings::get(&mut *fence.transaction, &key).await?;
-            let path = if let Some(custom) = custom {
-                PathBuf::from(custom)
-            } else if journal.setting == settings::keys::library_root() {
-                continue;
-            } else {
-                core.configured_library_root_for_in_mutation(profile.code, fence)
-                    .await?
-            };
+        for path in configured_roots {
             for (source, destination, _, _, alias) in &planned {
                 let overlaps_source = paths_overlap(&path, source)?;
                 if *alias && overlaps_source {
                     retained_aliases.insert(source.clone());
                 }
-                if (!alias && overlaps_source) || paths_overlap(&path, destination)? {
+                // For a proven shared root only, the source copies were
+                // restricted to uniquely owned Mods of the moving Game.
+                // Other overlapping roots and all destination conflicts
+                // retain the ordinary protection.
+                if (!alias && overlaps_source && !shared_roots.contains(&path))
+                    || paths_overlap(&path, destination)?
+                {
                     return Err(uncertain(
                         &path,
                         "another configured Library owns part of the planned move",
@@ -923,12 +1101,32 @@ impl MoveJournal {
     }
 
     fn validate_structure(&self) -> Result<()> {
-        self.game_scope()?;
+        let game_scope = self.game_scope()?;
         if Ulid::from_string(&self.token).is_err() {
             return Err(uncertain(
                 Path::new(JOURNAL_KEY),
                 "the recorded move token is invalid",
             ));
+        }
+        for tree in &self.trees {
+            if let Some(shared) = &tree.shared_source {
+                if game_scope.is_none()
+                    || tree.root_alias
+                    || tree.source_identity.is_none()
+                    || shared
+                        .entries
+                        .iter()
+                        .any(|path| path.parent() != Some(tree.from.as_path()))
+                    || !tree.children.as_ref().is_some_and(|children| {
+                        children.iter().all(|child| shared.entries.contains(child))
+                    })
+                {
+                    return Err(uncertain(
+                        &tree.from,
+                        "the recorded shared Library plan is invalid",
+                    ));
+                }
+            }
         }
         let expected_count: usize = self
             .trees
@@ -967,10 +1165,19 @@ impl MoveJournal {
                 && copy.source.parent() == Some(tree.from.as_path())
                 && copy.destination.parent() == Some(tree.to.as_path())
                 && copy.source.file_name() == copy.destination.file_name();
+            let shared_entry = tree.shared_source.is_none()
+                || (!copy.alias
+                    && self.changes.iter().any(|change| {
+                        change.new == copy.destination
+                            && copy.destination.file_name()
+                                == Some(std::ffi::OsStr::new(&change.id))
+                            && Ulid::from_string(&change.id).is_ok()
+                    }));
             if !copy.source.is_absolute()
                 || !copy.destination.is_absolute()
                 || !copy.stage.is_absolute()
                 || !(root_alias || ordinary_entry)
+                || !shared_entry
                 || copy.stage.file_name() != Some(std::ffi::OsStr::new("payload"))
                 || stage_parent.parent() != Some(tree.to.parent().unwrap_or(&tree.to))
                 || !stage_parent
