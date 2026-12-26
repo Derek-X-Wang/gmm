@@ -38,6 +38,9 @@ pub fn run() -> Result<()> {
         [cmd, generation, confirm] if cmd == "restore" && confirm == "--confirm" => {
             store.restore(generation)
         }
+        [cmd, generation] if cmd == "preserve-edited-save" => {
+            store.preserve_edited_save(generation)
+        }
         _ => Err(usage()),
     }
 }
@@ -46,6 +49,7 @@ fn usage() -> Box<dyn std::error::Error> {
     "usage: --data-dir ABSENT_OR_OWNED_ABSOLUTE_DIR \
      init | generate-zip ABSOLUTE_PATH | generate-save ABSENT_ABSOLUTE_DIR | \
      add ABSOLUTE_ZIP | select fixture.json | launch fixture.json | \
-     set-save-dir ABSOLUTE_DIR | backup slot.dat | restore BACKUP_ID --confirm"
+     set-save-dir ABSOLUTE_DIR | backup slot.dat | restore BACKUP_ID --confirm | \
+     preserve-edited-save BACKUP_ID"
         .into()
 }

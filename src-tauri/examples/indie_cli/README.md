@@ -54,6 +54,24 @@ confirmed retry verifies the witness and both identities/digests to determine
 whether the exchange has already occurred, then verifies the live bytes
 before recording completion. Nothing is recursively removed.
 
+If the live save is edited in place after such an interruption, the retry
+refuses, because finishing it could not account for the edit. That edit then
+exists only in the live file. An explicit command adds a separate copy:
+
+```sh
+"$cli" --data-dir "$scratch/state" preserve-edited-save "$generation"
+```
+
+It applies only when the exchange is witnessed, no completion receipt exists,
+every recorded copy still matches and the live file is the restored one with
+different content. It prints the copy's path within the state directory and
+its SHA-256 only after repeating those checks, publishing by exclusive rename
+and reading the copy back. Each request makes a new uniquely named copy. The
+restore stays unfinished: no command consumes the copy or resolves the
+restore. A refusal of the initial checks writes nothing. A later failure
+leaves a new unreported stage or copy for inspection. An edit made before the
+exchange, or a replaced live file, is refused.
+
 The test process may set GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE=1 on a
 restore invocation to kill that experiment process immediately after the
 exchange and directory sync, before the completion receipt. The tests

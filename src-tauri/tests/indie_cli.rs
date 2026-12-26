@@ -76,6 +76,21 @@ fn path(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+// Device and inode show that a file was neither replaced nor swapped.
+fn snapshot(file: &Path) -> (u64, u64, Vec<u8>) {
+    let meta = fs::symlink_metadata(file).unwrap();
+    (meta.dev(), meta.ino(), fs::read(file).unwrap())
+}
+
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn fresh_process_fixture_launch_and_lock_survive_launcher_death() {
     let f = Fixture::new();
@@ -200,20 +215,6 @@ fn generations_restore_exact_bytes_and_recover_after_process_kill() {
 
 #[test]
 fn save_edited_after_interrupted_restore_is_refused_and_every_version_survives() {
-    // Device and inode show that a file was neither replaced nor swapped.
-    fn snapshot(file: &Path) -> (u64, u64, Vec<u8>) {
-        let meta = fs::symlink_metadata(file).unwrap();
-        (meta.dev(), meta.ino(), fs::read(file).unwrap())
-    }
-    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
-        let mut names: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        names
-    }
-
     let f = Fixture::new();
     f.setup_save();
     let slot = f.save.join("slot.dat");
@@ -302,6 +303,125 @@ fn save_edited_after_interrupted_restore_is_refused_and_every_version_survives()
     let after: Vec<_> = protected.iter().map(|file| snapshot(file)).collect();
     assert_eq!(after, before);
     assert!(!complete.exists());
+}
+
+#[test]
+fn edited_save_is_preserved_as_a_separate_copy_and_restore_stays_refused() {
+    let f = Fixture::new();
+    f.setup_save();
+    let slot = f.save.join("slot.dat");
+    let known_good: &[u8] = b"known-good backup bytes\0";
+    let predecessor: &[u8] = b"predecessor bytes before restore\xFF";
+    let edited: &[u8] = b"\0player edit made after the interruption\xFF";
+    fs::write(&slot, known_good).unwrap();
+    let generation = f.backup();
+    fs::write(&slot, predecessor).unwrap();
+    let interrupted = f
+        .cmd(&["restore", &generation, "--confirm"])
+        .env("GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(interrupted.status.signal(), Some(libc::SIGKILL));
+
+    let backup = f.data.join(&generation);
+    let transaction = f.data.join(format!("restore-{generation}"));
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(transaction.join("receipt.json")).unwrap()).unwrap();
+    let swapped = f.save.join(receipt["external_stage"].as_str().unwrap());
+    let originals = [
+        swapped,
+        backup.join("slot.dat"),
+        backup.join("receipt.json"),
+        transaction.join("slot.dat"),
+        transaction.join("receipt.json"),
+        f.data.join("indie-state-v1.json"),
+        f.data.join("save-selection.json"),
+        f.save.join("indie-generated-save-v1.json"),
+    ];
+    let read_all = || -> Vec<_> { originals.iter().map(|file| snapshot(file)).collect() };
+    let list_owned = || [&f.save, &backup, &transaction].map(|dir| names(dir));
+    let before = read_all();
+    let listed = list_owned();
+    let state_before = names(&f.data);
+
+    let preserve = ["preserve-edited-save", generation.as_str()];
+    let refuse_preserve = |message: &str| {
+        let state = names(&f.data);
+        let refused = f.refuse(&preserve);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr).trim(),
+            format!("indie experiment: {message}")
+        );
+        assert_eq!(names(&f.data), state);
+    };
+    refuse_preserve("live save was not edited; retry the restore instead");
+
+    // Each request must report and add exactly one new, exact copy.
+    let copy_live = |bytes: &[u8]| -> PathBuf {
+        fs::write(&slot, bytes).unwrap();
+        let live = snapshot(&slot);
+        let mut state = names(&f.data);
+        let output = f.ok(&preserve);
+        let (copy, rest) = output
+            .strip_prefix("saved verified copy ")
+            .unwrap()
+            .split_once("/slot.dat sha256 ")
+            .unwrap();
+        assert!(copy.starts_with("edited-"));
+        let digest = rest.strip_suffix("; restore still unfinished").unwrap();
+        state.push(copy.into());
+        state.sort();
+        assert_eq!(names(&f.data), state);
+        let copy = f.data.join(copy);
+        assert_eq!(names(&copy), ["receipt.json", "slot.dat"]);
+        assert_eq!(fs::read(copy.join("slot.dat")).unwrap(), bytes);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(copy.join("receipt.json")).unwrap()).unwrap();
+        assert_eq!(record["restore"], receipt);
+        assert_eq!(record["live"]["identity"]["inode"], live.1);
+        assert_eq!(record["live"]["sha256"], digest);
+        assert_eq!(record["bytes"]["sha256"], digest);
+        assert_eq!(snapshot(&slot), live);
+        copy
+    };
+    let first = copy_live(edited);
+    let first_files = [first.join("slot.dat"), first.join("receipt.json")];
+    let first_before = first_files.each_ref().map(|file| snapshot(file));
+    let second = copy_live(b"a later edit");
+    assert_ne!(first, second);
+    assert_eq!(
+        first_files.each_ref().map(|file| snapshot(file)),
+        first_before
+    );
+
+    // The copies do not resolve or unblock the interrupted restore.
+    let live = snapshot(&slot);
+    let refused = f.refuse(&["restore", &generation, "--confirm"]);
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr).trim(),
+        "indie experiment: ambiguous restore state; both copies retained"
+    );
+    assert_eq!(snapshot(&slot), live);
+    assert_eq!(read_all(), before);
+    assert_eq!(list_owned(), listed);
+    assert_eq!(names(&f.data).len(), state_before.len() + 2);
+
+    // The same bytes in another file are not the witnessed live save.
+    let held = f.root.join("held-slot");
+    fs::rename(&slot, &held).unwrap();
+    fs::copy(&held, &slot).unwrap();
+    let replacement = snapshot(&slot);
+    refuse_preserve("live save file was replaced or not yet exchanged");
+    assert_eq!(snapshot(&slot), replacement);
+    assert_eq!(snapshot(&held), live);
+    assert_eq!(read_all(), before);
+    assert_eq!(list_owned(), listed);
+    assert_eq!(
+        first_files.each_ref().map(|file| snapshot(file)),
+        first_before
+    );
 }
 
 #[test]
