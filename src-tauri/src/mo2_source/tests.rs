@@ -202,6 +202,45 @@ fn discovery_refuses_redirects_ambiguity_and_unsupported_games() {
 }
 
 #[test]
+fn unsupported_ini_forms_cannot_hide_profile_redirects() {
+    let fixture = Fixture::new("Fallout 4", false);
+    fixture.write("modlist.txt", "+Default Root Mod\n");
+    let cases = [
+        ("header inner whitespace", "[General]\ngameName=Fallout 4\n[ Settings ]\nprofiles_directory=../elsewhere\n"),
+        ("header assignment suffix", "[General]\ngameName=Fallout 4\n[Settings] x=1\nprofiles_directory=../elsewhere\n"),
+        ("header comment suffix", "[General]\ngameName=Fallout 4\n[Settings];x=1\nprofiles_directory=../elsewhere\n"),
+        ("assignment before section", "Settings\\profiles_directory=../elsewhere\n[General]\ngameName=Fallout 4\n"),
+        ("multiline quoted value", "[General]\ngameName=Fallout 4\n[Settings]\nignored=\"text\n[Other]\nclosing=value\"\nprofiles_directory=../elsewhere\n"),
+        ("continued value", "[General]\ngameName=Fallout 4\n[Settings]\nignored=text\\\n[Other]\nprofiles_directory=../elsewhere\n"),
+        ("malformed header", "[General]\ngameName=Fallout 4\n[Settings x=1\nprofiles_directory=../elsewhere\n"),
+    ];
+    let mut failures = Vec::new();
+    for (label, config) in cases {
+        fixture.config(config);
+        let before = contents(&fixture.root);
+        if fixture.snapshot() != Err(Error::UnsupportedFormat) {
+            failures.push(label);
+        }
+        assert_eq!(contents(&fixture.root), before, "{label}");
+    }
+    assert!(
+        failures.is_empty(),
+        "unsupported forms accepted: {failures:?}"
+    );
+}
+
+#[test]
+fn full_line_ini_comments_and_single_line_quoted_values_are_harmless() {
+    let fixture = Fixture::new("Fallout 4", false);
+    fixture.write("modlist.txt", "+Default Root Mod\n");
+    let baseline = fixture.snapshot().unwrap();
+    fixture.config("; comment before first section\n  # [Settings] x=1\n[General]\ngameName=Fallout 4\n[Settings]\n; profiles_directory=../elsewhere\n  # unmatched quote \" stays in comment\nignored=\"a value\"\nprofiles_directory=%BASE_DIR%/profiles\n");
+    let before = contents(&fixture.root);
+    assert_eq!(fixture.snapshot().unwrap(), baseline);
+    assert_eq!(contents(&fixture.root), before);
+}
+
+#[test]
 fn malformed_duplicate_and_windows_alias_names_are_rejected() {
     let fixture = Fixture::new("Fallout 4", false);
     for invalid in [

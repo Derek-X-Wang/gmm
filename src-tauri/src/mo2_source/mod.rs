@@ -166,16 +166,47 @@ fn lines(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, Error> {
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#')))
 }
 
+// Check the syntax of ignored values too. Qt supports multiline quoted
+// values and continuations, which could change the meaning of subsequent
+// section headers. This reader accepts only single-line assignments.
+fn single_line_ini_value(value: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    for byte in value.bytes() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        }
+    }
+    !quoted && !escaped && !value.ends_with('\\')
+}
+
 fn configuration(bytes: &[u8], root: &Path) -> Result<Game, Error> {
     let mut section = "";
     let mut fields = BTreeMap::new();
-    for line in lines(bytes)? {
-        let line = line.trim();
+    for raw in lines(bytes)? {
+        let line = raw.trim();
+        // Full-line comments may be indented and may contain arbitrary text.
         if line.starts_with(';') || line.starts_with('#') {
             continue;
         }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if header.contains(['%', '\\']) {
+        if line.starts_with('[') {
+            let header = line
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(Error::UnsupportedFormat)?;
+            // The entire line must be a canonical header. In particular,
+            // trailing text and whitespace inside brackets can alter which
+            // section Qt assigns subsequent keys to.
+            if raw != line
+                || header.is_empty()
+                || header.trim() != header
+                || header.contains(['[', ']', '%', '\\', ';', '#', '=', '"'])
+                || header.chars().any(char::is_control)
+            {
                 return Err(Error::UnsupportedFormat);
             }
             section = header;
@@ -183,6 +214,14 @@ fn configuration(bytes: &[u8], root: &Path) -> Result<Game, Error> {
         }
         let (key, value) = line.split_once('=').ok_or(Error::UnsupportedFormat)?;
         let key = key.trim();
+        let value = value.trim();
+        if section.is_empty()
+            || key.is_empty()
+            || key.contains(['[', ']', '"', ';', '#'])
+            || !single_line_ini_value(value)
+        {
+            return Err(Error::UnsupportedFormat);
+        }
         // Qt's INI keys may be escaped. Refuse an encoded key in the sections
         // that control discovery because it could conceal a second path key.
         if matches!(
@@ -203,7 +242,7 @@ fn configuration(bytes: &[u8], root: &Path) -> Result<Game, Error> {
             ("settings", "overwrite_directory") => "overwrite",
             _ => continue,
         };
-        if fields.insert(field, value.trim()).is_some() {
+        if fields.insert(field, value).is_some() {
             return Err(Error::AmbiguousConfig);
         }
     }

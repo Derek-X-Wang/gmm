@@ -137,8 +137,10 @@ fn open(_parent: Option<&Directory>, path: &Path, directory: bool) -> io::Result
         FILE_SHARE_READ,
     };
     let mut options = OpenOptions::new();
-    // Retained directory handles deny delete sharing, pinning each ancestor.
-    // File handles additionally deny write sharing during the bounded read.
+    // Directory handles are retained for identity checks. Attribute-only
+    // opens do not establish a rename exclusion guarantee; normalized handle
+    // paths and the second capture provide additional change detection.
+    // File opens request read sharing only during the bounded read.
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     if directory {
         options
