@@ -478,9 +478,8 @@ impl Core {
     }
 
     /// Quarantine one identified directory under a caller-selected token.
-    /// Reinstall records the derived reserved path in SQLite before its first
-    /// filesystem rename, so startup can distinguish rollback from committed
-    /// byte reclamation without inventing a parallel ownership protocol.
+    /// The recorded intent lets startup prove ownership before reclaiming
+    /// bytes. Legacy reinstall witnesses also used this reserved path.
     pub(super) fn quarantine_library_directory_with_token(
         &self,
         path: &Path,

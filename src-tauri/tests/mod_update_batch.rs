@@ -141,6 +141,31 @@ async fn batch_continues_after_mid_batch_failure_reports_truth_and_restores_byte
         "rollback must restore the enabled Mod's Junction"
     );
     let mods = core.list_mods(GameCode::Gimi).await.unwrap();
+    let previous: Vec<_> = mods
+        .iter()
+        .filter(|item| item.source == gmm_lib::core::Source::Manual)
+        .collect();
+    assert_eq!(
+        previous.len(),
+        2,
+        "only successful per-Mod swaps retain previous versions"
+    );
+    for backup in previous {
+        assert!(!backup.enabled);
+        assert_eq!(backup.version.as_deref(), Some("1"));
+        let bytes = std::fs::read(backup.library_path.join("merged.ini")).unwrap();
+        assert_ne!(
+            bytes, original,
+            "the failed Mod must not produce a backup Mod"
+        );
+        assert!(bytes.starts_with(b"[TextureOverrideOld]"));
+    }
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
     for result in &report.results {
         let item = mods
             .iter()

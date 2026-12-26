@@ -336,7 +336,7 @@ async fn global_toggle_off_preserves_cached_update_state() {
 }
 
 #[tokio::test]
-async fn reinstall_replaces_library_bytes_and_bumps_version() {
+async fn reinstall_replaces_library_bytes_and_retains_restorable_previous_version() {
     let tmp = TempDir::new().expect("tmp");
     let library_root = tmp.path().join("library");
     let game_install = tmp.path().join("Genshin");
@@ -371,6 +371,27 @@ async fn reinstall_replaces_library_bytes_and_bumps_version() {
     let link = game_mods.join("Bumpable");
     let before = std::fs::read_to_string(link.join("merged.ini")).expect("read before");
     assert!(before.contains("0xALPHA"));
+
+    // Simulate user edits via the same deployed path the game sees.
+    let custom_ini = b"[TextureOverrideCustom]\r\nhash = 0xCUSTOM\r\n";
+    let extra_bytes = b"\x00custom asset\xff";
+    std::fs::write(link.join("merged.ini"), custom_ini).unwrap();
+    std::fs::create_dir(link.join("extras")).unwrap();
+    std::fs::write(link.join("extras/user.bin"), extra_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("aliased-game-library");
+        std::os::unix::fs::symlink(imported.library_path.parent().unwrap(), &alias).unwrap();
+        let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+        sqlx::query("UPDATE mods SET library_path = ? WHERE id = ?")
+            .bind(alias.join(&imported.id).to_string_lossy().as_ref())
+            .bind(&imported.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
 
     // Mock the reinstall fetch on a fresh server returning v2 with new bytes.
     let mut reinstall_server = mockito::Server::new_async().await;
@@ -419,10 +440,233 @@ async fn reinstall_replaces_library_bytes_and_bumps_version() {
 
     // Row metadata bumped.
     let listed = core.list_mods(GameCode::Gimi).await.expect("list");
-    assert_eq!(listed[0].id, imported.id);
-    assert_eq!(listed[0].name, "Bumpable v2", "name updated");
-    assert_eq!(listed[0].version.as_deref(), Some("2.0.0"));
-    assert!(listed[0].enabled, "previously enabled mod stays enabled");
+    let current = listed.iter().find(|m| m.id == imported.id).unwrap();
+    assert_eq!(current.name, "Bumpable v2", "name updated");
+    assert_eq!(current.version.as_deref(), Some("2.0.0"));
+    assert!(current.enabled, "previously enabled mod stays enabled");
+    let previous = listed
+        .iter()
+        .find(|m| m.id != imported.id)
+        .expect("successful update must retain a restorable previous version");
+    assert!(!previous.enabled);
+    assert_eq!(previous.version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        std::fs::read(previous.library_path.join("merged.ini")).unwrap(),
+        custom_ini
+    );
+    assert_eq!(
+        std::fs::read(previous.library_path.join("extras/user.bin")).unwrap(),
+        extra_bytes
+    );
+
+    assert_eq!(previous.source, gmm_lib::core::Source::Manual);
+    assert_eq!(
+        core.list_mod_updates(GameCode::Gimi).await.unwrap().len(),
+        1
+    );
+
+    // A second update must not discard the first saved version on failure.
+    let v2_custom = b"; user customized v2\n";
+    std::fs::write(link.join("merged.ini"), v2_custom).unwrap();
+    let mut third_server = mockito::Server::new_async().await;
+    let third_zip = tmp.path().join("v3.zip");
+    write_zip(&third_zip, b"; updated v3\n");
+    let third_endpoints =
+        mock_package(&mut third_server, id, "Bumpable v3", "3.0.0", &third_zip).await;
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_previous_version BEFORE INSERT ON mods WHEN NEW.source = 'manual' BEGIN SELECT RAISE(ABORT, 'cannot record previous version'); END")
+        .execute(&pool).await.unwrap();
+    let failure = core
+        .reinstall_gamebanana_mod_with_endpoints(&imported.id, &third_endpoints)
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("cannot record previous version"),
+        "{failure}"
+    );
+    assert_eq!(std::fs::read(link.join("merged.ini")).unwrap(), v2_custom);
+    assert_eq!(
+        std::fs::read(previous.library_path.join("merged.ini")).unwrap(),
+        custom_ini
+    );
+    assert_eq!(core.list_mods(GameCode::Gimi).await.unwrap().len(), 2);
+    assert_eq!(
+        core.list_mod_updates(GameCode::Gimi).await.unwrap()[0]
+            .installed_version
+            .as_deref(),
+        Some("2.0.0")
+    );
+    sqlx::query("DROP TRIGGER reject_previous_version")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Occupy the proposed backup destination during the ordinary reinstall.
+    // The rollback must leave the unrelated directory and current Mod intact.
+    let root = imported.library_path.parent().unwrap().to_path_buf();
+    let occupied = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let occupied_for_hook = occupied.clone();
+    let obstructed = core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == gmm_lib::core::crash_points::REINSTALL_AFTER_WITNESS_COMMIT {
+                let token = std::fs::read_dir(&root)
+                    .unwrap()
+                    .find_map(|entry| {
+                        entry
+                            .unwrap()
+                            .file_name()
+                            .to_str()?
+                            .strip_prefix(".gmm-reinstall-")
+                            .map(str::to_owned)
+                    })
+                    .unwrap();
+                let path = root.join(token);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("unrelated.txt"), b"do not overwrite").unwrap();
+                *occupied_for_hook.lock().unwrap() = Some(path);
+            }
+        }));
+    let failure = obstructed
+        .reinstall_gamebanana_mod_with_endpoints(&imported.id, &third_endpoints)
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("previous-version destination is occupied"),
+        "{failure}"
+    );
+    assert!(!matches!(
+        failure,
+        gmm_lib::core::Error::ReinstallRollbackFailed { .. }
+    ));
+    let occupied_path = occupied.lock().unwrap().take().unwrap();
+    assert_eq!(
+        std::fs::read(occupied_path.join("unrelated.txt")).unwrap(),
+        b"do not overwrite"
+    );
+    assert_eq!(std::fs::read(link.join("merged.ini")).unwrap(), v2_custom);
+    assert_eq!(
+        std::fs::read(previous.library_path.join("merged.ini")).unwrap(),
+        custom_ini
+    );
+    std::fs::remove_dir_all(&occupied_path).unwrap();
+    drop(obstructed);
+
+    core.reinstall_gamebanana_mod_with_endpoints(&imported.id, &third_endpoints)
+        .await
+        .unwrap();
+    let versions = core.list_mods(GameCode::Gimi).await.unwrap();
+    assert_eq!(versions.len(), 3);
+    let saved_v2 = versions
+        .iter()
+        .find(|m| m.version.as_deref() == Some("2.0.0"))
+        .unwrap();
+    assert!(!saved_v2.enabled);
+    assert_eq!(
+        std::fs::read(saved_v2.library_path.join("merged.ini")).unwrap(),
+        v2_custom
+    );
+    assert_eq!(
+        std::fs::read(link.join("merged.ini")).unwrap(),
+        b"; updated v3\n"
+    );
+    assert_eq!(
+        std::fs::read(previous.library_path.join("merged.ini")).unwrap(),
+        custom_ini
+    );
+    pool.close().await;
+
+    // Ordinary startup, cleanup and audit must preserve the previous version.
+    drop(core);
+    let core = Core::new(tmp.path().join("library"), &db_url)
+        .await
+        .unwrap();
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+    assert_eq!(core.finish_interrupted_library_deletes().await.unwrap(), 0);
+    core.set_enabled(&imported.id, false, &game_mods)
+        .await
+        .unwrap();
+    core.set_enabled(&previous.id, true, &game_mods)
+        .await
+        .unwrap();
+    let deployed = std::fs::read_dir(&game_mods)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(deployed.join("merged.ini")).unwrap(),
+        custom_ini
+    );
+    assert_eq!(
+        std::fs::read(deployed.join("extras/user.bin")).unwrap(),
+        extra_bytes
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reinstall_refuses_linked_mod_directory_without_touching_the_target() {
+    let tmp = TempDir::new().unwrap();
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(tmp.path().join("library"), &db_url)
+        .await
+        .unwrap();
+    let mut original = mockito::Server::new_async().await;
+    let imported = ingest(
+        &mut original,
+        &core,
+        19001,
+        "Linked Mod",
+        "1",
+        b"; old custom bytes",
+        &tmp.path().join("v1.zip"),
+    )
+    .await;
+    let target = tmp.path().join("external-generated-mod");
+    std::fs::rename(&imported.library_path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &imported.library_path).unwrap();
+    let mut replacement = mockito::Server::new_async().await;
+    let zip_path = tmp.path().join("v2.zip");
+    write_zip(&zip_path, b"; replacement bytes");
+    let endpoints = mock_package(&mut replacement, 19001, "Linked Mod", "2", &zip_path).await;
+    let error = core
+        .reinstall_gamebanana_mod_with_endpoints(&imported.id, &endpoints)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("requires an ordinary Library directory"));
+    assert!(std::fs::symlink_metadata(&imported.library_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read(target.join("merged.ini")).unwrap(),
+        b"; old custom bytes"
+    );
+    assert_eq!(
+        core.list_mods(GameCode::Gimi).await.unwrap()[0]
+            .version
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        std::fs::read_dir(imported.library_path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

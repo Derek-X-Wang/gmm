@@ -35,6 +35,7 @@ const start = async () => {
 };
 it("names in-flight Mods, displays partial outcomes, and publishes the single backend Conflict reading", async () => {
   const { client } = renderWithQuery(view());
+  expect(screen.getByText(/Each update keeps the previous version as a disabled Mod/)).toBeVisible();
   const setData = vi.spyOn(client, "setQueryData");
   const invalidate = vi.spyOn(client, "invalidateQueries");
   await start();
