@@ -815,3 +815,72 @@ async fn per_game_move_to_alias_of_same_existing_shared_root_does_not_copy() {
         f.shared
     );
 }
+
+#[tokio::test]
+async fn shared_move_rechecks_the_other_configured_root_before_recovery_publishes() {
+    let f = Fixture::new().await;
+    let alias = f.root.join("other-root-alias");
+    junction::create(&alias, &f.shared).unwrap();
+    let pool = sqlx::SqlitePool::connect(&f.db_url).await.unwrap();
+    sqlx::query("UPDATE settings SET value = ? WHERE key = 'library.srmi'")
+        .bind(alias.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let changing_alias = alias.clone();
+    let changed_target = f.moving.library_path.clone();
+    let changing = f
+        .core
+        .clone()
+        .with_crash_hook(std::sync::Arc::new(move |point| {
+            if point == crash_points::RELOCATE_AFTER_PREPARED_JOURNAL {
+                junction::remove(&changing_alias).unwrap();
+                junction::create(&changing_alias, &changed_target).unwrap();
+            }
+        }));
+    let destination = f.root.join("separate");
+    let result = changing
+        .set_library_path_for_game(GameCode::Gimi, Some(&destination))
+        .await;
+    assert!(
+        result.is_err(),
+        "the other Library root changed identity after preparation: {result:?}"
+    );
+    let pending = f.core.pending_library_move().await.unwrap().unwrap();
+    assert!(pending.can_cancel);
+    assert_eq!(
+        f.core
+            .resolved_library_root_for(GameCode::Gimi)
+            .await
+            .unwrap(),
+        f.shared
+    );
+    assert_mod(
+        &f.core,
+        &f.moving,
+        &f.moving.library_path,
+        &f.moving_link,
+        b"moving\x00\xff",
+    )
+    .await;
+    assert_mod(
+        &f.core,
+        &f.other,
+        &f.other.library_path,
+        &f.other_link,
+        b"other\xff\x00",
+    )
+    .await;
+    f.assert_unowned();
+    assert!(!destination.join(&f.moving.id).exists());
+    assert_eq!(
+        fs::canonicalize(&alias).unwrap(),
+        fs::canonicalize(&f.moving.library_path).unwrap()
+    );
+    junction::remove(&alias).unwrap();
+    junction::create(&alias, &f.shared).unwrap();
+    f.core.retry_library_move(&pending.token).await.unwrap();
+    f.assert_moved(&destination, &alias, &f.other.library_path)
+        .await;
+}

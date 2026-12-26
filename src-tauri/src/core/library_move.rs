@@ -166,6 +166,7 @@ struct SourceTree {
 struct SharedSource {
     entries: Vec<PathBuf>,
     root_is_alias: bool,
+    other_roots: Vec<PathBuf>,
 }
 
 impl SourceTree {
@@ -175,7 +176,7 @@ impl SourceTree {
         }
         if let Some(children) = &self.children {
             let snapshot = if let Some(shared) = &self.shared_source {
-                self.verify_shared_root_kind(shared)?;
+                self.verify_shared_source(shared)?;
                 &shared.entries
             } else {
                 children
@@ -197,7 +198,7 @@ impl SourceTree {
                 // never reclaims that alias; each selected child has its own
                 // identity and content proof before cleanup.
                 if let Some(shared) = &self.shared_source {
-                    self.verify_shared_root_kind(shared)?;
+                    self.verify_shared_source(shared)?;
                 } else {
                     ordinary(&self.from)?;
                 }
@@ -212,7 +213,7 @@ impl SourceTree {
         Ok(())
     }
 
-    fn verify_shared_root_kind(&self, shared: &SharedSource) -> Result<()> {
+    fn verify_shared_source(&self, shared: &SharedSource) -> Result<()> {
         let metadata = fs::symlink_metadata(&self.from).map_err(|e| io_error(&self.from, e))?;
         if is_link_or_reparse_point(&metadata) != shared.root_is_alias {
             return Err(uncertain(
@@ -222,6 +223,14 @@ impl SourceTree {
         }
         if !shared.root_is_alias {
             ordinary(&self.from)?;
+        }
+        for path in &shared.other_roots {
+            if existing_directory_identity(path)? != self.source_identity {
+                return Err(uncertain(
+                    path,
+                    "another configured Library no longer resolves to the shared root",
+                ));
+            }
         }
         Ok(())
     }
@@ -912,6 +921,7 @@ impl MoveJournal {
                 tree.shared_source = Some(SharedSource {
                     entries: children,
                     root_is_alias,
+                    other_roots: shared_roots.clone(),
                 });
                 children = selected.iter().map(|(path, _)| path.clone()).collect();
                 selected
@@ -1113,6 +1123,8 @@ impl MoveJournal {
                 if game_scope.is_none()
                     || tree.root_alias
                     || tree.source_identity.is_none()
+                    || shared.other_roots.is_empty()
+                    || shared.other_roots.iter().any(|path| !path.is_absolute())
                     || shared
                         .entries
                         .iter()
