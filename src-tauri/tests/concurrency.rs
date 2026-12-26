@@ -573,7 +573,9 @@ impl RunningProcess {
     }
 
     fn kill_and_reap_until(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
-        self.stdin.take();
+        // EOF releases a paused probe. Keep the pipe open until the child
+        // has stopped so cleanup cannot race with the next mutation step.
+        let _stdin = self.stdin.take();
         self.cleanup_attempted = true;
         match self.child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -6265,26 +6267,68 @@ async fn importer_recovery_retains_the_backup_when_the_live_entry_changes_betwee
     let zip_s = zip.display().to_string();
     let game_s = game_dir.display().to_string();
 
+    // This test needs an interrupted evacuation at a known durable boundary.
+    // The separate probe_importer_abort test exercises self-abort and replay.
+    // Wait for the entry publication acknowledgement instead of depending on
+    // the child to finish its platform-specific abort handling.
+    let preparation = gmm_lib::core::importer::BACKUP_AFTER_ENTRY_TEST_SEAM;
     let mut interrupted = probe(&env)
-        .crashing_at(gmm_lib::core::importer::BACKUP_AFTER_ENTRY_TEST_SEAM)
+        .pausing_at(preparation)
         .op(["install-importer", "--zip", &zip_s, "--game-dir", &game_s])
         .spawn();
-    interrupted.wait_for_crash();
+    interrupted.wait_for_pause(preparation);
+    let producer_pid = interrupted.pid();
+    assert!(
+        interrupted
+            .child
+            .try_wait()
+            .expect("inspect paused probe")
+            .is_none(),
+        "the acknowledged producer must still be paused",
+    );
+    let status = interrupted
+        .kill_and_reap()
+        .expect("terminate and reap paused importer probe");
+    assert!(
+        !status.success(),
+        "the paused producer must not complete its install"
+    );
 
     let pool = sqlx::SqlitePool::connect(&env.db_url)
         .await
         .expect("inspect durable probe state");
-    let backup_path: String =
-        sqlx::query_scalar("SELECT backup_path FROM importer_evacuations WHERE game_code = 'gimi'")
+    let (backup_path, owner_pid, owner_active): (String, i64, bool) =
+        sqlx::query_as("SELECT backup_path, owner_pid, owner_active FROM importer_evacuations WHERE game_code = 'gimi'")
             .fetch_one(&pool)
             .await
             .expect("load recorded backup path");
     pool.close().await;
+    assert_eq!(
+        owner_pid,
+        i64::from(producer_pid),
+        "the interrupted child must own the durable witness"
+    );
+    assert!(
+        owner_active,
+        "the producer must have left its witness active"
+    );
     let backup = PathBuf::from(backup_path);
     assert_eq!(
         std::fs::read(backup.join("d3dx.ini")).expect("read published backup"),
         b"old d3dx bytes",
         "the fixture must start with the unique old entry in the published backup",
+    );
+    assert!(
+        !game_dir
+            .join("d3dx.ini")
+            .try_exists()
+            .expect("inspect evacuated live entry"),
+        "the first entry must already have been evacuated",
+    );
+    assert_eq!(
+        std::fs::read(game_dir.join("Core/original.ini")).expect("read the next live entry"),
+        b"old Core bytes",
+        "termination at the first entry must leave the next entry untouched",
     );
 
     std::fs::write(game_dir.join("d3dx.ini"), b"old d3dx bytes")
