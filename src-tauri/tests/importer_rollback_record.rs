@@ -371,6 +371,367 @@ async fn rollback_saves_the_edited_current_importer_as_a_restorable_backup() {
     );
 }
 
+const LEGACY_LIVE_CONFIG: &[u8] = b"[Loader]\r\nloader = gmm.exe\r\n; edited B\r\n";
+const LEGACY_LIVE_CORE: &[u8] = b"custom live Core\n";
+
+async fn seed_pre_core_backup(tmp: &TempDir) -> (Core, PathBuf) {
+    let core = fresh_core(tmp).await;
+    let game = game_dir(tmp);
+    core.set_game_install_path(
+        GameCode::Gimi,
+        support::seed_game_install(GameCode::Gimi, &game),
+    )
+    .await
+    .unwrap();
+    install(&core, tmp, &origin_a(), "v8.8.9", "; package B\n").await;
+    fs::write(game.join("d3dx.ini"), LEGACY_LIVE_CONFIG).unwrap();
+    fs::write(game.join("Core/custom.ini"), LEGACY_LIVE_CORE).unwrap();
+    fs::write(game.join("ShaderFixes/new.ini"), b"new shader").unwrap();
+
+    // v0.1.0-alpha.2 used a timestamp-only backup directory and omitted
+    // Core from its backup plan. The absence of Core conveys no information
+    // about the prior importer. A backup of that format is still usable.
+    let legacy = backups_root(tmp).join("20260601T000000");
+    fs::create_dir_all(legacy.join("ShaderFixes")).unwrap();
+    fs::write(legacy.join("d3dx.ini"), b"old config\n").unwrap();
+    fs::write(legacy.join("ShaderFixes/old.ini"), b"old shader").unwrap();
+    (core, legacy)
+}
+
+#[tokio::test]
+async fn pre_core_backup_restores_known_entries_and_preserves_unspecified_live_core() {
+    let tmp = TempDir::new().unwrap();
+    let (core, legacy) = seed_pre_core_backup(&tmp).await;
+    let game = game_dir(&tmp);
+    #[cfg(unix)]
+    let original_core_inode = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(game.join("Core")).unwrap().ino()
+    };
+
+    assert_eq!(
+        core.rollback_importer(GameCode::Gimi)
+            .await
+            .unwrap()
+            .unwrap(),
+        legacy
+    );
+    assert_eq!(
+        fs::read(game.join("Core/custom.ini")).expect("legacy backup must preserve live Core"),
+        LEGACY_LIVE_CORE
+    );
+    assert_eq!(
+        fs::read(game.join("Core/library.ini")).unwrap(),
+        b"; package B\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(game.join("Core")).unwrap().ino(),
+            original_core_inode
+        );
+    }
+    assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), b"old config\n");
+    assert_eq!(
+        fs::read(game.join("ShaderFixes/old.ini")).unwrap(),
+        b"old shader"
+    );
+    assert!(!game.join("ShaderFixes/new.ini").exists());
+    assert_eq!(
+        core.installed_importer_version(GameCode::Gimi)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        core.installed_importer_origin(GameCode::Gimi)
+            .await
+            .unwrap(),
+        InstalledOrigin::Unknown
+    );
+    assert_eq!(fs::read(legacy.join("d3dx.ini")).unwrap(), b"old config\n");
+    assert!(!legacy.join("Core").exists());
+
+    let saved = importer::latest_backup(&backups_root(&tmp))
+        .unwrap()
+        .unwrap();
+    assert_ne!(saved, legacy);
+    assert_eq!(
+        fs::read(saved.join("d3dx.ini")).unwrap(),
+        LEGACY_LIVE_CONFIG
+    );
+    assert_eq!(
+        fs::read(saved.join("Core/custom.ini")).unwrap(),
+        LEGACY_LIVE_CORE
+    );
+    assert_eq!(
+        fs::read(saved.join("ShaderFixes/new.ini")).unwrap(),
+        b"new shader"
+    );
+    let provenance = importer::read_backup_provenance(&saved).unwrap();
+    assert_eq!(provenance.version.as_deref(), Some("v8.8.9"));
+    assert_eq!(provenance.origin, Some(origin_a()));
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(importer::provenance_path(&saved)).unwrap()).unwrap();
+    let absent = written["absent_entries"].as_array().unwrap();
+    assert!(absent.iter().any(|name| name == "ShaderCache"));
+    assert!(!absent.iter().any(|name| name == "Core"));
+
+    assert_eq!(
+        core.rollback_importer(GameCode::Gimi)
+            .await
+            .unwrap()
+            .unwrap(),
+        saved
+    );
+    assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), LEGACY_LIVE_CONFIG);
+    assert_eq!(
+        fs::read(game.join("Core/custom.ini")).unwrap(),
+        LEGACY_LIVE_CORE
+    );
+    assert_eq!(
+        fs::read(game.join("ShaderFixes/new.ini")).unwrap(),
+        b"new shader"
+    );
+    assert!(!game.join("ShaderFixes/old.ini").exists());
+    assert_eq!(
+        core.installed_importer_version(GameCode::Gimi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("v8.8.9")
+    );
+    assert_eq!(
+        core.installed_importer_origin(GameCode::Gimi)
+            .await
+            .unwrap(),
+        InstalledOrigin::Known(origin_a())
+    );
+}
+
+#[tokio::test]
+async fn rollback_distinguishes_historical_provenance_from_explicit_absence() {
+    // The sidecar format, not the version label or the timestamp spelling,
+    // proves coverage. A newer sidecar certifies only the recorded absences.
+    // An unrecognized absence field cannot authorize deletion of anything.
+    for (explicit, removes_core, removes_dll) in [
+        (None, true, true),
+        (Some(serde_json::json!(["d3dcompiler_46.dll"])), false, true),
+        (Some(serde_json::json!("invalid")), false, false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (core, selected) = seed_pre_core_backup(&tmp).await;
+        let game = game_dir(&tmp);
+        fs::write(game.join("d3dcompiler_46.dll"), b"live dll fixture").unwrap();
+        let mut sidecar = serde_json::json!({"version": "arbitrary", "origin": origin_a()});
+        if let Some(explicit) = explicit {
+            sidecar["absent_entries"] = explicit;
+        }
+        fs::write(
+            importer::provenance_path(&selected),
+            serde_json::to_vec(&sidecar).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            core.rollback_importer(GameCode::Gimi)
+                .await
+                .unwrap()
+                .unwrap(),
+            selected
+        );
+        assert_eq!(!game.join("Core").exists(), removes_core);
+        assert_eq!(!game.join("d3dcompiler_46.dll").exists(), removes_dll);
+        if !removes_core {
+            assert_eq!(
+                fs::read(game.join("Core/custom.ini")).unwrap(),
+                LEGACY_LIVE_CORE
+            );
+        }
+        assert_eq!(
+            core.installed_importer_version(GameCode::Gimi)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("arbitrary")
+        );
+        let saved = importer::latest_backup(&backups_root(&tmp))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(saved.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            fs::read(saved.join("d3dcompiler_46.dll")).unwrap(),
+            b"live dll fixture"
+        );
+        assert_eq!(
+            core.rollback_importer(GameCode::Gimi)
+                .await
+                .unwrap()
+                .unwrap(),
+            saved
+        );
+        assert_eq!(
+            fs::read(game.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            fs::read(game.join("d3dcompiler_46.dll")).unwrap(),
+            b"live dll fixture"
+        );
+        assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), LEGACY_LIVE_CONFIG);
+        assert_eq!(
+            core.installed_importer_version(GameCode::Gimi)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v8.8.9")
+        );
+    }
+}
+
+#[tokio::test]
+async fn interrupted_pre_core_rollback_recovers_after_process_exit() {
+    // Re-enter only this test in a child with an isolated, parent-created
+    // database. exit() terminates the process without unwinding the Core or
+    // its blocking task, so a durable witness really must survive startup.
+    const CHILD_ROOT: &str = "GMM_TEST_LEGACY_ROLLBACK_ROOT";
+    const CHILD_POINT: &str = "GMM_TEST_LEGACY_ROLLBACK_POINT";
+    const EXIT_CODE: i32 = 86;
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let point = std::env::var(CHILD_POINT).unwrap();
+        let core = Core::new(
+            root.join("library"),
+            &format!("sqlite://{}/gmm.db?mode=rwc", root.display()),
+        )
+        .await
+        .unwrap()
+        .with_crash_hook(Arc::new(move |actual| {
+            if actual == point {
+                std::process::exit(EXIT_CODE);
+            }
+        }));
+        core.rollback_importer(GameCode::Gimi).await.unwrap();
+        panic!("expected the child to exit at the failure boundary");
+    }
+
+    for point in [
+        importer::BACKUP_AFTER_ENTRY_TEST_SEAM,
+        importer::ROLLBACK_BEFORE_SNAPSHOT_COMMIT_TEST_SEAM,
+        importer::ROLLBACK_AFTER_APPLY_ENTRY_TEST_SEAM,
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (core, selected) = seed_pre_core_backup(&tmp).await;
+        let game = game_dir(&tmp);
+        drop(core);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interrupted_pre_core_rollback_recovers_after_process_exit",
+            ])
+            .env(CHILD_ROOT, tmp.path())
+            .env(CHILD_POINT, point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT_CODE), "child exits at {point}");
+        // Core was never evacuated, including during the actual process exit.
+        assert_eq!(
+            fs::read(game.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            fs::read(selected.join("d3dx.ini")).unwrap(),
+            b"old config\n"
+        );
+        let core = fresh_core(&tmp).await;
+        assert!(core
+            .importer_evacuation_recovery(GameCode::Gimi)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), LEGACY_LIVE_CONFIG);
+        assert_eq!(
+            fs::read(game.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            fs::read(game.join("ShaderFixes/new.ini")).unwrap(),
+            b"new shader"
+        );
+        assert_eq!(
+            core.installed_importer_version(GameCode::Gimi)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v8.8.9")
+        );
+        assert_eq!(
+            core.installed_importer_origin(GameCode::Gimi)
+                .await
+                .unwrap(),
+            InstalledOrigin::Known(origin_a())
+        );
+        assert_eq!(
+            importer::latest_backup(&backups_root(&tmp))
+                .unwrap()
+                .unwrap(),
+            selected
+        );
+        assert_eq!(
+            core.rollback_importer(GameCode::Gimi)
+                .await
+                .unwrap()
+                .unwrap(),
+            selected
+        );
+        assert_eq!(
+            fs::read(game.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), b"old config\n");
+        assert_eq!(
+            core.installed_importer_version(GameCode::Gimi)
+                .await
+                .unwrap(),
+            None
+        );
+        let saved = importer::latest_backup(&backups_root(&tmp))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(saved.join("d3dx.ini")).unwrap(),
+            LEGACY_LIVE_CONFIG
+        );
+        assert_eq!(
+            fs::read(saved.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            core.rollback_importer(GameCode::Gimi)
+                .await
+                .unwrap()
+                .unwrap(),
+            saved
+        );
+        assert_eq!(fs::read(game.join("d3dx.ini")).unwrap(), LEGACY_LIVE_CONFIG);
+        assert_eq!(
+            fs::read(game.join("Core/custom.ini")).unwrap(),
+            LEGACY_LIVE_CORE
+        );
+        assert_eq!(
+            core.installed_importer_version(GameCode::Gimi)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v8.8.9")
+        );
+    }
+}
+
 #[tokio::test]
 async fn interrupted_rollback_recovers_the_live_importer_and_can_be_retried() {
     for point in [

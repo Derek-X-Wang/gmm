@@ -3145,7 +3145,9 @@ impl Core {
             return Ok(None);
         };
 
-        let provenance = importer::read_backup_provenance(&latest);
+        let metadata = importer::read_backup_metadata(&latest);
+        let provenance = metadata.provenance;
+        let absence_known_for = metadata.absence_known_for;
         let token = Ulid::new();
         let game_dir = install.clone();
         let plan = tokio::task::spawn_blocking(move || {
@@ -3184,6 +3186,7 @@ impl Core {
                     &game_dir,
                     token,
                     &replacing,
+                    &absence_known_for,
                     crash_hook.as_ref(),
                 )
             })

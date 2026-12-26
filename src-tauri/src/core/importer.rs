@@ -1216,31 +1216,71 @@ pub(super) fn mark_retained_evacuation_backup(backup_dir: &Path) -> Result<()> {
     mark_backup_as_recovery_remnant(backup_dir)
 }
 
-/// Record what the files in `backup_dir` were, so a later rollback can
-/// restore GMM's bookkeeping along with the files.
+/// The provenance sidecar was introduced after Core joined the backup set.
+/// Sidecars written before explicit absence metadata described exactly this
+/// set (including absent entries). Keep it fixed if a later release captures
+/// additional root entries: an older sidecar cannot attest to those.
+const ORIGINAL_PROVENANCE_BACKUP_ENTRIES: &[&str] = &[
+    "d3d11.dll",
+    "d3dcompiler_46.dll",
+    "d3dx.ini",
+    "Core",
+    "ShaderCache",
+    "ShaderFixes",
+];
+
+#[derive(Default)]
+pub(super) struct BackupMetadata {
+    pub(super) provenance: Option<BackupProvenance>,
+    pub(super) absence_known_for: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct BackupProvenanceWithAbsence<'a> {
+    #[serde(flatten)]
+    provenance: &'a BackupProvenance,
+    absent_entries: Vec<&'static str>,
+}
+
+/// Record what the completed backup captured, including which of the
+/// currently managed entries were absent. The additive sidecar field does
+/// not change what the installer backs up, and old readers ignore it.
 pub fn write_backup_provenance(backup_dir: &Path, provenance: &BackupProvenance) -> Result<()> {
     let path = provenance_path(backup_dir);
-    let json = serde_json::to_string_pretty(provenance)
+    let mut absent_entries = Vec::new();
+    for name in IMPORTER_ROOT_FILES
+        .iter()
+        .chain(IMPORTER_ROOT_DIRS.iter())
+        .copied()
+    {
+        if !entry_present(&backup_dir.join(name))? {
+            absent_entries.push(name);
+        }
+    }
+    let metadata = BackupProvenanceWithAbsence {
+        provenance,
+        absent_entries,
+    };
+    let json = serde_json::to_string_pretty(&metadata)
         .map_err(|e| Error::Importer(format!("could not encode backup provenance: {e}")))?;
     fs::write(&path, json).map_err(|source| Error::Io { path, source })
 }
 
-/// Read back what [`write_backup_provenance`] recorded.
-///
-/// `None` for every reason: no sidecar (a backup taken by a GMM that
-/// predates this, or one taken over files GMM never installed) and an
-/// unreadable one alike. All of them mean the same thing to the caller —
-/// GMM cannot say what these files were — and the caller's response is
-/// to record unknown rather than to guess.
-pub fn read_backup_provenance(backup_dir: &Path) -> Option<BackupProvenance> {
+/// Read back what [`write_backup_provenance`] recorded. A missing or
+/// unreadable sidecar provides neither provenance nor evidence of absence.
+/// A valid historical sidecar attests only to its original managed set.
+pub(super) fn read_backup_metadata(backup_dir: &Path) -> BackupMetadata {
     let path = provenance_path(backup_dir);
     #[allow(
         clippy::disallowed_methods,
-        reason = "backup provenance is optional metadata; this read failure deliberately produces the explicit unknown-origin state"
+        reason = "backup provenance is optional metadata; an unreadable sidecar tells us neither origin nor absence"
     )]
-    let raw = fs::read_to_string(&path).ok()?;
-    match serde_json::from_str(&raw) {
-        Ok(provenance) => Some(provenance),
+    let raw = fs::read_to_string(&path).ok();
+    let Some(raw) = raw else {
+        return BackupMetadata::default();
+    };
+    let provenance = match serde_json::from_str::<BackupProvenance>(&raw) {
+        Ok(provenance) => provenance,
         Err(e) => {
             tracing::warn!(
                 target: "gmm::importer",
@@ -1249,9 +1289,33 @@ pub fn read_backup_provenance(backup_dir: &Path) -> Option<BackupProvenance> {
                 "backup provenance could not be read; the rollback will record an \
                  unknown Importer Origin rather than guess",
             );
-            None
+            return BackupMetadata::default();
         }
+    };
+    // Historical writers always serialized both fields, even when both
+    // were null. An arbitrary or incomplete object does not prove coverage.
+    let absence_known_for = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(record) if record.get("version").is_some() && record.get("origin").is_some() => {
+            match record.get("absent_entries") {
+                Some(entries) => {
+                    serde_json::from_value::<Vec<String>>(entries.clone()).unwrap_or_default()
+                }
+                None => ORIGINAL_PROVENANCE_BACKUP_ENTRIES
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    BackupMetadata {
+        provenance: Some(provenance),
+        absence_known_for,
     }
+}
+
+pub fn read_backup_provenance(backup_dir: &Path) -> Option<BackupProvenance> {
+    read_backup_metadata(backup_dir).provenance
 }
 
 /// The most recent authoritative backup under `backups_root`, or `None` when
@@ -1544,15 +1608,61 @@ fn write_rollback_apply_marker(path: &Path, apply: &RollbackApply, token: Ulid) 
     rename_rollback_entry(&pending, path)
 }
 
+/// Snapshot every live managed entry; only evacuate entries the selected
+/// backup will replace or explicitly says were absent. Copies of unspecified
+/// entries are published through the existing private-copy convention, so
+/// recovery can leave the untouched live entry in place and mark a retained
+/// duplicate as a remnant if the transaction is interrupted.
+fn snapshot_for_rollback(
+    plan: &PreparedImporterBackup,
+    game_dir: &Path,
+    selected_entries: &[&str],
+    absence_known_for: &[String],
+    crash_hook: Option<&super::CrashHook>,
+) -> Result<()> {
+    let mut evacuation = plan.clone();
+    evacuation.entries.clear();
+    for name in &plan.entries {
+        if selected_entries.contains(&name.as_str()) || absence_known_for.contains(name) {
+            evacuation.entries.push(name.clone());
+        } else {
+            let copy_staging = backup_copy_staging_path(&plan.destination, name);
+            copy_rollback_exact(&game_dir.join(name), &copy_staging)?;
+            rename_rollback_entry(&copy_staging, &plan.destination.join(name))?;
+            if let Some(hook) = crash_hook {
+                hook(BACKUP_AFTER_ENTRY_TEST_SEAM);
+            }
+        }
+    }
+    execute_backup_plan_with(&evacuation, game_dir, crash_hook, copy_rollback_exact)
+}
+
 pub(super) fn execute_prepared_rollback(
     plan: &PreparedImporterBackup,
     selected: &Path,
     game_dir: &Path,
     token: Ulid,
     replacing: &BackupProvenance,
+    absence_known_for: &[String],
     crash_hook: Option<&super::CrashHook>,
 ) -> Result<()> {
-    execute_backup_plan_with(plan, game_dir, crash_hook, copy_rollback_exact)?;
+    let mut selected_entries = Vec::new();
+    for name in IMPORTER_ROOT_FILES
+        .iter()
+        .chain(IMPORTER_ROOT_DIRS.iter())
+        .copied()
+    {
+        if entry_present(&selected.join(name))? {
+            selected_entries.push(name);
+        }
+    }
+    snapshot_for_rollback(
+        plan,
+        game_dir,
+        &selected_entries,
+        absence_known_for,
+        crash_hook,
+    )?;
     if let Some(hook) = crash_hook {
         hook(ROLLBACK_BEFORE_SNAPSHOT_COMMIT_TEST_SEAM);
     }
@@ -1571,15 +1681,8 @@ pub(super) fn execute_prepared_rollback(
         staging_identity: directory.identity().durable_key(),
         entries: Vec::new(),
     };
-    for name in IMPORTER_ROOT_FILES
-        .iter()
-        .chain(IMPORTER_ROOT_DIRS.iter())
-        .copied()
-    {
+    for name in selected_entries {
         let from = selected.join(name);
-        if !entry_present(&from)? {
-            continue;
-        }
         let snapshot = importer_entry_content_snapshot(&from)?;
         let to = staging.join(name);
         copy_rollback_entry(&from, &to)?;
