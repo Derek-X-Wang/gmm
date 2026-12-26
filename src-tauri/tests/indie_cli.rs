@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -196,6 +196,112 @@ fn generations_restore_exact_bytes_and_recover_after_process_kill() {
     f.ok(&["restore", &three, "--confirm"]);
     assert_eq!(fs::read(&slot).unwrap(), original);
     assert_ne!(f.backup(), three);
+}
+
+#[test]
+fn save_edited_after_interrupted_restore_is_refused_and_every_version_survives() {
+    // Device and inode show that a file was neither replaced nor swapped.
+    fn snapshot(file: &Path) -> (u64, u64, Vec<u8>) {
+        let meta = fs::symlink_metadata(file).unwrap();
+        (meta.dev(), meta.ino(), fs::read(file).unwrap())
+    }
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    let f = Fixture::new();
+    f.setup_save();
+    let slot = f.save.join("slot.dat");
+    let known_good: &[u8] = b"known-good backup bytes\0";
+    let predecessor: &[u8] = b"predecessor bytes before restore\xFF";
+    let edited: &[u8] = b"player edit made after the interruption";
+    fs::write(&slot, known_good).unwrap();
+    let generation = f.backup();
+    fs::write(&slot, predecessor).unwrap();
+
+    // The child is owned through this handle and ends itself at the seam.
+    // Nothing is signalled or cleaned up by PID.
+    let child = f
+        .cmd(&["restore", &generation, "--confirm"])
+        .env("GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let interrupted = child.wait_with_output().unwrap();
+    assert_eq!(
+        interrupted.status.signal(),
+        Some(libc::SIGKILL),
+        "{interrupted:?}"
+    );
+
+    // Prove the interruption point: the exchange happened, completion did not.
+    let backup = f.data.join(&generation);
+    let transaction = f.data.join(format!("restore-{generation}"));
+    let complete = transaction.join("complete.json");
+    assert!(!complete.exists());
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(transaction.join("receipt.json")).unwrap()).unwrap();
+    let swapped = f.save.join(receipt["external_stage"].as_str().unwrap());
+    let inode = |file: &Path| snapshot(file).1;
+    assert_eq!(fs::read(&slot).unwrap(), known_good);
+    assert_eq!(fs::read(&swapped).unwrap(), predecessor);
+    assert_eq!(receipt["new"]["identity"]["inode"], inode(&slot));
+    assert_eq!(receipt["old"]["identity"]["inode"], inode(&swapped));
+
+    // Edit in place, so only the content differs from the witnessed file.
+    let restored_inode = inode(&slot);
+    fs::write(&slot, edited).unwrap();
+    assert_eq!(inode(&slot), restored_inode);
+
+    let protected = [
+        slot.clone(),
+        swapped.clone(),
+        backup.join("slot.dat"),
+        backup.join("receipt.json"),
+        transaction.join("slot.dat"),
+        transaction.join("receipt.json"),
+    ];
+    let before: Vec<_> = protected.iter().map(|file| snapshot(file)).collect();
+    assert_eq!(before[0].2, edited);
+    assert_eq!(before[1].2, predecessor);
+    assert_eq!(before[2].2, known_good);
+    assert_eq!(before[4].2, predecessor);
+    let directories = [&f.data, &f.save, &backup, &transaction];
+    let listed: Vec<_> = directories.iter().map(|dir| names(dir)).collect();
+
+    let refused = f.refuse(&["restore", &generation, "--confirm"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr).trim(),
+        "indie experiment: ambiguous restore state; both copies retained"
+    );
+    let after: Vec<_> = protected.iter().map(|file| snapshot(file)).collect();
+    assert_eq!(after, before);
+    let listed_after: Vec<_> = directories.iter().map(|dir| names(dir)).collect();
+    assert_eq!(listed_after, listed);
+    assert!(!complete.exists());
+
+    // Whether the edited save can be backed up now is a limitation to report,
+    // not a contract: record the outcome without asserting it. Writing to
+    // stderr directly keeps the line in the log of a passing test.
+    let attempt = f.cmd(&["backup", "slot.dat"]).output().unwrap();
+    writeln!(
+        std::io::stderr(),
+        "observed: backup of the edited save exited {:?}: {}",
+        attempt.status.code(),
+        String::from_utf8_lossy(&attempt.stderr).trim()
+    )
+    .unwrap();
+    // Either way it must not disturb any existing version or the record.
+    let after: Vec<_> = protected.iter().map(|file| snapshot(file)).collect();
+    assert_eq!(after, before);
+    assert!(!complete.exists());
 }
 
 #[test]
