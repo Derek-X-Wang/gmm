@@ -68,13 +68,14 @@ pub(super) fn path_within(path: &Path, ancestor: &Path) -> Result<bool> {
 /// lexical containment alone cannot authorize a Junction mutation. Callers
 /// creating a deployment must additionally identify the existing directories.
 pub(super) fn library_path_within(path: &Path, ancestor: &Path) -> Result<bool> {
-    let resolve = |path: &Path| {
-        resolve_library_namespace(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-    };
-    Ok(resolve(path)?.starts_with(resolve(ancestor)?))
+    Ok(library_namespace(path)?.starts_with(library_namespace(ancestor)?))
+}
+
+pub(super) fn library_namespace(path: &Path) -> Result<PathBuf> {
+    resolve_library_namespace(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn resolve_library_namespace(path: &Path) -> io::Result<PathBuf> {

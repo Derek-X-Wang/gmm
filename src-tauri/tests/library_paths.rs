@@ -132,6 +132,242 @@ async fn changing_global_root_relocates_every_mod_and_rebuilds_junctions() {
     assert_eq!(resolved, library_new);
 }
 
+#[tokio::test]
+async fn global_relocation_preserves_custom_library_paths_at_component_boundaries() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canonical fixture root");
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let sibling = root.join("library-custom");
+    let independent = root.join("independent");
+    let unmoved_child = old.join("custom-storage");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.expect("core");
+    core.set_library_path_for_game(GameCode::Srmi, Some(&sibling))
+        .await
+        .expect("sibling override");
+    core.set_library_path_for_game(GameCode::Zzmi, Some(&independent))
+        .await
+        .expect("independent override");
+
+    core.set_library_path_for_game(GameCode::Wwmi, Some(&unmoved_child))
+        .await
+        .expect("unmoved child override");
+    // A legacy explicit override of a standard game directory must follow
+    // its bytes, just like a default game directory does.
+    core.set_library_path_for_game(GameCode::Gimi, Some(&old.join("gimi")))
+        .await
+        .expect("explicit moved child override");
+
+    let child = make_mod(&core, GameCode::Gimi, "Child", &root.join("fixture-a")).await;
+    let neighbor = make_mod(&core, GameCode::Srmi, "Neighbor", &root.join("fixture-b")).await;
+    let custom = make_mod(&core, GameCode::Zzmi, "Custom", &root.join("fixture-c")).await;
+    let nested = make_mod(
+        &core,
+        GameCode::Wwmi,
+        "Unmoved child",
+        &root.join("fixture-d"),
+    )
+    .await;
+    for (installed, bytes) in [
+        (&child, b"child"),
+        (&neighbor, b"other"),
+        (&custom, b"third"),
+        (&nested, b"four!"),
+    ] {
+        fs::write(installed.library_path.join("payload.bin"), bytes).expect("fixture payload");
+    }
+
+    let report = core
+        .set_library_root(Some(&new))
+        .await
+        .expect("global move");
+    let neighbor_row = core.list_mods(GameCode::Srmi).await.expect("neighbor row");
+    assert_eq!(
+        neighbor_row[0].library_path, neighbor.library_path,
+        "neighbor sharing the root's name prefix must retain its original path"
+    );
+    let custom_row = core.list_mods(GameCode::Zzmi).await.expect("custom row");
+    assert_eq!(custom_row[0].library_path, custom.library_path);
+    let nested_row = core
+        .list_mods(GameCode::Wwmi)
+        .await
+        .expect("unmoved child row");
+    assert_eq!(nested_row[0].library_path, nested.library_path);
+    let child_row = core.list_mods(GameCode::Gimi).await.expect("child row");
+    assert_eq!(child_row[0].library_path, new.join("gimi").join(&child.id));
+    assert_eq!(report.relocated, vec![child.id]);
+    assert_eq!(report.moved_directories, vec![new.join("gimi")]);
+    assert!(!child.library_path.exists());
+    for (row, bytes) in [
+        (&child_row[0], b"child"),
+        (&neighbor_row[0], b"other"),
+        (&custom_row[0], b"third"),
+        (&nested_row[0], b"four!"),
+    ] {
+        assert_eq!(
+            fs::read(row.library_path.join("payload.bin")).expect("payload"),
+            bytes
+        );
+        assert!(
+            core.audit_library(row.game)
+                .await
+                .expect("audit")
+                .unreferenced
+                .is_empty(),
+            "tracked files must not become cleanup candidates"
+        );
+        let reveal = core
+            .unreferenced_library_dir_for_reveal(row.game, &row.library_path)
+            .await;
+        assert!(
+            matches!(reveal, Err(Error::NotAnUnreferencedLibraryDir {ref reason, ..}) if reason.contains("a Mod now references it")),
+            "the shared cleanup ownership guard must recognize the Mod: {reveal:?}"
+        );
+    }
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Srmi)
+            .await
+            .unwrap(),
+        sibling
+    );
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Zzmi)
+            .await
+            .unwrap(),
+        independent
+    );
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Wwmi)
+            .await
+            .unwrap(),
+        unmoved_child
+    );
+    assert_eq!(
+        core.resolved_library_root_for(GameCode::Gimi)
+            .await
+            .unwrap(),
+        new.join("gimi")
+    );
+    assert!(!root.join("relocated-custom").exists());
+    assert!(!new.join("custom-storage").exists());
+}
+
+#[tokio::test]
+async fn global_relocation_resolves_a_legacy_alias_before_moving() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canonical fixture root");
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.expect("core");
+    let child = make_mod(&core, GameCode::Gimi, "Child", &root.join("fixture")).await;
+    let alias = root.join("alias");
+    gmm_lib::core::junction::create(&alias, &old).expect("alias of old root");
+    let aliased_child = alias.join("gimi").join(&child.id);
+    persist_mod_library_path(&tmp, &child.id, &aliased_child).await;
+
+    let report = core.set_library_root(Some(&new)).await.expect("move");
+    assert_eq!(report.relocated, vec![child.id.clone()]);
+    let rows = core.list_mods(GameCode::Gimi).await.expect("mod row");
+    assert_eq!(rows[0].library_path, new.join("gimi").join(&child.id));
+    assert_eq!(
+        fs::read(rows[0].library_path.join("merged.ini")).unwrap(),
+        b"[TextureOverride]\nhash=1\n"
+    );
+    assert!(!child.library_path.exists());
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
+#[tokio::test]
+async fn global_relocation_refuses_a_path_that_traverses_a_moved_subtree_to_an_external_target() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canonical fixture root");
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let custom = root.join("external");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.expect("core");
+    core.set_library_path_for_game(GameCode::Srmi, Some(&custom))
+        .await
+        .expect("custom override");
+    let child = make_mod(&core, GameCode::Gimi, "Child", &root.join("fixture-a")).await;
+    let external = make_mod(&core, GameCode::Srmi, "External", &root.join("fixture-b")).await;
+    let alias = old.join("gimi").join("external-alias");
+    gmm_lib::core::junction::create(&alias, &custom).expect("outward alias");
+    let aliased_mod = alias.join(&external.id);
+    persist_mod_library_path(&tmp, &external.id, &aliased_mod).await;
+
+    let error = core
+        .set_library_root(Some(&new))
+        .await
+        .expect_err("ambiguous path must refuse");
+    assert!(
+        matches!(error, Error::Io { ref path, ref source } if path == &aliased_mod && source.kind() == std::io::ErrorKind::InvalidInput),
+        "{error}"
+    );
+    assert_eq!(core.resolved_library_root().await.unwrap(), old);
+    assert_eq!(
+        core.list_mods(GameCode::Srmi).await.unwrap()[0].library_path,
+        aliased_mod
+    );
+    assert!(child.library_path.join("merged.ini").is_file());
+    assert_eq!(
+        fs::read(external.library_path.join("merged.ini")).unwrap(),
+        b"[TextureOverride]\nhash=1\n"
+    );
+    assert!(!new.exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn global_relocation_rebases_a_case_and_drive_alias_on_windows() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canonical fixture root");
+    let old = root.join("library");
+    let new = root.join("relocated");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let core = Core::new(old.clone(), &db_url).await.expect("core");
+    let child = make_mod(&core, GameCode::Gimi, "Child", &root.join("fixture")).await;
+    let mut spelling: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let colon = spelling
+        .iter()
+        .position(|&ch| ch == b':' as u16)
+        .expect("drive path");
+    let drive = &mut spelling[colon - 1];
+    *drive = if (b'A' as u16..=b'Z' as u16).contains(drive) {
+        *drive + 32
+    } else {
+        *drive - 32
+    };
+    let alias = std::path::PathBuf::from(std::ffi::OsString::from_wide(&spelling))
+        .join("LIBRARY")
+        .join("GIMI")
+        .join(&child.id);
+    assert!(alias.is_dir(), "ordinary NTFS aliases must resolve");
+    persist_mod_library_path(&tmp, &child.id, &alias).await;
+    let report = core.set_library_root(Some(&new)).await.expect("move");
+    assert_eq!(report.relocated, vec![child.id.clone()]);
+    let rows = core.list_mods(GameCode::Gimi).await.expect("mod row");
+    assert_eq!(rows[0].library_path, new.join("gimi").join(&child.id));
+    assert_eq!(
+        fs::read(rows[0].library_path.join("merged.ini")).unwrap(),
+        b"[TextureOverride]\nhash=1\n"
+    );
+    assert!(core
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
+}
+
 /// Relocation withdraws every enabled deployment before moving Library bytes.
 /// If that withdrawal fails, continuing would leave the game loading through a
 /// deployment entry whose target is about to move.
