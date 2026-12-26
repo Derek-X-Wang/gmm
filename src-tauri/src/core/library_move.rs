@@ -16,7 +16,6 @@ use super::filesystem::{library_path_within, symlink_metadata_if_exists};
 use super::library_audit::is_link_or_reparse_point;
 use super::library_identity::{DirectoryIdentity, IdentifiedDirectory};
 use super::library_mutation::{LibraryMutation, LibraryMutationFence};
-use super::library_ownership::LibraryOwnershipSnapshot;
 use super::{
     crash_points, junction, settings, volume, Core, Error, GameCode, JunctionRestoreFailure,
     MoveReport, Result,
@@ -766,37 +765,6 @@ impl MoveJournal {
                         "an unaffected Mod owns part of the planned move",
                     ));
                 }
-            }
-        }
-        let mut ownership = None;
-        for change in &journal.changes {
-            if entry_metadata(&change.old)?.is_some() || entry_metadata(&change.new)?.is_none() {
-                continue;
-            }
-            if !ordinary(&change.new)?.is_dir()
-                || change.new.file_name() != Some(std::ffi::OsStr::new(&change.id))
-                || Ulid::from_string(&change.id).is_err()
-            {
-                return Err(uncertain(
-                    &change.new,
-                    "the manually relocated Mod does not have its recorded directory name",
-                ));
-            }
-            let directory =
-                IdentifiedDirectory::open(&change.new).map_err(|e| io_error(&change.new, e))?;
-            if ownership.is_none() {
-                ownership = Some(LibraryOwnershipSnapshot::load(&mut fence.transaction).await?);
-            }
-            if ownership
-                .as_ref()
-                .expect("loaded ownership")
-                .owner_of(directory.identity())
-                .is_some()
-            {
-                return Err(uncertain(
-                    &change.new,
-                    "the manually relocated destination already has a Library owner",
-                ));
             }
         }
         for (source, destination, source_identity, expected, alias) in planned {
