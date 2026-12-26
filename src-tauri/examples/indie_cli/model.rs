@@ -6,7 +6,7 @@ use super::Result;
 use gmm_lib::core::{instance_lock, zip_import};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use ulid::Ulid;
@@ -14,7 +14,7 @@ use ulid::Ulid;
 const STATE: &str = "indie-state-v1.json";
 const GENERATED: &str = "indie-generated-save-v1.json";
 const GAME: &str = "game";
-const FIXTURE: &str = "fixture.bin";
+const FIXTURE: &str = "fixture.json";
 const SLOT: &str = "slot.dat";
 const ACTIVE: &str = "fixture.lock";
 const RECEIPT: &str = "receipt.json";
@@ -198,10 +198,7 @@ impl Store {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         zip.start_file(FIXTURE, options)?;
-        let count = std::io::copy(&mut File::open(EXE)?.take(ZIP_LIMIT + 1), &mut zip)?;
-        if count > ZIP_LIMIT {
-            return Err("source-built fixture exceeds experiment limit".into());
-        }
+        zip.write_all(&trusted_descriptor()?)?;
         zip.start_file("fixture.txt", options)?;
         zip.write_all(NOTE)?;
         zip.finish()?.sync_all()?;
@@ -284,7 +281,7 @@ impl Store {
         let content = stage.create(Path::new("content"))?;
         zip_import::extract(&archive_path, &content.path(), opts)?;
         let fixture = Fingerprint::of(&content, FIXTURE, ZIP_LIMIT)?;
-        if fixture.sha256 != trusted_digest()?
+        if disk::read(content.file(FIXTURE)?, SAVE_LIMIT)? != trusted_descriptor()?
             || disk::read(content.file("fixture.txt")?, SAVE_LIMIT)? != NOTE
         {
             return Err("ZIP does not match this source-built fixture".into());
@@ -318,8 +315,8 @@ impl Store {
             return Err("game ownership changed".into());
         }
         game.fixture.matches(&content, FIXTURE, ZIP_LIMIT)?;
-        if game.fixture.sha256 != trusted_digest()? {
-            return Err("fixture differs from the running source build".into());
+        if disk::read(content.file(FIXTURE)?, SAVE_LIMIT)? != trusted_descriptor()? {
+            return Err("fixture descriptor differs from the running source build".into());
         }
         Ok(game)
     }
@@ -327,7 +324,7 @@ impl Store {
     pub fn select(&self) -> Result<()> {
         let game = self.game()?;
         self.record(&self.root, SELECTION, &game)?;
-        println!("selected fixture.bin");
+        println!("selected fixture.json");
         Ok(())
     }
 
@@ -575,8 +572,18 @@ impl Store {
     }
 }
 
-fn trusted_digest() -> Result<String> {
-    disk::hash(File::open(EXE)?, ZIP_LIMIT)
+fn trusted_descriptor() -> Result<Vec<u8>> {
+    // The source build can be very large with debug information. Hash it
+    // directly, bounded by GMM's existing ZIP byte cap, and put only the
+    // generated descriptor in the archive. Never write executable bytes.
+    let image_sha256 = disk::hash(
+        File::open(EXE)?,
+        zip_import::ImportZipOptions::default().max_uncompressed_bytes,
+    )?;
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "kind": "gmm-synthetic-fixture-v1",
+        "image_sha256": image_sha256,
+    }))?)
 }
 
 fn read_slot(dir: &Dir) -> Result<(Fingerprint, Vec<u8>)> {

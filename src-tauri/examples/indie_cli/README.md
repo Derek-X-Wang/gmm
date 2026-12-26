@@ -20,8 +20,8 @@ scratch=$(mktemp -d)
 "$cli" --data-dir "$scratch/state" init
 "$cli" --data-dir "$scratch/state" generate-zip "$scratch/generated.zip"
 "$cli" --data-dir "$scratch/state" add "$scratch/generated.zip"
-"$cli" --data-dir "$scratch/state" select fixture.bin
-"$cli" --data-dir "$scratch/state" launch fixture.bin
+"$cli" --data-dir "$scratch/state" select fixture.json
+"$cli" --data-dir "$scratch/state" launch fixture.json
 "$cli" --data-dir "$scratch/state" generate-save "$scratch/save"
 "$cli" --data-dir "$scratch/state" set-save-dir "$scratch/save"
 generation=$("$cli" --data-dir "$scratch/state" backup slot.dat)
@@ -32,11 +32,13 @@ cmp "$scratch/save/slot.dat" "$scratch/state/$generation/slot.dat"
 
 Each invocation opens the isolated state afresh. The source-built CLI contains
 a fixed fixture mode which prints two messages and exits. The generated ZIP
-contains a data copy of that build and a text marker. Add uses GMM's ZIP
-planner/extractor with a smaller 256 MiB / four-entry budget; the input ZIP
-itself is also bounded. Select records the extracted fixture identity and
-SHA-256, which launch rechecks against the running kernel-pinned executable.
-Launch invokes only that running image in fixture mode, directly with a
+contains a small descriptor with the SHA-256 of that build and a text marker.
+It contains no executable. Add uses GMM's ZIP planner/extractor with a smaller
+1 MiB / four-entry budget; the input ZIP itself is also bounded. The trusted
+running image is hashed directly, with GMM's existing 2 GiB byte cap. Select
+records the extracted descriptor identity and SHA-256. Launch rechecks the
+descriptor and its embedded image digest against the running kernel-pinned
+executable. Launch invokes only that running image in fixture mode, directly with a
 cleared environment and fixed arguments. The instance lock plus an inherited
 fixture flock fences commands until the child exits, including if its
 launcher is killed.

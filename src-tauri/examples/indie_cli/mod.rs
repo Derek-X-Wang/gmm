@@ -31,8 +31,8 @@ pub fn run() -> Result<()> {
         [cmd, path] if cmd == "generate-zip" => store.generate_zip(Path::new(path)),
         [cmd, path] if cmd == "generate-save" => store.generate_save(Path::new(path)),
         [cmd, path] if cmd == "add" => store.add(Path::new(path)),
-        [cmd, fixture] if cmd == "select" && fixture == "fixture.bin" => store.select(),
-        [cmd, fixture] if cmd == "launch" && fixture == "fixture.bin" => store.launch(),
+        [cmd, fixture] if cmd == "select" && fixture == "fixture.json" => store.select(),
+        [cmd, fixture] if cmd == "launch" && fixture == "fixture.json" => store.launch(),
         [cmd, path] if cmd == "set-save-dir" => store.set_save_dir(Path::new(path)),
         [cmd, file] if cmd == "backup" && file == "slot.dat" => store.backup(),
         [cmd, generation, confirm] if cmd == "restore" && confirm == "--confirm" => {
@@ -45,7 +45,7 @@ pub fn run() -> Result<()> {
 fn usage() -> Box<dyn std::error::Error> {
     "usage: --data-dir ABSENT_OR_OWNED_ABSOLUTE_DIR \
      init | generate-zip ABSOLUTE_PATH | generate-save ABSENT_ABSOLUTE_DIR | \
-     add ABSOLUTE_ZIP | select fixture.bin | launch fixture.bin | \
+     add ABSOLUTE_ZIP | select fixture.json | launch fixture.json | \
      set-save-dir ABSOLUTE_DIR | backup slot.dat | restore BACKUP_ID --confirm"
         .into()
 }

@@ -81,26 +81,34 @@ fn fresh_process_fixture_launch_and_lock_survive_launcher_death() {
     let f = Fixture::new();
     let zip = f.root.join("generated.zip");
     f.ok(&["generate-zip", path(&zip)]);
+    // The debug executable is deliberately never copied into the archive.
+    assert!(fs::metadata(&zip).unwrap().len() < 1024 * 1024);
+    let archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(archive
+        .file_names()
+        .all(|name| name == "fixture.json" || name == "fixture.txt"));
+    drop(archive);
     assert_eq!(f.ok(&["add", path(&zip)]), "added verified synthetic ZIP");
-    f.refuse(&["launch", "fixture.bin"]);
+    f.refuse(&["launch", "fixture.json"]);
     f.refuse(&["select", "arbitrary.exe"]);
-    f.ok(&["select", "fixture.bin"]);
+    f.ok(&["select", "fixture.json"]);
 
     // The exact same bytes at another inode must not pass selection.
-    let fixture = f.data.join("game/content/fixture.bin");
+    let fixture = f.data.join("game/content/fixture.json");
     let retained = f.root.join("retained-fixture");
     fs::rename(&fixture, &retained).unwrap();
     fs::copy(&retained, &fixture).unwrap();
-    f.refuse(&["launch", "fixture.bin"]);
+    f.refuse(&["launch", "fixture.json"]);
     fs::remove_file(&fixture).unwrap();
     symlink(&retained, &fixture).unwrap();
-    f.refuse(&["launch", "fixture.bin"]);
+    f.refuse(&["launch", "fixture.json"]);
     fs::remove_file(&fixture).unwrap();
     fs::rename(&retained, &fixture).unwrap();
 
     f.setup_save();
     let mut child = f
-        .cmd(&["launch", "fixture.bin"])
+        .cmd(&["launch", "fixture.json"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -121,7 +129,7 @@ fn fresh_process_fixture_launch_and_lock_survive_launcher_death() {
     assert!(remainder.contains("synthetic fixture finished"));
     assert!(f.backup().starts_with("backup-"));
     assert!(f
-        .ok(&["launch", "fixture.bin"])
+        .ok(&["launch", "fixture.json"])
         .contains("fixture finished"));
 }
 
@@ -200,7 +208,7 @@ fn unsafe_zip_and_external_ownership_refused() {
         let mut zip = zip::ZipWriter::new(File::create(&path_zip).unwrap());
         let options = zip::write::SimpleFileOptions::default();
         if link {
-            zip.add_symlink("fixture.bin", path(&outside), options)
+            zip.add_symlink("fixture.json", path(&outside), options)
                 .unwrap();
         } else {
             zip.start_file("../outside", options).unwrap();
@@ -215,7 +223,7 @@ fn unsafe_zip_and_external_ownership_refused() {
     let wrong_zip = f.root.join("wrong-fixture.zip");
     let mut zip = zip::ZipWriter::new(File::create(&wrong_zip).unwrap());
     let options = zip::write::SimpleFileOptions::default();
-    zip.start_file("fixture.bin", options).unwrap();
+    zip.start_file("fixture.json", options).unwrap();
     zip.write_all(b"untrusted synthetic payload").unwrap();
     zip.start_file("fixture.txt", options).unwrap();
     zip.write_all(b"GMM synthetic indie fixture v1\n").unwrap();

@@ -13,7 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub const SAVE_LIMIT: u64 = 64 * 1024;
-pub const ZIP_LIMIT: u64 = 256 * 1024 * 1024;
+pub const ZIP_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
