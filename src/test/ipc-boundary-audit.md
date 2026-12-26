@@ -127,7 +127,7 @@ is listed under the findings below; those are defects for #483, not fixed here.
 
 | Rule | Site | Presence-keyed reads | Reason |
 | --- | --- | --- | --- |
-| 3 | App / MainApp::mods | data | Pairs update rows with Mod names in the Mod updates panel only. The Mod list beside it owns the Library reading and renders its failure, so the empty fallback drops update rows rather than claiming an empty Library. |
+| 3 | App / MainApp::mods | data | Pairs update rows with Mod names in the Mod updates panel. Current setup reads the same observer through readEvidence; the empty fallback for the updates panel drops update rows rather than claiming an empty Library. |
 | 3 | App / MainApp::installPaths | <forwarded> | The tab strip reads this collection through readEvidence. The one element forwarded to GameStatusStrip is the saved install path, a stored setting only the user changes, and the strip labels it "Last saved Game path" whenever that read failed or is in flight. |
 | 3 | App / useSessionPresentation::session | data, isSuccess | The running banner appears only for a Session a read established, and the Mod lock it explains is enforced in the Core. A Session that ended while the refresh was paused leaves the banner withholding editing rather than permitting it. |
 | 3 | App / useLaunchGame::guidance | data | Disabled until a launch fails with an AV-pattern error, then refetched. Absent guidance falls back to the plain failure notice, so this read decides how much help text is shown and claims nothing about the Game. |
@@ -150,7 +150,6 @@ is listed under the findings below; those are defects for #483, not fixed here.
 | 3 | ModDetailPanel / ModScreenshotFigure::screenshot | data, isPending | Every state is a statement about the image and never about the Mod. "No screenshot available" always carries its reason, and with no value that reason is "GMM could not ask for the screenshot.", so an unread image never reads as a Mod without one. |
 | 3 | ModDetailPanel::remembered | data, error | A remembered panel width is a preference with a 320px default. An unread width opens the panel at that default and renders the read failure, and neither states anything about the Mod. |
 | 3 | ModDetailPanel::updates | data, error | The only value taken from the list is the row's upstreamVersion, shown under the label "Last seen upstream", which is a past reading by construction. The failed read renders under the same guard that enables the query. |
-| 3 | ModList::conflicts | data, error | Conflicts are advisory in v1, and the failure notice says in so many words that this is not a "no conflicts" result. The per-Mod counts and the unscanned badge come from the backend's own omitted entries. A paused read still shows zero conflicts unmarked; closing that is a migration step. |
 | 3 | OnboardingWizard / WelcomeStep::guidance | data, error, isError | The AV guidance block is extra reading shown only when it was read, with the failure rendered instead when it was not. The step's own acknowledgement does not depend on it. |
 | 3 | OnboardingWizard / DetectStep::detect | data, error, isError, isFetching, isLoading | Detection has its own loading and error screens and a Re-scan control. A detected path is only ever a suggestion the user accepts, browses past or skips before anything is written. |
 | 3 | OnboardingWizard / LibraryStep::paths | data, error, isError | The same stored Library paths as the Settings editor, with the same unavailable placeholder and failure notice. The step writes the root the user picks rather than deriving anything from the read. |
@@ -165,7 +164,7 @@ is listed under the findings below; those are defects for #483, not fixed here.
 
 ### What rule 3 found
 
-45 readings in 17 production files produce a value. Ten are routed entirely
+45 readings in 17 production files produce a value. Eleven are routed entirely
 through `readEvidence` and carry no row: `App::onboarding`,
 `App / GameRegistryGate::games`, `App / StartupReconcileNotice::status`,
 `LoaderVersionNote::loader`, the three `src/ModList.tsx` readings `ModList::mods`,
@@ -173,9 +172,9 @@ through `readEvidence` and carry no row: `App::onboarding`,
 `App / useSessionPresentation::interruptedLaunches` and
 `App / ModUpdatesPanel::global` since #490, and
 `GameRecoveryNotice::recovery` since #491. `src/App.tsx` is mixed, as #475 left it;
-`ModList` is mixed too, with `ModList::conflicts` still presence-keyed; and
+`ModList` now renders Conflict evidence through readEvidence alongside the Library reading; and
 `SessionCheckNotice` and `SettingsDestination` each consume one reading through
-`readEvidence` while still forwarding or presence-keying another. The remaining 35
+`readEvidence` while still forwarding or presence-keying another. The remaining 34
 are inventoried above. A `useQuery` whose result is discarded is not a reading and is
 outside the rule; `src/App.tsx` has one, kept mounted only to observe the session.
 
@@ -189,8 +188,8 @@ weekly-check preference; and in #491 the main screen's Model Importer recovery
 summary, which rendered nothing for a read it never completed and rendered an old
 report as a current one whenever a refresh paused rather than failed.
 
-Three rows name a residual gap narrower than a defect: `App / ModUpdatesPanel::rows`,
-`ModList::conflicts` and `SessionCheckNotice / useSessionCheck::session` all handle a
+Two rows name a residual gap narrower than a defect: `App / ModUpdatesPanel::rows` and
+`SessionCheckNotice / useSessionCheck::session` both handle a
 failed refresh and are blind only to a paused one.
 
 ### Rule 3 limits

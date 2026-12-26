@@ -237,6 +237,9 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
     queryKey: ["conflicts", game],
     queryFn: () => detectConflicts(game),
   });
+  const conflictEvidence = readEvidence(conflicts);
+  const conflictReport = evidenceValue(conflictEvidence);
+  const conflictUnverified = conflictEvidence.kind === "stale" || conflictEvidence.kind === "unavailable";
   const check = useSessionCheck();
   const { session } = check;
   const sessionBlocked = !session.isSuccess || !!session.data;
@@ -332,15 +335,15 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
           {confirmedEmpty
             ? `Add Mods for ${displayName}`
             : modsEvidence.kind === "fresh" ? `Mods (${modsEvidence.value.length})` : "Mods"}
-          {conflicts.data && conflicts.data.omitted.length > 0 ? (
+          {conflictReport && conflictReport.omitted.length > 0 ? (
             <span className="conflict-badge">
-              {conflicts.data.conflicts.length > 0
-                ? <> · {conflicts.data.conflicts.length} conflict{conflicts.data.conflicts.length === 1 ? "" : "s"}</>
+              {conflictReport.conflicts.length > 0
+                ? <> · {conflictReport.conflicts.length} conflict{conflictReport.conflicts.length === 1 ? "" : "s"}</>
                 : " · no conflicts found yet"}
-              {" · "}{conflicts.data.omitted.length} Mod{conflicts.data.omitted.length === 1 ? "" : "s"} unscanned
+              {" · "}{conflictReport.omitted.length} Mod{conflictReport.omitted.length === 1 ? "" : "s"} unscanned
             </span>
-          ) : conflicts.data && conflicts.data.conflicts.length > 0 ? (
-            <span className="conflict-badge"> · {conflicts.data.conflicts.length} conflict{conflicts.data.conflicts.length === 1 ? "" : "s"}</span>
+          ) : conflictReport && conflictReport.conflicts.length > 0 ? (
+            <span className="conflict-badge"> · {conflictReport.conflicts.length} conflict{conflictReport.conflicts.length === 1 ? "" : "s"}</span>
           ) : null}
         </h2>
         {confirmedEmpty ? <p className="muted">Your Library has no Mods for {displayName}. Choose how to add your first Mod.</p> : null}
@@ -368,11 +371,36 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       {modsEvidence.kind === "pending" ? <p>Loading…</p> : null}
       <LibraryReadNotice evidence={modsEvidence} />
       <CommandErrorNotice
-        error={conflicts.error}
+        error={conflictUnverified && "error" in conflictEvidence ? conflictEvidence.error : undefined}
         heading="GMM could not check this game's Mod conflicts."
         detail="Conflict information is unavailable; this is not a “no conflicts” result."
       />
 
+      {conflictEvidence.kind === "stale" && <p className="small">Previous Conflict reading. Current impact unknown; retry the Conflict check. {evidenceDetail(conflictEvidence)}</p>}
+      {conflictReport && (conflictReport.conflicts.length > 0 || conflictReport.omitted.length > 0) && (
+        <div className="conflict-summary">
+          <p className="small">
+            {conflictReport.conflicts.length > 0
+              ? "Shared resource hashes may cause Mods to override each other. Review the affected Mods and disable one if needed."
+              : "Conflict impact unknown. Review the unscanned Mods and resolve their recovery warnings before play."}
+            {(conflictReport.omitted.length > 0 || conflictUnverified)
+              && " The full Conflict reading is unverified."}
+          </p>
+          <details>
+            <summary>Conflict evidence</summary>
+            <ul>{conflictReport.conflicts.map((conflict) => <li key={conflict.hash}>
+              Hash {conflict.hash}: {conflict.mod_ids.map((id) => renderedMods.find((mod) => mod.id === id)?.name ?? id).join(", ")}
+            </li>)}</ul>
+            {conflictReport.omitted.length > 0 && <ul>{conflictReport.omitted.map((entry) => <li key={entry.mod_id}>
+              {renderedMods.find((mod) => mod.id === entry.mod_id)?.name ?? entry.mod_id}: {entry.cause === "inFlight" ? "enable/disable transition in flight" : "deployment unestablished"}
+            </li>)}</ul>}
+          </details>
+        </div>
+      )}
+      {conflictEvidence.kind === "unavailable" && (
+        <p className="small">Conflict impact unknown. Retry the Conflict check before deciding whether to play. {evidenceDetail(conflictEvidence)}</p>
+      )}
+      {conflictUnverified && <button type="button" onClick={() => void conflicts.refetch()}>Retry Conflict check</button>}
       <SessionCheckNotice check={check} />
       <div className="mod-workspace">
       <div className="mod-workspace__list">
@@ -425,11 +453,12 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
               ) : null}
               <ConflictBadge
                 modId={m.id}
-                conflicts={conflicts.data?.conflicts ?? []}
-                count={conflicts.data?.per_mod_count[m.id] ?? 0}
-                omitted={conflicts.data?.omitted.find((entry) => entry.mod_id === m.id)?.cause}
-                incomplete={(conflicts.data?.omitted.length ?? 0) > 0}
-                inFlightOnly={hasOnlyInFlightOmissions(conflicts.data?.omitted ?? [])}
+                conflicts={conflictReport?.conflicts ?? []}
+                count={conflictReport?.per_mod_count[m.id] ?? 0}
+                omitted={conflictReport?.omitted.find((entry) => entry.mod_id === m.id)?.cause}
+                incomplete={(conflictReport?.omitted.length ?? 0) > 0 || conflictUnverified}
+                inFlightOnly={hasOnlyInFlightOmissions(conflictReport?.omitted ?? [])}
+                stale={conflictEvidence.kind === "stale"}
               />
               <VariantSelector
                 modId={m.id}
@@ -646,6 +675,7 @@ function ConflictBadge({
   omitted,
   incomplete,
   inFlightOnly,
+  stale,
 }: {
   modId: string;
   conflicts: Conflict[];
@@ -653,6 +683,7 @@ function ConflictBadge({
   omitted: "inFlight" | "unestablished" | undefined;
   incomplete: boolean;
   inFlightOnly: boolean;
+  stale: boolean;
 }) {
   const [open, setOpen] = useState(false);
   if (omitted === "inFlight") return <span className="muted small">Conflicts unscanned — enable/disable transition in flight</span>;
@@ -663,8 +694,9 @@ function ConflictBadge({
     <span className="conflict-inline">
       <button
         className="conflict-pill"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title={incomplete ? (inFlightOnly
+        title={stale ? "Previous Conflict reading; current impact unknown." : incomplete ? (inFlightOnly
           ? "A Mod with an enable/disable transition in flight was not scanned; the full result is unverified."
           : "A Mod needing recovery was not scanned; the full result is unverified.") : "Click for details"}
       >

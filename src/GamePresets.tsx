@@ -130,11 +130,20 @@ export function GamePresets({ game }: { game: GameCode }) {
         {result.name}: {result.status} — {result.reason}
       </li>)}</ul>
       {applyState.report?.conflictError && <p role="alert">Conflicts unverified: {applyState.report.conflictError}</p>}
+      {applyState.report?.conflictError && !applyState.report.conflicts && <p>Conflict impact unknown. Review any recovery warnings and check again before play.</p>}
       {applyState.report?.conflicts && <div>
-        <p>{applyState.report.conflicts.conflicts.length} {applyState.report.conflictError ? "known Conflicts; the full reading is unverified." : "Conflicts found after applying the preset."}</p>
-        <ul>{applyState.report.conflicts.conflicts.map((conflict) => <li key={conflict.hash}>
-          Hash {conflict.hash}: {conflict.mod_ids.map((id) => applyState.results.find((result) => result.modId === id)?.name ?? id).join(", ")}
-        </li>)}</ul>
+        <p>{applyState.report.conflicts.conflicts.length} {applyState.report.conflictError || applyState.report.conflicts.omitted.length > 0 ? "known Conflicts; the full reading is unverified." : "Conflicts found after applying the preset."}</p>
+        {applyState.report.conflicts.conflicts.length > 0 && <p>Shared resource hashes may cause Mods to override each other. Review the affected Mods and disable one if needed.</p>}
+        {(applyState.report.conflictError || applyState.report.conflicts.omitted.length > 0) && <p>Full Conflict impact unknown. Review any recovery warnings and check again before play.</p>}
+        {(applyState.report.conflicts.conflicts.length > 0 || applyState.report.conflicts.omitted.length > 0) && <details>
+          <summary>Conflict evidence after applying</summary>
+          <ul>{applyState.report.conflicts.conflicts.map((conflict) => <li key={conflict.hash}>
+            Hash {conflict.hash}: {conflict.mod_ids.map((id) => applyState.results.find((result) => result.modId === id)?.name ?? id).join(", ")}
+          </li>)}</ul>
+          {applyState.report.conflicts.omitted.length > 0 && <ul>{applyState.report.conflicts.omitted.map((entry) => <li key={entry.mod_id}>
+            {applyState.results.find((result) => result.modId === entry.mod_id)?.name ?? entry.mod_id}: {entry.cause === "inFlight" ? "enable/disable transition in flight" : "deployment unestablished"}
+          </li>)}</ul>}
+        </details>}
       </div>}
     </div>}
   </section>;

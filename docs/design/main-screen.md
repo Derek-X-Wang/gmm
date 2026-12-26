@@ -6,8 +6,7 @@ This specification covers the specification half of #285. It records the
 accepted information architecture and both human decisions on the attention
 indicator and status strip. It also records the application-shell decisions of
 #326: a native menu, Settings as a modal dialog, and a bottom status bar.
-Implementation ticket granularity and slicing need a separate human decision
-and are outside this specification.
+On 2026-12-25 the maintainer chose the Windows desktop Gacha **B — Setup first** layout. The main-screen hierarchy below supersedes the earlier horizontal tabs and prohibition on permanent navigation for this Gacha slice.
 
 The binding sources are:
 
@@ -20,8 +19,8 @@ The binding sources are:
   and [round-2 candidate B resolution](https://github.com/Derek-X-Wang/gmm/issues/284#issuecomment-6104674157):
   **Independent list**, full-screen Settings, separate GMM page, all six Games,
   and independent selection. Round 2 supersedes the earlier candidates. The
-  map's two sections become separate pages; its sidebar prohibition applies
-  only to the main screen. These are explicit refinements, not contradictions.
+  map's two sections become separate pages. The subsequent Gacha Setup first
+  decision replaces the main-screen sidebar prohibition.
   #326 later replaced the full-screen presentation with a modal dialog; the
   rest of round 2 stands.
 - [#285 — final brief](https://github.com/Derek-X-Wang/gmm/issues/285#issuecomment-6104678223):
@@ -294,11 +293,11 @@ An opened inspector with no selected Mod states that explicitly. Its read-only
 detail uses the Library-audit definition-list convention. No row controls move
 or acquire copies here; those moves belong to #418.
 
-The no-sidebar/no-dock rule in #282 and #283 prohibits **permanent navigation
-chrome**, not this temporary inspector. Its requested width is remembered in
+The Gacha Setup first decision allows permanent Library and Game navigation.
+The Mod inspector remains selection-driven and dismissible. Its requested width is remembered in
 `settings` under `mods.panelWidthCssPx`, in CSS pixels, independently of native
-window geometry. The list keeps a 400 CSS-pixel minimum for names and quick
-actions; the inspector yields first and can be closed when space is tight.
+window geometry. The list keeps room for names and quick actions; within the narrower Game
+context the inspector can wrap below the list, and can be closed when space is tight.
 #414 check 8 will validate usable list width at the 900x600 window minimum;
 any need for an overlay is a follow-up. Do not reopen the Settings presentation
 to reclaim this panel.
@@ -320,8 +319,8 @@ decision. Resolved items are retained here as **DECIDED**.
 | Menu keyboard accelerators and Alt mnemonics on Windows — **KNOWN LIMITATION, not an oversight** | Neither works reliably: WebView2 receives the key press before the host window does, so the menu never sees it ([tauri-apps/wry#451](https://github.com/tauri-apps/wry/issues/451), open; [tauri-apps/tauri#4085](https://github.com/tauri-apps/tauri/issues/4085)). Clicking works. The labels keep `&` mnemonics so Windows underlines a letter if a future runtime delivers the key, no accelerator is declared, and no JavaScript keyboard workaround exists — a declared shortcut would label behaviour that does not happen. Do not reopen this as a bug against the menu; it is upstream. | #351 |
 | Dialog size and behavior in a small window — **DECIDED** | The dialog is bounded by the window, not given a fixed size: at most 1120px wide and as tall as the window allows, inset 2rem from every edge, which is 836x536 at the 900x600 minimum (#351) and settles at the 1120px content width from 1100x760 up. The panel scrolls inside itself, so a long Settings page never pushes it past the window edge. It is **not resizable**: a resize handle would add window-management state that #326 left undecided, and there is nothing for it to reveal — the dialog shows one page at a time and its two-column layout already reflows at 600px. | #353 |
 | Status bar presentation of long content — **DECIDED** | For missing required Game entries, the bar shows a warning sign and **Missing Game entries**, without the missing paths. The requirement to carry the list in the bar is withdrawn. No fact disappears without a route to it: the bar's Settings link opens that Game's page, where the missing paths remain visible. | #348 |
-| Windows 11 look: fill the window and adopt the published proportions — **DECIDED** | The window no longer centres a column. `.app` and `.onboarding` fill it and align left on a 1.5rem inline gutter, the status bar's inline padding is that same gutter instead of a gutter computed from a page width, and the line-length cap moved onto paragraph text (Microsoft caps the line, not the page). The control vocabulary moved onto Microsoft's published metrics: three corner radii (8px containers, 4px in-page elements, 2px under 32px), the Windows 11 type ramp with nothing below 12px, Segoe UI Variable named ahead of Segoe UI with nothing bundled, and a neutral 32px button with a 1px contour so the accent fill belongs to Launch alone. Nothing the application says or does changed. **A Fluent component library is rejected**: it covers the control vocabulary only, at the cost of every surface and of handing the dialog's three mutation-proved guarantees to a third party's focus manager, and its own `fontFamilyBase` is `'Segoe UI'`, so it does not even deliver the font. **Mica and Acrylic are deferred, not rejected**: they decorate a layout rather than fix one and need a transparent window, which fights the native decorations #326 gained. Reconsidered only after Windows screenshots of this result. No permanent navigation pane: the no-sidebar rule stands; the selection-driven inspector in #327 is the explicit exception below. Specified in `docs/research/windows-native-look.md` §6.2, bounded by §6.3. | #365, #366, #367 |
-| Mod inspector and the main-screen no-sidebar rule — **DECIDED** | The no-sidebar/no-dock rule prohibits permanent navigation chrome. #327 adds a dismissible, selection-driven inspector beside the live Mod list, with no navigation and no space occupied by default. See [The docked panel goes to the selected Mod](#the-docked-panel-goes-to-the-selected-mod). | #327, reconciles #282 and #283 |
+| Windows 11 look: fill the window and adopt the published proportions — **DECIDED** | The window no longer centres a column. `.app` and `.onboarding` fill it and align left on a 1.5rem inline gutter, the status bar's inline padding is that same gutter instead of a gutter computed from a page width, and the line-length cap moved onto paragraph text (Microsoft caps the line, not the page). The control vocabulary moved onto Microsoft's published metrics: three corner radii (8px containers, 4px in-page elements, 2px under 32px), the Windows 11 type ramp with nothing below 12px, Segoe UI Variable named ahead of Segoe UI with nothing bundled, and a neutral 32px button with a 1px contour so the accent fill belongs to Launch alone. Nothing the application says or does changed. **A Fluent component library is rejected**: it covers the control vocabulary only, at the cost of every surface and of handing the dialog's three mutation-proved guarantees to a third party's focus manager, and its own `fontFamilyBase` is `'Segoe UI'`, so it does not even deliver the font. **Mica and Acrylic are deferred, not rejected**: they decorate a layout rather than fix one and need a transparent window, which fights the native decorations #326 gained. Reconsidered only after Windows screenshots of this result. The 2026-12-25 Gacha Setup first decision replaces the no-sidebar rule with stable Library and Game panes; the selection-driven inspector in #327 stays within the Game context. Specified in `docs/research/windows-native-look.md` §6.2, bounded by §6.3. | #365, #366, #367 |
+| Mod inspector — **DECIDED** | #327 adds a dismissible, selection-driven inspector within the live Mod workspace, with no navigation and no space occupied by default. The Setup first shell preserves this behavior. See [The docked panel goes to the selected Mod](#the-docked-panel-goes-to-the-selected-mod). | #327, reconciles #282 and #283 |
 | An available GMM update in the window — **DECIDED** | An available update is a **reading in the bottom status bar**, after the Game and Model Importer facts, routing to the **GMM updates** group on the Settings GMM page. The fixed-position startup notice is removed, not relocated: it covered the bar's Settings link, drew undimmed over the modal Settings dialog, and stayed mouse-clickable while the screen behind the dialog was inert although the dialog's focus cycle made it keyboard-unreachable. The bar reads an offer, a download in flight, an installed build awaiting restart, a failed check and a failed installation, and says nothing when idle, checking, current, or after a decline. It is **not a second notification system and not a new consent surface**: Install update, Skip this build and Restart to apply stay in Settings behind their own explicit click, and declining, remembering a decline and re-offering are unchanged (#346, ADR 0004). The reading adds a row, so the bar's `max-height` and its own scroll keep it from growing over the page. | #357 |
 
 A visual pass (how the application looks, as opposed to how native it feels)
@@ -329,32 +328,36 @@ is a separate axis and is not part of #326 (#326).
 
 ## Main-screen information architecture
 
-The main screen manages Mods for one Game: browse the Library, enable/disable,
-review Conflicts, and launch (#282). Candidate A gives the Mod list the first
-large content area. There is no permanent main-screen navigation sidebar, session
-dock, or collapsible setup disclosure (#282, #283). The selection-driven Mod
-inspector is the explicit exception described above (#327).
+The main screen manages the current setup, saved presets, Library and Launch
+for one Game. The maintainer's 2026-12-25 Gacha B decision supersedes the
+horizontal Game tabs and Mods-first ordering from #282 and #283. The native
+menu, window identity, Settings dialog and status bar from #326 remain.
 
-Use this hierarchy from candidate A (#283), as revised by #326:
+The window has three columns:
 
-1. Native menu, above the page content and outside the document: File and
-   Help, carrying the global Settings item, **Run setup again**, **Check for
-   updates**, Diagnostics, Exit and About GMM (#326, #351).
-2. Game header: the selected Game name and a prominent primary
-   `Launch <Game name>` action.
-3. Global header line: the compact expandable all-Games attention indicator
-   and Game Session context.
-4. Horizontal tabs for installed Games, with Add game beside the tabs.
-5. Conditional recovery/setup notices, scoped to the affected Game or operation.
-6. Mods: populated Library or the import-led empty state.
-7. `ModUpdatesPanel` for this Game, after the Mod content.
-8. Status bar at the bottom of the window: the selected Game's read-only
-   status, with its Settings link (#326).
+1. Stable Library navigation, with Gacha as the supported category.
+2. A vertical Game selector showing Games with saved paths or unverified path
+   reads, plus Add game for remaining supported Games. Up/Down and Home/End
+   select adjacent or boundary Games. Settings selection stays independent.
+3. The selected Game context. Its header contains the Game name and primary
+   Launch action. Global attention and Game Session context and conditional
+   warnings retain their existing scope. Current setup and Saved presets
+   appear before the Mod list, followed by Mod updates. Preset application
+   remains explicit; selecting a Game or viewing a preset changes no Mods.
+   The current setup reports recorded Mod choices, with uncertainty for
+   recovery or unavailable readings.
 
-Candidate A put a window bar first, with the GMM wordmark and the global
-Settings control, and placed the status strip directly below the tabs (#283).
-#326 removes the window bar and moves the strip's content to the bottom status
-bar. See [Application shell](#application-shell).
+The Game selector and header share the same identity treatment. Use a verified
+title image from known Game metadata or a known local resource location if
+available through a safe image reader, then a verified Game icon, then initials.
+The current registry supplies only the Game code and display name, so this
+slice renders initials. No directory scanning or remote artwork requests.
+
+The fixed bottom status bar follows the selected Game only; delayed reads for
+other Games must never replace its content. Global GMM updates and Game
+Session operation gates retain their scope. Conflict counts describe observed
+shared resource hashes, with impact/action guidance and collapsed evidence.
+An omitted or unavailable scan leaves the full impact unknown.
 
 Conditional notices must not bring the configuration panels back above the Mod
 list (#282). A per-Mod recovery warning stays on that Mod's row. A Game-level
@@ -764,7 +767,7 @@ or using zero stale time is not a substitute for correct invalidation (#285).
 
 The wizard itself is unchanged (#282). After it completes, the main screen
 lands on the applicable installed Game. When that Game's successfully loaded
-Mod list is empty, candidate A's import content occupies the main content area:
+Mod list is empty, the import content occupies its Mod section below setup and presets:
 **Adopt**, **Import ZIP**, **GameBanana**, followed by the ZIP drop zone. Each
 route names the selected Game and uses its existing command and confirmation
 flow (#282, #283). This is not a small toolbar above an empty table.
@@ -812,7 +815,7 @@ These are future implementation checks, not claims that this draft ran the app
 
 | Scenario | Required observation |
 | --- | --- |
-| Three configured Games out of six | Three horizontal main tabs; six selectable Settings rows; no main sidebar. |
+| Three configured Games out of six | Three selectable rows in the Game pane; Gacha in the Library pane; six selectable Settings rows. |
 | Either Settings arrival | Status-bar link opens the dialog on its Game; the menu Settings item opens it on GMM; neither dialog contains Launch or a Mod list (#326). |
 | Switch Game or GMM page inside Settings | Main selection and list position stay unchanged when the dialog closes. |
 | Settings dialog open | The main screen stays behind the dialog and accepts no input; the dialog's only dismiss action is **Close**; no OK, Cancel, or Apply exists (#326). |
@@ -829,4 +832,4 @@ These are future implementation checks, not claims that this draft ran the app
 | Attention true/false/error/refresh | Quiet/loud/unavailable/checking are distinct; only false triggers loud; all-Games findings remain a dated explicit-refresh snapshot. |
 | One quarantined Mod or active session | Existing scoped locks apply; unrelated navigation/settings are usable; `safe_to_proceed` is not a global gate. |
 | Recovery action removes its own row | Stable focus and outcome/error survive disappearance; every affected cached query refreshes on the proper success/settlement boundary. |
-| Narrow window and light/dark appearance | Accepted hierarchy and Settings list remain usable; paths/forms wrap without horizontal overflow, as the reference assets demonstrate. The minimum window size that defines "narrow" is an open shell decision (#326). |
+| Narrow window and light/dark appearance | Accepted hierarchy and Settings list remain usable; paths/forms wrap without horizontal overflow, as the reference assets demonstrate. The 900x600 minimum and 1100x760 default remain (#351). |
