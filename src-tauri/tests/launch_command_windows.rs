@@ -679,3 +679,102 @@ async fn the_watcher_finishes_when_the_live_session_is_cleared_from_under_it() {
     kill_pid(outcome.info.pid);
     assert_no_process_named(EXE);
 }
+
+/// Exercise the real native launch after cancelling a prepared move from the
+/// normal Core entry point. The game is the existing generated victim fixture,
+/// not an installed Game or a user's Library.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_prepared_library_move_releases_native_launch() {
+    const EXE: &str = "Endfield-Win64-Shipping.exe";
+    let _inject_guard = DIRECT_INJECT_LOCK.lock().await;
+    let tmp = TempDir::new().expect("tmp");
+    let install = make_install_dir(tmp.path(), EXE, &long_lived_exe());
+    let core = fresh_core(tmp.path()).await;
+    core.set_game_install_path(
+        GameCode::Efmi,
+        support::seed_game_install(GameCode::Efmi, &install),
+    )
+    .await
+    .unwrap();
+    let fixture = tmp.path().join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    std::fs::write(fixture.join("fixture.ini"), b"generated Mod").unwrap();
+    let installed = core
+        .adopt_folder(GameCode::Efmi, &fixture, "Cancel fixture")
+        .await
+        .unwrap();
+    let mods_dir = install.join("Mods");
+    std::fs::create_dir_all(&mods_dir).unwrap();
+    core.set_enabled(&installed.id, true, &mods_dir)
+        .await
+        .unwrap();
+    let destination = tmp.path().join("destination");
+    let detached = tmp.path().join("detached");
+    let db_url = format!("sqlite://{}/gmm.db?mode=rwc", tmp.path().display());
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_move BEFORE INSERT ON settings WHEN NEW.key = 'library.root' BEGIN SELECT RAISE(ABORT, 'injected relocation failure'); END").execute(&pool).await.unwrap();
+    assert!(core.set_library_root(Some(&destination)).await.is_err());
+    sqlx::query("DROP TRIGGER fail_move")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    std::fs::rename(&destination, &detached).unwrap();
+    drop(core);
+    let core = fresh_core(tmp.path()).await;
+    let pending = core.pending_library_move().await.unwrap().unwrap();
+    assert!(pending.can_cancel);
+    let app = mock_app();
+    let runtime = SessionRuntime::new();
+    let blocked = launch::launch(
+        app.handle(),
+        &core,
+        &runtime,
+        GameCode::Efmi,
+        &fast_options(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        blocked
+            .message
+            .contains("Library move is awaiting recovery"),
+        "{blocked}"
+    );
+    core.cancel_library_move(&pending.token).await.unwrap();
+    assert_eq!(
+        std::fs::read(mods_dir.join("Cancel fixture/fixture.ini")).unwrap(),
+        b"generated Mod"
+    );
+    let outcome = launch::launch(
+        app.handle(),
+        &core,
+        &runtime,
+        GameCode::Efmi,
+        &fast_options(),
+    )
+    .await
+    .expect("cancelled relocation must permit the native synthetic process launch");
+    assert_ne!(outcome.info.pid, 0);
+    assert_eq!(
+        core.session_info().await.unwrap(),
+        Some(outcome.info.clone())
+    );
+    kill_pid(outcome.info.pid);
+    tokio::time::timeout(Duration::from_secs(20), outcome.watcher)
+        .await
+        .expect("watcher deadline")
+        .expect("watcher");
+    assert_pid_gone(EXE, outcome.info.pid);
+    assert_eq!(core.session_info().await.unwrap(), None);
+    assert_eq!(
+        std::fs::read(
+            detached
+                .join("efmi")
+                .join(&installed.id)
+                .join("fixture.ini")
+        )
+        .unwrap(),
+        b"generated Mod"
+    );
+}
