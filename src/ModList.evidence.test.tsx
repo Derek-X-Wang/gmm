@@ -175,6 +175,8 @@ it("marks an update offer as unverified when the update-row refresh is paused", 
 it("says nothing extra about the update status on an established, current read", async () => {
   renderMods();
   expect(await screen.findByRole("button", { name: "Update → 2.0" })).toBeVisible();
+  expect(screen.getByText("Keeps previous version disabled in your Library.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Update → 2.0" })).toHaveAttribute("title", expect.stringContaining("disable the updated Mod and enable the previous version"));
   expect(screen.getByRole("checkbox", { name: "check" })).toBeChecked();
   expect(screen.queryByText(/Update status unknown|update status unverified/i)).not.toBeInTheDocument();
 });

@@ -195,7 +195,7 @@ pub const IMPORT_ZIP_AFTER_FENCE_COMMIT: &str = "import_zip.after_fence_commit";
 pub const REINSTALL_AFTER_WITNESS_COMMIT: &str = "reinstall.after_witness_commit";
 
 /// `reinstall_gamebanana_mod`: the complete old tree has moved into its
-/// intent-backed quarantine, while the complete staged tree has not yet taken
+/// previous-version directory, while the complete staged tree has not yet taken
 /// the live Mod name. The durable swap witness requires startup to restore old.
 pub const REINSTALL_AFTER_OLD_QUARANTINE_MOVE: &str = "reinstall.after_old_quarantine_move";
 
@@ -205,8 +205,8 @@ pub const REINSTALL_AFTER_OLD_QUARANTINE_MOVE: &str = "reinstall.after_old_quara
 pub const REINSTALL_AFTER_REPLACEMENT_MOVE: &str = "reinstall.after_replacement_move";
 
 /// `reinstall_gamebanana_mod`: replacement metadata/Variants and witness
-/// deletion committed atomically. The live replacement wins; startup may
-/// finish purging the old intent-backed quarantine.
+/// deletion committed atomically with the disabled previous-version Mod.
+/// Startup keeps both the live replacement and the previous version.
 pub const REINSTALL_AFTER_METADATA_COMMIT: &str = "reinstall.after_metadata_commit";
 
 /// `retry_reinstall_recovery`: the caller observed preliminary witness state

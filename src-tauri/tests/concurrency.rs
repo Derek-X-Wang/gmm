@@ -971,6 +971,17 @@ async fn assert_reinstall_rolled_back(
         .list_mods(GameCode::Gimi)
         .await
         .expect("list recovered Mod");
+    assert_eq!(
+        listed.len(),
+        1,
+        "{context}: a rolled-back update must not register a previous version"
+    );
+    assert!(recovered
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
     let found = listed
         .iter()
         .find(|candidate| candidate.id == imported.id)
@@ -1026,6 +1037,36 @@ async fn assert_reinstall_committed(env: &TestEnv, imported: &gmm_lib::core::Mod
         .list_mods(GameCode::Gimi)
         .await
         .expect("list committed Mod");
+    assert_eq!(
+        listed.len(),
+        2,
+        "{context}: previous version must be registered at commit"
+    );
+    let previous = listed
+        .iter()
+        .find(|candidate| candidate.id != imported.id)
+        .unwrap();
+    assert!(!previous.enabled);
+    assert_eq!(previous.version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        std::fs::read(previous.library_path.join("Red/merged.ini")).unwrap(),
+        b"[TextureOverrideRed]\nhash=old-red\n"
+    );
+    let previous_variants = recovered.list_variants(&previous.id).await.unwrap();
+    let selected = recovered
+        .active_variant_id(&previous.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(previous_variants
+        .iter()
+        .any(|variant| variant.id == selected && variant.name == "Red"));
+    assert!(recovered
+        .audit_library(GameCode::Gimi)
+        .await
+        .unwrap()
+        .unreferenced
+        .is_empty());
     let found = listed
         .iter()
         .find(|candidate| candidate.id == imported.id)
@@ -1056,7 +1097,7 @@ async fn assert_reinstall_committed(env: &TestEnv, imported: &gmm_lib::core::Mod
                 let name = name.to_string_lossy();
                 !name.starts_with(".gmm-reinstall-") && !name.starts_with(".gmm-delete-")
             }),
-        "{context}: startup must reclaim the committed swap's old quarantine",
+        "{context}: startup must leave no reserved swap state",
     );
 }
 
@@ -2057,13 +2098,13 @@ async fn reinstall_rejects_structurally_impossible_mod_paths_as_corruption() {
     }
 }
 
-/// The first rename has hidden the old tree under the shared durable
-/// quarantine, but the replacement has not taken the live name. A real process
+/// The first rename has moved the old tree to the future previous-version
+/// path, but the replacement has not taken the live name. A real process
 /// death must leave the witness for ordinary startup to restore bytes, row
 /// state, and Junction without choosing between candidates.
 ///
-/// Mutation oracle: deleting the `reinstall_swaps` insert makes startup treat
-/// the old tree as an ordinary delete quarantine; the old-byte assertion fails.
+/// Mutation oracle: deleting the `reinstall_swaps` insert prevents startup
+/// from restoring the old tree; the old-byte assertion fails.
 #[tokio::test]
 async fn reinstall_crash_after_old_quarantine_rolls_back_the_whole_mod() {
     let env = TestEnv::new();
@@ -2181,8 +2222,8 @@ async fn reinstall_crash_after_replacement_move_still_rolls_back_the_whole_mod()
 }
 
 /// Once metadata/Variants and witness deletion commit in one SQLite
-/// transaction, the new tree is authoritative. A crash before old-byte purge
-/// must not roll back; ordinary startup only finishes the verified quarantine.
+/// transaction, the new tree and previous-version Mod are authoritative.
+/// A crash immediately after commit must retain both.
 ///
 /// Mutation oracle: moving witness deletion out of the metadata transaction
 /// leaves it present at this crash point, so startup restores old and the
@@ -2234,6 +2275,64 @@ async fn reinstall_crash_after_metadata_commit_keeps_the_complete_new_mod() {
         .spawn();
     reinstalling.wait_for_crash();
     assert_reinstall_committed(&env, &imported, "crash after metadata commit").await;
+}
+
+/// The previous-version spelling is a normal ULID. An inconsistent witness
+/// must never move an existing Mod's tree into a different Mod's live path.
+#[tokio::test]
+async fn reinstall_recovery_refuses_previous_version_owned_by_another_mod() {
+    let env = TestEnv::new();
+    let core = env.core().await;
+    let affected = env.seed_mod(&core, "Affected").await;
+    let other = env.seed_mod(&core, "Already owned").await;
+    std::fs::write(
+        other.library_path.join("merged.ini"),
+        b"unrelated user bytes",
+    )
+    .unwrap();
+    let root = affected.library_path.parent().unwrap();
+    let held = env._tmp.path().join("held-original");
+    std::fs::rename(&affected.library_path, &held).unwrap();
+    let stage = root.join(format!(".gmm-reinstall-{}", other.id));
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("merged.ini"), b"replacement bytes").unwrap();
+    let pool = sqlx::SqlitePool::connect(&env.db_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO reinstall_swaps (token, mod_id, game_code, library_path, staged_path,
+            quarantine_path, old_identity, staged_identity, created_at)
+         VALUES (?, ?, 'gimi', ?, ?, ?, ?, ?, '2026-12-25T00:00:00Z')",
+    )
+    .bind(&other.id)
+    .bind(&affected.id)
+    .bind(affected.library_path.to_string_lossy().as_ref())
+    .bind(stage.to_string_lossy().as_ref())
+    .bind(other.library_path.to_string_lossy().as_ref())
+    .bind(durable_directory_key(&other.library_path))
+    .bind(durable_directory_key(&stage))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    drop(core);
+    let result = Core::new(env.library.clone(), &env.db_url).await;
+    let failure = match result {
+        Err(error) => error,
+        Ok(_) => panic!("startup trusted a witness claiming another Mod"),
+    };
+    assert!(matches!(
+        failure,
+        gmm_lib::core::Error::ReinstallWitnessCorrupt { .. }
+    ));
+    assert_eq!(
+        std::fs::read(other.library_path.join("merged.ini")).unwrap(),
+        b"unrelated user bytes"
+    );
+    assert_eq!(
+        std::fs::read(stage.join("merged.ini")).unwrap(),
+        b"replacement bytes"
+    );
+    assert!(held.join("merged.ini").is_file());
+    assert!(!affected.library_path.exists());
 }
 
 /// A non-empty destination forces `move_subtree` past rename and through its
@@ -2318,7 +2417,8 @@ async fn copy_based_relocation_waits_for_reinstall_then_startup_settles() {
         .set_library_path_for_game(GameCode::Gimi, Some(&new_root))
         .await
         .expect("retry copy-based relocation after reinstall settles");
-    assert_eq!(report.relocated, vec![imported.id.clone()]);
+    assert_eq!(report.relocated.len(), 2);
+    assert!(report.relocated.contains(&imported.id));
     assert_eq!(
         std::fs::read(new_root.join("forces-copy-fallback")).expect("fallback sentinel"),
         b"keep",
@@ -2331,6 +2431,17 @@ async fn copy_based_relocation_waits_for_reinstall_then_startup_settles() {
         .list_mods(GameCode::Gimi)
         .await
         .expect("list after copy relocation startup");
+    let previous = listed
+        .iter()
+        .find(|candidate| candidate.id != imported.id)
+        .unwrap();
+    assert!(report.relocated.contains(&previous.id));
+    assert_eq!(previous.library_path, new_root.join(&previous.id));
+    assert_eq!(
+        std::fs::read(previous.library_path.join("Red/merged.ini")).unwrap(),
+        b"[TextureOverrideRed]\nhash=old-red\n"
+    );
+    assert!(!previous.enabled);
     let relocated = listed
         .iter()
         .find(|candidate| candidate.id == imported.id)

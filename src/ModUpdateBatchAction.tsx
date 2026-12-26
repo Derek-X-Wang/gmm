@@ -140,7 +140,7 @@ export function ModUpdateBatchAction({ game, rows, mods, verified, checking, bat
     {sessionCheck.session.isSuccess && sessionCheck.session.data &&
       <p className="muted small">End the Game Session before applying Mod updates.</p>}
     {!verified && <p className="muted small">Available Mod updates are unverified.</p>}
-    <p className="muted small">Updates run one at a time. Stop after this Mod lets the current Mod finish its metadata fetch, download, and swap. Keep GMM open until it finishes.</p>
+    <p className="muted small">Each update keeps the previous version as a disabled Mod in your Library. To restore it, disable the updated Mod and enable the previous version. Updates run one at a time. Stop after this Mod lets the current Mod finish its metadata fetch, download, and swap. Keep GMM open until it finishes.</p>
     {apply.isPending && apply.variables?.selected !== game &&
       <p role="status">Mod updates are running for {apply.variables?.selected}.</p>}
     {batch && <div>

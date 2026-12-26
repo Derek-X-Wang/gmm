@@ -1323,6 +1323,7 @@ impl Core {
                 reason: "the installed Mod is not the expected direct child of its effective Library root".to_string(),
             });
         }
+        require_reinstall_directory(&library_path)?;
         let old_directory =
             library_identity::IdentifiedDirectory::open(&library_path).map_err(|source| {
                 Error::Io {
@@ -1330,6 +1331,11 @@ impl Core {
                     source,
                 }
             })?;
+        // The old tree becomes a normal disabled Library Mod on commit.
+        // Its new ULID is also the swap token, so recovery can prove its
+        // destination without introducing another persisted field.
+        let previous_path = root.join(token.to_string());
+        require_absent_reinstall_destination(&previous_path)?;
         let staged_path = root.join(format!(
             "{}{token}",
             library_mutation::REINSTALL_STAGING_PREFIX
@@ -1350,11 +1356,6 @@ impl Core {
         };
         let staged_identity = staged_directory.identity().clone();
         let staged_identity_key = staged_identity.durable_key();
-        let quarantine_path = root.join(format!(
-            "{}{}",
-            library_recovery::DELETE_QUARANTINE_PREFIX,
-            token
-        ));
         let witness_insert = library_mutation::insert_reinstall_swap_witness(
             &mut preparation.transaction,
             library_mutation::NewReinstallSwapWitness {
@@ -1363,7 +1364,7 @@ impl Core {
                 game,
                 library_path: &library_path,
                 staged_path: &staged_path,
-                quarantine_path: &quarantine_path,
+                quarantine_path: &previous_path,
                 old_identity: old_directory.identity(),
                 staged_identity: &staged_identity,
             },
@@ -1448,11 +1449,14 @@ impl Core {
 
         // 4. Reacquire the writer fence and re-prove every name and identity
         //    before committing the two renames and all user-visible state.
-        let commit_result: Result<library_recovery::QuarantinedLibraryDirectory> = async {
+        let commit_result: Result<()> = async {
             let mut commit = self
                 .begin_library_mutation(library_mutation::LibraryMutation::ReinstallGamebananaMod)
                 .await?;
             let witness = self.reinstall_swap_witness(token, &mut commit).await?;
+            require_reinstall_directory(witness.library_path())?;
+            require_reinstall_directory(witness.staged_path())?;
+            require_absent_reinstall_destination(witness.quarantine_path())?;
             let live = library_identity::IdentifiedDirectory::open(witness.library_path())
                 .map_err(|source| Error::Io {
                     path: witness.library_path().to_path_buf(),
@@ -1474,7 +1478,7 @@ impl Core {
             }
 
             let state = sqlx::query(
-                "SELECT m.enabled, m.junction_dir_name, m.active_variant_id, g.install_path
+                "SELECT m.enabled, m.name, m.version, m.junction_dir_name, m.active_variant_id, g.install_path
              FROM mods m JOIN games g ON g.code = m.game_code WHERE m.id = ?",
             )
             .bind(mod_id)
@@ -1505,14 +1509,84 @@ impl Core {
                 _ => variant_ids.first(),
             };
 
-            let quarantined = self.quarantine_library_directory_with_token(
-                witness.library_path(),
-                &live,
-                token,
-                None,
-                None,
-            )?;
+            // Register the previous version in this very transaction. It is
+            // independently deployable, with fresh Variant IDs and the old
+            // active choice. Being manual keeps it out of update polling.
+            let previous_id = token.to_string();
+            let previous_name: String = state.try_get("name")?;
+            let previous_version: Option<String> = state.try_get("version")?;
+            let backup_name = match previous_version {
+                Some(version) => format!("{previous_name} (previous version {version})"),
+                None => format!("{previous_name} (previous version)"),
+            };
+            let backup_junction = library_mutation::unique_junction_dir_name(
+                &mut commit.transaction,
+                game,
+                &sanitize_dir_name(&backup_name),
+            )
+            .await?;
+            sqlx::query(
+                "INSERT INTO mods (id, game_code, name, source, library_path,
+                    junction_dir_name, enabled, created_at, author, version,
+                    source_url, screenshot_url, update_check_enabled)
+                 SELECT ?, game_code, ?, 'manual', ?, ?, 0, ?, author, version,
+                    source_url, screenshot_url, 0 FROM mods WHERE id = ?",
+            )
+            .bind(&previous_id)
+            .bind(&backup_name)
+            .bind(witness.quarantine_path().to_string_lossy().as_ref())
+            .bind(&backup_junction)
+            .bind(Utc::now().to_rfc3339())
+            .bind(mod_id)
+            .execute(&mut *commit.transaction)
+            .await?;
+            let mut backup_active = None;
+            for variant in &previous_variants {
+                let id = Ulid::new().to_string();
+                variants::insert(
+                    &mut commit.transaction,
+                    &previous_id,
+                    &id,
+                    &variants::DetectedVariant {
+                        name: variant.name.clone(),
+                        subpath: variant.subpath.clone(),
+                    },
+                )
+                .await?;
+                if previous_active.as_ref() == Some(&variant.id) {
+                    backup_active = Some(id);
+                }
+            }
+            sqlx::query("UPDATE mods SET active_variant_id = ? WHERE id = ?")
+                .bind(backup_active)
+                .bind(&previous_id)
+                .execute(&mut *commit.transaction)
+                .await?;
+
+            // Preserve the complete original directory by same-root rename,
+            // including custom bytes and files absent from the downloaded ZIP.
+            // The witness still owns it if this transaction fails or crashes.
+            require_absent_reinstall_destination(witness.quarantine_path())?;
+            std::fs::rename(witness.library_path(), witness.quarantine_path()).map_err(|source| {
+                Error::Io {
+                    path: witness.quarantine_path().to_path_buf(),
+                    source,
+                }
+            })?;
             drop(live);
+            require_reinstall_directory(witness.quarantine_path())?;
+            let previous = library_identity::IdentifiedDirectory::open(witness.quarantine_path())
+                .map_err(|source| Error::Io {
+                    path: witness.quarantine_path().to_path_buf(),
+                    source,
+                })?;
+            if previous.identity() != witness.old_identity() {
+                return Err(Error::ReinstallRecoveryUncertain {
+                    mod_id: mod_id.to_string(),
+                    reason: "the previous version changed identity during its rename".to_string(),
+                });
+            }
+            drop(previous);
             self.crash_point(crash_points::REINSTALL_AFTER_OLD_QUARANTINE_MOVE);
             std::fs::rename(witness.staged_path(), witness.library_path()).map_err(|source| {
                 Error::Io {
@@ -1584,51 +1658,19 @@ impl Core {
             }
             library_mutation::delete_reinstall_swap_witness(&mut commit.transaction, token).await?;
             commit.commit().await?;
-            Ok(quarantined)
+            Ok(())
         }
         .await;
-        let quarantined = match commit_result {
-            Ok(quarantined) => quarantined,
-            Err(reinstall) => {
-                return match self.rollback_reinstall_swap(token).await {
-                    Ok(()) => Err(reinstall),
-                    Err(rollback) => Err(Error::ReinstallRollbackFailed {
-                        reinstall: reinstall.to_string(),
-                        rollback: rollback.to_string(),
-                    }),
-                };
-            }
-        };
-        self.crash_point(crash_points::REINSTALL_AFTER_METADATA_COMMIT);
-
-        // Metadata commit made the new tree authoritative. The old tree is
-        // now an ordinary owned delete quarantine; reclamation may be deferred
-        // without changing the successful reinstall outcome.
-        match quarantined.purge(false) {
-            Ok(library_recovery::QuarantinePurgeOutcome::Reclaimed(_)) => {}
-            Ok(library_recovery::QuarantinePurgeOutcome::Deferred { path, error }) => {
-                tracing::warn!(
-                    target: "gmm::library",
-                    mod_id,
-                    quarantine = %path.display(),
-                    error = %error,
-                    "the reinstall committed, but GMM could not reclaim the verified old bytes now; startup will retry while it can still prove the quarantine",
-                );
-            }
-            Ok(library_recovery::QuarantinePurgeOutcome::OwnershipLost) => {
-                tracing::error!(
-                    target: "gmm::library",
-                    mod_id,
-                    "the reinstall committed, but GMM cannot establish whether the old quarantined bytes were reclaimed",
-                );
-            }
-            Err(error) => tracing::warn!(
-                target: "gmm::library",
-                mod_id,
-                error = %error,
-                "the reinstall committed, but GMM could not inspect or reclaim the old quarantine",
-            ),
+        if let Err(reinstall) = commit_result {
+            return match self.rollback_reinstall_swap(token).await {
+                Ok(()) => Err(reinstall),
+                Err(rollback) => Err(Error::ReinstallRollbackFailed {
+                    reinstall: reinstall.to_string(),
+                    rollback: rollback.to_string(),
+                }),
+            };
         }
+        self.crash_point(crash_points::REINSTALL_AFTER_METADATA_COMMIT);
         Ok(())
     }
 
@@ -4880,6 +4922,37 @@ fn move_subtree(from: &Path, to: &Path, report: &mut MoveReport) -> Result<()> {
     }
     report.moved_directories.push(to.to_path_buf());
     Ok(())
+}
+
+fn require_reinstall_directory(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_dir() || library_audit::is_link_or_reparse_point(&metadata) {
+        return Err(Error::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("the Mod update requires an ordinary Library directory"),
+        });
+    }
+    Ok(())
+}
+
+fn require_absent_reinstall_destination(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Ok(_) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "the previous-version destination is occupied",
+            ),
+        }),
+    }
 }
 
 fn remove_reinstall_stage_if_identity_matches(path: &Path, expected: &str) -> Result<()> {

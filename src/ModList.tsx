@@ -124,11 +124,12 @@ function ModUpdateBadge({
             className="update-pill"
             onClick={() => apply.mutate()}
             disabled={disabled || apply.isPending}
-            title={`Upstream ${row.upstreamVersion}`}
+            title={`Update to ${row.upstreamVersion}. Keeps the previous version as a disabled Mod. To restore it, disable the updated Mod and enable the previous version.`}
           >
             {apply.isPending ? "Applying…" : `Update → ${row.upstreamVersion}`}
           </button>
         ) : null}
+        {row.upstreamAhead && <span className="muted small">Keeps previous version disabled in your Library.</span>}
         <label className="toggle" style={{ marginLeft: "0.4rem" }}>
           <input
             type="checkbox"

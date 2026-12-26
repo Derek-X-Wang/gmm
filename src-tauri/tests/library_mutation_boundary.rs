@@ -127,7 +127,7 @@ const ESTABLISHED_MUTATION_CONTRACTS: &[EstablishedMutationContract] = &[
             "begin_library_mutation",
             "LibraryMutation::ReinstallGamebananaMod",
             "insert_reinstall_swap_witness",
-            "quarantine_library_directory_with_token",
+            "require_absent_reinstall_destination",
         ],
     },
 ];

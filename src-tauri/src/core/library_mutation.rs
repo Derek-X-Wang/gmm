@@ -558,6 +558,13 @@ impl ReinstallSwapWitness {
             })
     }
 
+    fn uses_legacy_delete_quarantine(&self) -> bool {
+        self.quarantine_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(self.token.to_string().as_str())
+    }
+
     fn validate_paths(&self) -> Result<()> {
         let Some(root) = self.library_path.parent() else {
             return self.corrupt("the recorded live path has no Library root");
@@ -574,14 +581,17 @@ impl ReinstallSwapWitness {
             super::library_recovery::DELETE_QUARANTINE_PREFIX,
             self.token
         );
-        if self.library_path.file_name().and_then(|name| name.to_str()) != Some(&self.mod_id)
+        let previous_name = self.token.to_string();
+        let old_name = self
+            .quarantine_path
+            .file_name()
+            .and_then(|name| name.to_str());
+        if self.mod_id.eq_ignore_ascii_case(&previous_name)
+            || self.library_path.file_name().and_then(|name| name.to_str()) != Some(&self.mod_id)
             || self.staged_path.file_name().and_then(|name| name.to_str())
                 != Some(expected_stage_name.as_str())
-            || self
-                .quarantine_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                != Some(expected_quarantine_name.as_str())
+            || (old_name != Some(expected_quarantine_name.as_str())
+                && old_name != Some(previous_name.as_str()))
             || !super::same_path(staged_root, root)
             || !super::same_path(quarantine_root, root)
         {
@@ -3453,11 +3463,14 @@ impl Core {
         witness.library_path = current_library_path;
         witness.staged_path =
             current_root.join(format!("{REINSTALL_STAGING_PREFIX}{}", witness.token));
-        witness.quarantine_path = current_root.join(format!(
-            "{}{}",
-            super::library_recovery::DELETE_QUARANTINE_PREFIX,
-            witness.token
-        ));
+        // Both legacy delete-quarantine names and previous-version ULIDs
+        // were validated above. Preserve their format when rebasing.
+        witness.quarantine_path = current_root.join(
+            witness
+                .quarantine_path
+                .file_name()
+                .expect("validated swap path has a name"),
+        );
         witness.validate_paths()?;
         Ok(witness)
     }
@@ -3505,16 +3518,21 @@ impl Core {
             staged.as_ref(),
             &[&witness.staged_identity],
         )?;
-        reject_unexpected_identity(
-            witness,
-            "quarantine",
-            quarantine.as_ref(),
-            &[&witness.old_identity],
-        )?;
-
         let old_is_live = live
             .as_ref()
             .is_some_and(|directory| directory.identity() == &witness.old_identity);
+        // A newly allocated previous-version name can become occupied before
+        // the producer moves the old tree. If the original object is still
+        // live, rollback can finish without touching that unrelated name.
+        // Legacy delete-quarantine recovery keeps its original strict check.
+        if !old_is_live || witness.uses_legacy_delete_quarantine() {
+            reject_unexpected_identity(
+                witness,
+                "quarantine",
+                quarantine.as_ref(),
+                &[&witness.old_identity],
+            )?;
+        }
         let old_is_quarantined = quarantine
             .as_ref()
             .is_some_and(|directory| directory.identity() == &witness.old_identity);
@@ -3524,6 +3542,22 @@ impl Core {
             } else {
                 "the old directory is at neither its live nor quarantine name"
             });
+        }
+
+        if old_is_quarantined && !witness.uses_legacy_delete_quarantine() {
+            // The new destination is an ordinary Library name. Until the swap
+            // commits, no Mod can own the previous tree there. Refuse recovery
+            // if an inconsistent row also claims that identity, including
+            // another spelling of the same directory or a pending transition.
+            let ownership =
+                super::library_ownership::LibraryOwnershipSnapshot::load(&mut fence.transaction)
+                    .await?;
+            if !ownership.mod_ids_for(&witness.old_identity).is_empty()
+                || ownership.owner_of(&witness.old_identity)
+                    == Some(super::library_ownership::LibraryDirectoryOwner::ModWithPendingEnabledTransition)
+            {
+                return witness.corrupt("the previous-version directory is already owned by a Mod");
+            }
         }
 
         // Release directory handles before Windows renames the names they
@@ -3544,22 +3578,23 @@ impl Core {
             })?;
         }
 
-        // Once the old object is back at the live name, the swap quarantine's
-        // ownership intent is stranded and must not be allowed to classify a
-        // later replacement at that reserved name.
-        let swap_intent = witness.quarantine_path.with_file_name(format!(
-            "{}{}.intent",
-            super::library_recovery::DELETE_QUARANTINE_PREFIX,
-            witness.token
-        ));
-        match fs::remove_file(&swap_intent) {
-            Ok(()) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(Error::Io {
-                    path: swap_intent,
-                    source,
-                })
+        // Legacy swaps wrote a delete intent for the old tree. New swaps
+        // use the previous-version Mod's ULID and never publish that intent.
+        if witness.uses_legacy_delete_quarantine() {
+            let swap_intent = witness.quarantine_path.with_file_name(format!(
+                "{}{}.intent",
+                super::library_recovery::DELETE_QUARANTINE_PREFIX,
+                witness.token
+            ));
+            match fs::remove_file(&swap_intent) {
+                Ok(()) => {}
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::Io {
+                        path: swap_intent,
+                        source,
+                    })
+                }
             }
         }
 
