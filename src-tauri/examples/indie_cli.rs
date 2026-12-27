@@ -8,10 +8,6 @@ mod fixture;
 #[path = "indie_cli/mod.rs"]
 mod indie_cli;
 
-#[cfg(windows)]
-#[path = "indie_cli/windows.rs"]
-mod windows_launch;
-
 #[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = indie_cli::run() {
@@ -22,8 +18,8 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    // Windows runs only the inert fixture, for exactly that one argument, and
-    // one launch of it. The Linux data-handling module is not compiled here.
+    // Windows shares only the inert fixture, for exactly that one argument.
+    // The data-handling module is not compiled here.
     #[cfg(windows)]
     if std::env::args_os()
         .skip(1)
@@ -31,17 +27,6 @@ fn main() {
     {
         fixture::run();
         return;
-    }
-    #[cfg(windows)]
-    {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if let Some(dir) = windows_launch::requested(&args) {
-            if let Err(error) = windows_launch::launch(dir) {
-                eprintln!("indie experiment: {error}");
-                std::process::exit(1);
-            }
-            return;
-        }
     }
     eprintln!("indie experiment: Linux only; no operation performed");
     std::process::exit(1);
