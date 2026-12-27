@@ -1,0 +1,80 @@
+name: mo2-readonly-once-package
+
+# Narrowly manual one-time Windows x64 package workflow for the experimental
+# read-only MO2 profile viewer.
+#
+# - Manual dispatch only (no push, PR, schedule, release, or tag triggers).
+# - No user inputs (no user-provided scripts, refs, paths, or overrides).
+# - Fixed exact reviewed source on refs/heads/main, repo-owner operator only.
+# - Uploads a 7-day GitHub Actions artifact only (existing public repo login
+#   download). Does not create releases, tags, installers, or updater files.
+# - Disable immediately after the one authorized generation (see
+#   docs/mo2-readonly-once-package.md for disabling and recall limitations).
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mo2-readonly-package-manual
+  cancel-in-progress: false
+
+jobs:
+  package-windows:
+    name: package standalone mo2_readonly (windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Enforce manual main-only repo-owner gate
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_NAME -ne "workflow_dispatch") {
+            throw "Refused: workflow_dispatch only."
+          }
+          if ($env:REPO_NAME -ne "Derek-X-Wang/gmm") {
+            throw "Refused: upstream repository only."
+          }
+          if ($env:REF_NAME -ne "refs/heads/main") {
+            throw "Refused: refs/heads/main only."
+          }
+          if ($env:ACTOR -ne $env:REPO_OWNER -or $env:TRIGGERING_ACTOR -ne $env:REPO_OWNER) {
+            throw "Refused: repository owner operator only."
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, verify pins, test exact staged executable and launcher
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          STAGE_DIR: ${{ runner.temp }}\mo2-readonly-stage
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          .github/scripts/mo2-readonly-package/stage-and-verify.ps1
+          -StageDir $env:STAGE_DIR
+          -ExpectedSha $env:EXPECTED_SHA
+          -RunUrl $env:RUN_URL
+
+      - name: Upload one-time MO2 read-only package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mo2-readonly-once-windows-x64
+          path: ${{ runner.temp }}\mo2-readonly-stage
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: false

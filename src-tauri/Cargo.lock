@@ -2485,6 +2485,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mo2-readonly-package"
+version = "0.1.0"
+dependencies = [
+ "junction",
+ "libc",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "mockito"
 version = "1.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

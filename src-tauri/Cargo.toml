@@ -9,6 +9,7 @@ members = [
     "crates/cli",
     "crates/manifest-validator",
     "crates/lifecycle-fixture",
+    "crates/mo2-readonly-package",
 ]
 resolver = "2"
 

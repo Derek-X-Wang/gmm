@@ -1,0 +1,27 @@
+[package]
+name = "mo2-readonly-package"
+version = "0.1.0"
+description = "Minimal standalone build manifest for the experimental read-only MO2 profile viewer; compiles ../../examples/mo2_readonly.rs unchanged with no Tauri, frontend, or app dependencies."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mo2_readonly"
+path = "../../examples/mo2_readonly.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+junction = "1"
