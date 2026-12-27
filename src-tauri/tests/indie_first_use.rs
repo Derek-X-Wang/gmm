@@ -74,6 +74,37 @@ fn with_byte(bytes: &[u8], at: usize, value: u8) -> Vec<u8> {
     out
 }
 
+/// Small archives of empty files: an ordinary one, then one exactly at each
+/// path limit when `over` is 0, and one step beyond it when `over` is 1.
+fn limit_archives(over: usize) -> [Vec<u8>; 5] {
+    let zip = |paths: Vec<String>| {
+        let entries: Vec<_> = paths.iter().map(|path| (path.as_str(), &b""[..])).collect();
+        generated_zip(&entries)
+    };
+    let nested = |levels: usize| "d/".repeat(levels - 1);
+    let half = archive::MAX_PATH / 2;
+    // A directory of 120 bytes and a file path of 240 for each entry.
+    let each = half + archive::MAX_PATH;
+    [
+        zip(vec!["one/a.txt".into(), "two/b.txt".into()]),
+        zip(vec![
+            format!("{}/{}", "a".repeat(half), "b".repeat(half - 1 + over)),
+            "short".into(),
+        ]),
+        zip(vec![
+            format!("{}f", nested(archive::MAX_DEPTH + over)),
+            "short".into(),
+        ]),
+        zip((0..archive::MAX_PATHS / archive::MAX_DEPTH)
+            .map(|i| format!("{i}/{}f", nested(archive::MAX_DEPTH - 1)))
+            .chain((0..over).map(|_| "one-more".into()))
+            .collect()),
+        zip((0..archive::MAX_PATH_BYTES / each + over)
+            .map(|i| format!("{i:0>half$}/{}", "b".repeat(half - 1)))
+            .collect()),
+    ]
+}
+
 /// Archives that must be refused, each one change away from an accepted one.
 fn refused_archives() -> Vec<(&'static str, Vec<u8>)> {
     let good = generated_zip(&[("one/a.txt", b"first"), ("one/b.txt", b"second")]);
@@ -91,6 +122,7 @@ fn refused_archives() -> Vec<(&'static str, Vec<u8>)> {
     commented.push(b'x');
     let mut prefixed = b"x".to_vec();
     prefixed.extend(&good);
+    let [_, long, deep, many, bytes] = limit_archives(1);
 
     vec![
         ("traversal", renamed("../../abc")),
@@ -128,6 +160,10 @@ fn refused_archives() -> Vec<(&'static str, Vec<u8>)> {
         ("truncated", good[..good.len() - 1].to_vec()),
         ("not a ZIP", b"plain text".to_vec()),
         ("empty archive", generated_zip(&[])),
+        ("long path", long),
+        ("deep path", deep),
+        ("many implied directories", many),
+        ("much path text", bytes),
     ]
 }
 
@@ -143,6 +179,27 @@ fn only_unambiguous_archives_are_accepted() {
     for (what, bytes) in refused_archives() {
         let refusal = archive::check(&bytes).expect_err(what);
         println!("{what}: {refusal}");
+    }
+}
+
+#[test]
+fn path_limits_are_exact_and_name_the_limit() {
+    for (what, bytes) in ["ordinary", "long", "deep", "many", "path text"]
+        .iter()
+        .zip(limit_archives(0))
+    {
+        assert!(bytes.len() < 200_000, "{what}: keep the fixture small");
+        archive::check(&bytes).unwrap_or_else(|error| panic!("{what}: {error}"));
+    }
+    let [_, long, deep, many, bytes] = limit_archives(1);
+    for (bytes, reason) in [
+        (long, "a path is longer than 240 bytes"),
+        (deep, "a path has more than 16 levels"),
+        (many, "more than 1024 files and directories"),
+        (bytes, "all paths together exceed 65536 bytes"),
+    ] {
+        assert!(bytes.len() < 200_000, "{reason}: keep the fixture small");
+        assert_eq!(archive::check(&bytes), Err(reason.to_owned()));
     }
 }
 

@@ -11,6 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_ENTRIES: usize = 256;
+/// Bytes in one whole relative path.
+pub const MAX_PATH: usize = 240;
+/// Components in one path, including the file name.
+pub const MAX_DEPTH: usize = 16;
+/// Files and directories together, including directories that are only implied
+/// by the paths below them.
+pub const MAX_PATHS: usize = 1024;
+/// Bytes in all of those paths together.
+pub const MAX_PATH_BYTES: usize = 64 * 1024;
 
 const END: u32 = 0x0605_4b50;
 const CENTRAL: u32 = 0x0201_4b50;
@@ -29,6 +38,35 @@ const FLAGS_ALLOWED: u16 = 0b0110 | FLAG_DESCRIPTOR | 1 << 11;
 const EXTRA_REFUSED: [u16; 2] = [0x0001, 0x7075];
 
 type Result<T> = std::result::Result<T, String>;
+
+/// Counts the distinct paths of one tree. Charge a path before storing it or
+/// creating anything for it. The archive, the plan and the files on disk are
+/// all held to these limits, so an accepted archive can also be read back.
+#[derive(Default)]
+pub struct Budget {
+    paths: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    pub fn charge(&mut self, path: &str) -> Result<()> {
+        // Length first, so that nothing below handles or prints a long name.
+        if path.len() > MAX_PATH {
+            return Err(format!("a path is longer than {MAX_PATH} bytes"));
+        }
+        if path.split('/').count() > MAX_DEPTH {
+            return Err(format!("a path has more than {MAX_DEPTH} levels"));
+        }
+        let within = |used: usize, more: usize, limit: usize| {
+            used.checked_add(more).filter(|total| *total <= limit)
+        };
+        self.paths = within(self.paths, 1, MAX_PATHS)
+            .ok_or_else(|| format!("more than {MAX_PATHS} files and directories"))?;
+        self.bytes = within(self.bytes, path.len(), MAX_PATH_BYTES)
+            .ok_or_else(|| format!("all paths together exceed {MAX_PATH_BYTES} bytes"))?;
+        Ok(())
+    }
+}
 
 fn take(bytes: &[u8], at: usize, len: usize) -> Result<&[u8]> {
     at.checked_add(len)
@@ -187,6 +225,7 @@ pub fn check(bytes: &[u8]) -> Result<()> {
     // Lower-case path without its final slash, to whether it is a directory.
     let mut names = BTreeMap::new();
     let mut parents = BTreeSet::new();
+    let mut budget = Budget::default();
     for _ in 0..count {
         let central = take(bytes, at, CENTRAL_LEN)?;
         if u32_at(central, 0)? != CENTRAL {
@@ -195,6 +234,10 @@ pub fn check(bytes: &[u8]) -> Result<()> {
         let name_len = usize::from(u16_at(central, 28)?);
         let extra_len = usize::from(u16_at(central, 30)?);
         let comment_len = usize::from(u16_at(central, 32)?);
+        // One more for the slash that ends a directory's name.
+        if name_len > MAX_PATH + 1 {
+            return Err(format!("a path is longer than {MAX_PATH} bytes"));
+        }
         let raw = take(bytes, at + CENTRAL_LEN, name_len)?;
         check_extra(take(bytes, at + CENTRAL_LEN + name_len, extra_len)?)?;
         at += CENTRAL_LEN + name_len + extra_len + comment_len;
@@ -221,8 +264,19 @@ pub fn check(bytes: &[u8]) -> Result<()> {
         check_kind(name, u32_at(central, 38)?, is_dir)?;
 
         let lower = path.to_ascii_lowercase();
+        // The path itself is within its limits before its parents are stored.
+        if !parents.contains(&lower) {
+            budget.charge(&lower)?;
+        }
         for (slash, _) in lower.match_indices('/') {
-            parents.insert(lower[..slash].to_owned());
+            let parent = &lower[..slash];
+            if parents.contains(parent) {
+                continue;
+            }
+            if !names.contains_key(parent) {
+                budget.charge(parent)?;
+            }
+            parents.insert(parent.to_owned());
         }
         if names.insert(lower, is_dir).is_some() {
             return Err(format!("{name:?} appears twice, ignoring case"));

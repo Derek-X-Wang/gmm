@@ -36,9 +36,13 @@ $tool = "target\debug\examples\indie_first_use.exe"
   case, streams, relative paths and network paths are refused.
 - **The ZIP must be unambiguous.** `archive.rs` refuses traversal, links,
   duplicate names, device names, non-ASCII names, comments, encryption, ZIP64,
-  hidden data and headers that disagree. Some valid ZIPs are refused too. The
-  limits are 256 entries and 64 MiB. GMM's own planner and extractor then run
-  on a private copy, and the result must match the plan.
+  hidden data and headers that disagree. Some valid ZIPs are refused too.
+  GMM's own planner and extractor then run on a private copy, and the result
+  must match the plan.
+- **Limits apply before anything is written**, and again whenever imported
+  files are read back: 256 entries, 240 bytes and 16 levels in one path, 1,024
+  files and directories including implied ones, 64 KiB of paths together, and
+  64 MiB each for the ZIP and for all extracted files together.
 - **Import takes the digest that `inspect` printed**, and starts nothing.
 - **Writes are staged.** A finished stage is verified and renamed to its final
   name without ever replacing anything. A failed or interrupted run leaves a

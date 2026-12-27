@@ -27,7 +27,7 @@ use super::windows_files::{regular_identity, sha256_hex, FileIdentity};
 use super::windows_process::{
     evidence, process_creation_time, process_image_path, spawn_line_reader, wait_handle, Job,
 };
-use super::{generated_zip, position, refused_archives, with_byte};
+use super::{generated_zip, limit_archives, position, refused_archives, with_byte};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPT: &str = "GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH";
@@ -525,6 +525,25 @@ fn unsafe_or_ambiguous_inputs_are_refused_without_changing_them() {
     accepted("import", &[&state, &zip], &[&digest(&zip)]);
     assert_eq!(fs::read(&zip).expect("ZIP"), good);
     assert_eq!(fs::read(&damaged).expect("damaged ZIP"), damaged_bytes);
+
+    // The longest and the deepest accepted paths can be imported and read back.
+    for (index, bytes) in limit_archives(0).into_iter().enumerate().skip(1).take(2) {
+        let (zip, state) = (
+            inputs.join(format!("limit-{index}.zip")),
+            root.join(format!("limit-{index}")),
+        );
+        fs::write(&zip, &bytes).expect("generated ZIP");
+        accepted("init", &[&state], &[]);
+        accepted("import", &[&state, &zip], &[&digest(&zip)]);
+        let refusal = refused("launch", &[&state], &["short"]);
+        assert!(refusal.contains("trusts no program"), "{refusal}");
+        assert_eq!(fs::read(&zip).expect("ZIP"), bytes);
+    }
+    // A deeper tree on disk is refused by its limit, before it is compared.
+    let deeper = state.join("game/content").join("d/".repeat(17));
+    fs::create_dir_all(&deeper).expect("deeper directories");
+    let refusal = refused("launch", &[&state], &[PROGRAM]);
+    assert!(refusal.contains("more than 16 levels"), "{refusal}");
 
     // An existing directory is not adopted, and wider permissions are refused.
     let existing = root.join("existing");

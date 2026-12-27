@@ -6,6 +6,7 @@
 //! replace anything. Stages of failed or interrupted runs stay for inspection;
 //! nothing is deleted. The ZIP and the save are opened for reading only.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _};
@@ -176,7 +177,7 @@ impl Source {
         if Path::new(&canonical) != held.dir.path.join(name) {
             return Err(format!("refusing {name:?}: use the file's exact name").into());
         }
-        let bytes = read_all(&file)?;
+        let bytes = read_all(&file, READ_LIMIT)?;
         Ok(Self {
             path: path.to_str().ok_or("the path is not valid Unicode")?.into(),
             name: name.into(),
@@ -190,17 +191,19 @@ impl Source {
     /// Read the still open file again and compare.
     fn check_unchanged(&mut self) -> Result<()> {
         self.file.rewind()?;
-        if regular_identity(&self.file)? != self.identity || read_all(&self.file)? != self.bytes {
+        if regular_identity(&self.file)? != self.identity
+            || read_all(&self.file, READ_LIMIT)? != self.bytes
+        {
             return Err("the source file changed while it was used".into());
         }
         Ok(())
     }
 }
 
-fn read_all(mut file: &File) -> Result<Vec<u8>> {
+fn read_all(mut file: &File, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.by_ref().take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > READ_LIMIT {
+    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(format!("larger than the limit of {READ_LIMIT} bytes").into());
     }
     Ok(bytes)
@@ -208,12 +211,16 @@ fn read_all(mut file: &File) -> Result<Vec<u8>> {
 
 /// Every file and directory below a content directory, all held open: no
 /// listed file can be written, and nothing listed can be renamed or deleted.
+/// What is on disk is held to the limits of an archive: its paths and depth by
+/// `budget`, and the bytes of all files together by `READ_LIMIT`.
 #[derive(Default)]
 struct Tree {
     directories: Vec<String>,
     files: Vec<GameFile>,
     held_files: Vec<File>,
     held_directories: Vec<AnchoredDir>,
+    budget: archive::Budget,
+    bytes: u64,
 }
 
 impl Tree {
@@ -231,6 +238,7 @@ impl Tree {
             let name = entry.file_name();
             let name = name.to_str().ok_or("an extracted name is not Unicode")?;
             let path = format!("{prefix}{name}");
+            self.budget.charge(&path)?;
             if entry.file_type()?.is_dir() {
                 let child = dir.open_child_dir(name)?;
                 self.add(&child, &format!("{path}/"))?;
@@ -245,9 +253,13 @@ impl Tree {
                         OPEN_FILE,
                     )
                     .map_err(ntstatus_to_io)?;
+                let identity = regular_identity(&file)?;
+                // The rest of the total, which each read stays within.
+                let bytes = read_all(&file, READ_LIMIT - self.bytes)?;
+                self.bytes += bytes.len() as u64;
                 let file_record = Fingerprint {
-                    identity: regular_identity(&file)?,
-                    sha256: sha256_hex(&read_all(&file)?),
+                    identity,
+                    sha256: sha256_hex(&bytes),
                 };
                 self.files.push(GameFile {
                     path,
@@ -260,9 +272,11 @@ impl Tree {
     }
 }
 
-/// What an archive will create: directories, then files, sorted.
+/// What an archive will create: directories, then files, sorted. Its caller has
+/// run `archive::check`, so the entries read here are few and short.
 fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut directories, mut files) = (Vec::new(), Vec::new());
+    let (mut directories, mut files) = (BTreeSet::new(), Vec::new());
+    let mut budget = archive::Budget::default();
     for entry in zip_import::entry_names(zip, ZIP_OPTIONS)? {
         let parts: Vec<&str> = entry
             .path
@@ -270,18 +284,24 @@ fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
             .map(|part| part.as_os_str().to_str().ok_or("a name is not Unicode"))
             .collect::<std::result::Result<_, _>>()?;
         let parents = parts.len() - usize::from(!entry.is_dir);
-        directories.extend((1..=parents).map(|end| parts[..end].join("/")));
+        for end in 1..=parents {
+            let directory = parts[..end].join("/");
+            if !directories.contains(&directory) {
+                budget.charge(&directory)?;
+                directories.insert(directory);
+            }
+        }
         if !entry.is_dir {
-            files.push(parts.join("/"));
+            let file = parts.join("/");
+            budget.charge(&file)?;
+            files.push(file);
         }
     }
-    directories.sort();
-    directories.dedup();
     files.sort();
     if files.is_empty() {
         return Err("the archive has no files to import".into());
     }
-    Ok((directories, files))
+    Ok((directories.into_iter().collect(), files))
 }
 
 /// Read and check a ZIP. Writes nothing.
@@ -529,6 +549,8 @@ impl State {
         if source.bytes.is_empty() {
             return Err("the save is empty; it was not backed up".into());
         }
+        // The backup is read back within the same limits.
+        archive::Budget::default().charge(&source.name)?;
 
         let id = format!("{SAVE_PREFIX}{label}-{}", Ulid::new());
         let (stage_name, stage, content) = self.stage()?;
