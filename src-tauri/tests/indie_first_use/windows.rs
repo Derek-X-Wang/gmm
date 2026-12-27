@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE, WAIT_OBJEC
 use windows_sys::Win32::System::Threading::{TerminateProcess, CREATE_SUSPENDED, DETACHED_PROCESS};
 
 use super::flow::{State, Trusted};
-use super::windows_files::{regular_identity, sha256_hex, FileIdentity};
+use super::windows_files::{regular_identity, sha256_hex, AnchoredDir, FileIdentity};
 use super::windows_process::{
     evidence, process_creation_time, process_image_path, spawn_line_reader, wait_handle, Job,
 };
@@ -410,6 +410,96 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     assert_eq!(listed, expected);
     assert!(refused("restore", &[&state], &[&first]).contains("not supported"));
     assert_eq!(snapshot(&state), before_list);
+
+    // One incremental compatibility check: the fixture itself can write
+    // outside the verified tree, then launch again with that data retained.
+    // The scratch-owned sibling is private from creation and held by handle.
+    let scratch = AnchoredDir::open(&root).expect("owned scratch root");
+    let data = super::private::create(&scratch, "fixture-data").expect("private data directory");
+    assert!(names(&data.path).is_empty());
+    let mut markers = Snapshot::new();
+    for (index, (mode, name)) in [
+        ("--synthetic-fixture-write-first", "first-marker.txt"),
+        ("--synthetic-fixture-write-second", "second-marker.txt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        super::private::verify(&data).expect("data directory ownership");
+        assert!(data.is_proven_absent(name).expect("marker absent"));
+        trusted.arguments = vec![OsString::from(mode), data.path.as_os_str().to_owned()];
+        let running = start(&trusted).expect("start exact fixture with external data directory");
+        let identity = running
+            .child
+            .current_identity()
+            .expect("owned fixture identity");
+        assert_eq!(identity.1, fs::canonicalize(content.join(PROGRAM)).unwrap());
+        assert_eq!(
+            running
+                .child
+                .stdout
+                .recv_timeout(TIMEOUT)
+                .expect("marker readiness"),
+            "synthetic fixture running"
+        );
+        let (marker, bytes) = data.read_regular(name).expect("fixture-written marker");
+        assert_eq!(bytes, b"synthetic ZIP fixture marker\n");
+        assert_eq!(running.child.current_identity().as_ref(), Some(&identity));
+        assert_eq!(
+            running
+                .child
+                .stdout
+                .recv_timeout(TIMEOUT)
+                .expect("completion"),
+            "synthetic fixture finished"
+        );
+        assert_eq!(running.child.exit_code(TIMEOUT), 0);
+        assert_eq!(
+            running.child.stdout.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        let pid = running.child.pid;
+        drop(running);
+        assert_eq!(job.total_processes(), started + index as u32 + 1);
+        assert_eq!(
+            scratch.open_child_dir("fixture-data").unwrap().identity,
+            data.identity
+        );
+        super::private::verify(&data).expect("data directory ownership unchanged");
+        let after = snapshot(&data.path);
+        assert_eq!(after.len(), markers.len() + 1);
+        for (path, previous) in &markers {
+            assert_eq!(after.get(path), Some(previous), "earlier marker unchanged");
+        }
+        assert_eq!(
+            data.read_regular(name).unwrap(),
+            (marker.clone(), bytes.clone())
+        );
+        markers = after;
+        assert_eq!(
+            snapshot(&state),
+            before_list,
+            "import and earlier backups unchanged"
+        );
+        assert_eq!(
+            snapshot(&inputs),
+            inputs_edited,
+            "original ZIP and save unchanged"
+        );
+        let mut verified = accepted("list", &[&state], &[]);
+        verified.sort();
+        assert_eq!(verified, expected);
+        evidence(&format!(
+            "fixture-marker run={} pid={pid} created={} exit=0 directory={:?} marker={name} fingerprint={marker:?} bytes={} ZIP={sha256} program={} save={} backups=2 verified; original inputs and complete state unchanged",
+            index + 1, identity.0, data.identity, bytes.len(), sha256_hex(&program), sha256_hex(SECOND_SAVE)
+        ));
+    }
+    assert!(refused("launch", &[&state], &[PROGRAM]).contains("trusts no program"));
+    assert!(refused("restore", &[&state], &[&first]).contains("not supported"));
+    assert_eq!(snapshot(&state), before_list);
+    assert_eq!(snapshot(&inputs), inputs_edited);
+    assert_eq!(snapshot(&data.path), markers);
+    let started = job.total_processes();
 
     // A changed copy is never used or reported as good.
     fs::write(content.join("data/level.txt"), NOTE).expect("change an imported file");

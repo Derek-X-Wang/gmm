@@ -18,15 +18,30 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    // Windows shares only the inert fixture, for exactly that one argument.
-    // The data-handling module is not compiled here.
+    // Windows shares the synthetic fixture only. The data-handling module
+    // is not compiled here.
     #[cfg(windows)]
-    if std::env::args_os()
-        .skip(1)
-        .eq([std::ffi::OsStr::new(fixture::ARGUMENT)])
     {
-        fixture::run();
-        return;
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [mode] if mode == fixture::ARGUMENT) {
+            fixture::run();
+            return;
+        }
+        if let [mode, directory] = args.as_slice() {
+            let marker = match mode.to_str() {
+                Some("--synthetic-fixture-write-first") => Some("first-marker.txt"),
+                Some("--synthetic-fixture-write-second") => Some("second-marker.txt"),
+                _ => None,
+            };
+            if let Some(name) = marker {
+                if let Err(error) = fixture::write_marker(std::path::Path::new(directory), name) {
+                    eprintln!("synthetic fixture marker: {error}");
+                    std::process::exit(1);
+                }
+                fixture::run();
+                return;
+            }
+        }
     }
     eprintln!("indie experiment: Linux only; no operation performed");
     std::process::exit(1);
