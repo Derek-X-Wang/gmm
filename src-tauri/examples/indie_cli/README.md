@@ -2,9 +2,8 @@
 
 Linux only, with procfs, directory fsync, flock, filesystem birth times and
 renameat2 exclusive publication and atomic exchange. Other platforms refuse
-before accessing data. The one exception is Windows with exactly the single
-argument `--synthetic-fixture`, which runs the inert fixture mode described
-below: two messages and exit, with no data access or launch.
+before accessing data, except for the two exact Windows invocations under
+[Windows](#windows).
 
 The experiment covers one generated ZIP, one explicitly selected fixture
 and one explicitly selected generated external save directory per independent
@@ -122,6 +121,38 @@ cargo build --locked -j 2 --example indie_cli
 cargo clippy --locked -j 2 --example indie_cli --test indie_cli -- -D warnings
 cargo test --locked -j 2 --test indie_cli -- --test-threads=2
 ```
+
+## Windows
+
+Only these two invocations do anything. Every other one, including every save,
+backup and restore command, is refused before accessing data.
+
+```text
+indie_cli.exe --synthetic-fixture
+indie_cli.exe --data-dir ABSENT_DIR launch fixture.json
+```
+
+The first is the inert fixture: two messages and exit, with no data access.
+
+The second generates a fixture and launches it once. Unlike on Linux there is
+no init, add or select, and an existing directory is never opened. ABSENT_DIR
+must be a new directory with a plain ASCII name under an existing parent on a
+fixed local drive, spelled exactly as Windows canonicalizes it. Links, short
+names, other letter case, `\\?\` paths and network paths are refused.
+
+The launcher opens its own running image so that it cannot be written, deleted
+or renamed, and hashes it. It creates the directory, fixture.lock and the
+fixture.json descriptor, then starts that same image with only
+`--synthetic-fixture`. It confirms the child's image path, reports its PID and
+creation time on stderr, and succeeds only if the child exits successfully.
+The child inherits the exclusive fixture.lock handle, so the file stays
+unopenable until the child exits, including if the launcher is killed. Nothing
+is terminated or removed: the directory is kept, also after a failure.
+
+Limits: the directory gets its parent's permissions, and whether other users
+can write to it is not checked. A replacement of the example's file between
+its start and its opening by the launcher is not detected. As on Linux,
+hostile processes are out of scope.
 
 The example is separate from GMM's desktop runtime, CLI, database, library,
 and game sessions. No installer or release integration is involved.
