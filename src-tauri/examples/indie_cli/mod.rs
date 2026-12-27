@@ -41,6 +41,17 @@ pub fn run() -> Result<()> {
         [cmd, generation] if cmd == "preserve-edited-save" => {
             store.preserve_edited_save(generation)
         }
+        [cmd, generation, confirm] if cmd == "keep-live-save" && confirm == "--confirm" => {
+            store.keep_live_save(generation)
+        }
+        // Say what would be given up before asking for the confirmation.
+        [cmd, _] if cmd == "keep-live-save" => Err(
+            "keep-live-save closes an interrupted restore without completing it; \
+             that backup ID can then never be restored, only copied to a new one \
+             with copy-backup; add --confirm to proceed"
+                .into(),
+        ),
+        [cmd, generation] if cmd == "copy-backup" => store.copy_backup(generation),
         _ => Err(usage()),
     }
 }
@@ -50,6 +61,7 @@ fn usage() -> Box<dyn std::error::Error> {
      init | generate-zip ABSOLUTE_PATH | generate-save ABSENT_ABSOLUTE_DIR | \
      add ABSOLUTE_ZIP | select fixture.json | launch fixture.json | \
      set-save-dir ABSOLUTE_DIR | backup slot.dat | restore BACKUP_ID --confirm | \
-     preserve-edited-save BACKUP_ID"
+     preserve-edited-save BACKUP_ID | keep-live-save BACKUP_ID --confirm | \
+     copy-backup BACKUP_ID"
         .into()
 }

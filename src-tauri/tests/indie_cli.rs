@@ -3,6 +3,8 @@
 //! example explicitly (see its README).
 #![cfg(target_os = "linux")]
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt};
@@ -421,6 +423,452 @@ fn edited_save_is_preserved_as_a_separate_copy_and_restore_stays_refused() {
     assert_eq!(
         first_files.each_ref().map(|file| snapshot(file)),
         first_before
+    );
+}
+
+const ORIGINAL: &[u8] = b"original backup bytes\0";
+const PREDECESSOR: &[u8] = b"predecessor bytes before restore\xFF";
+const EDITED: &[u8] = b"\0player edit made after the interruption\xFF";
+const LEFTOVER_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const NOT_CLOSED: &str = "no restore of this backup was closed by keep-live-save";
+
+// Every file below a directory. The change time also exposes a write, link or
+// rename that left the same bytes behind.
+type Files = BTreeMap<PathBuf, (u64, u64, (i64, i64), Vec<u8>)>;
+
+fn changed(file: &Path) -> (i64, i64) {
+    let meta = fs::symlink_metadata(file).unwrap();
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+fn files(dir: &Path) -> Files {
+    let mut found = Files::new();
+    for name in names(dir) {
+        let file = dir.join(name);
+        if file.is_dir() {
+            found.extend(files(&file));
+        } else {
+            let (device, inode, bytes) = snapshot(&file);
+            found.insert(file.clone(), (device, inode, changed(&file), bytes));
+        }
+    }
+    found
+}
+
+// Assert that no earlier file was changed, replaced or removed. Return the new
+// ones in path order.
+fn added(before: &Files, after: &Files) -> Vec<PathBuf> {
+    for (file, entry) in before {
+        assert_eq!(after.get(file), Some(entry), "{file:?}");
+    }
+    after
+        .keys()
+        .filter(|file| !before.contains_key(*file))
+        .cloned()
+        .collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn read_json(file: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+}
+
+struct Interrupted {
+    f: Fixture,
+    generation: String,
+    transaction: PathBuf,
+    receipt: serde_json::Value,
+    slot: PathBuf,
+    swapped: PathBuf,
+}
+
+impl Interrupted {
+    // The restore process here is really killed, by the existing switch after
+    // the exchange.
+    fn new() -> Self {
+        let f = Fixture::new();
+        f.setup_save();
+        let slot = f.save.join("slot.dat");
+        fs::write(&slot, ORIGINAL).unwrap();
+        let generation = f.backup();
+        fs::write(&slot, PREDECESSOR).unwrap();
+        let interrupted = f
+            .cmd(&["restore", &generation, "--confirm"])
+            .env("GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(interrupted.status.signal(), Some(libc::SIGKILL));
+        let transaction = f.data.join(format!("restore-{generation}"));
+        let receipt = read_json(&transaction.join("receipt.json"));
+        let swapped = f.save.join(receipt["external_stage"].as_str().unwrap());
+        assert_eq!(fs::read(&slot).unwrap(), ORIGINAL);
+        assert_eq!(fs::read(&swapped).unwrap(), PREDECESSOR);
+        assert!(!transaction.join("complete.json").exists());
+        Self {
+            f,
+            generation,
+            transaction,
+            receipt,
+            slot,
+            swapped,
+        }
+    }
+
+    // A refusal must not touch or add anything, including an empty stage.
+    fn refuse_unchanged(&self, args: &[&str]) -> String {
+        let before = files(&self.f.root);
+        let listed = [&self.f.data, &self.f.save].map(|dir| names(dir));
+        let refused = self.f.refuse(args);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        assert_eq!(added(&before, &files(&self.f.root)), [] as [PathBuf; 0]);
+        assert_eq!(
+            [&self.f.data, &self.f.save].map(|dir| names(dir)),
+            listed,
+            "{args:?}"
+        );
+        let error = String::from_utf8(refused.stderr).unwrap();
+        error
+            .trim()
+            .strip_prefix("indie experiment: ")
+            .unwrap()
+            .to_owned()
+    }
+
+    fn refuse_with(&self, args: &[&str], message: &str) {
+        assert_eq!(self.refuse_unchanged(args), message, "{args:?}");
+    }
+
+    // Change one file in place, expect a refusal, then put its bytes back.
+    fn refuse_tampered(&self, file: &Path, bytes: &[u8], args: &[&str], message: &str) {
+        let held = fs::read(file).unwrap();
+        assert_ne!(held, bytes);
+        fs::write(file, bytes).unwrap();
+        self.refuse_with(args, message);
+        fs::write(file, held).unwrap();
+    }
+
+    fn retry_closed_message(&self) -> String {
+        format!(
+            "restore of {0} was closed without completing and cannot be retried; \
+             use copy-backup {0} for a new restorable backup",
+            self.generation
+        )
+    }
+
+    fn already_closed_message(&self) -> String {
+        format!(
+            "already closed {} without completing it; sha256 recorded when closed {}",
+            self.generation,
+            sha256(EDITED)
+        )
+    }
+}
+
+#[test]
+fn closing_keeps_the_live_save_and_the_original_is_restorable_by_a_new_id() {
+    let i = Interrupted::new();
+    let (f, id) = (&i.f, i.generation.as_str());
+    let keep = ["keep-live-save", id, "--confirm"];
+    let retry = ["restore", id, "--confirm"];
+    fs::write(&i.slot, EDITED).unwrap();
+    f.ok(&["preserve-edited-save", id]);
+
+    i.refuse_with(
+        &["backup", "slot.dat"],
+        &format!("retry unfinished restore {id} --confirm first"),
+    );
+    i.refuse_with(&["copy-backup", id], NOT_CLOSED);
+    i.refuse_with(
+        &["keep-live-save", id],
+        "keep-live-save closes an interrupted restore without completing it; \
+         that backup ID can then never be restored, only copied to a new one \
+         with copy-backup; add --confirm to proceed",
+    );
+
+    // Closing adds one receipt and changes nothing in the save directory.
+    let before = files(&f.root);
+    let save_directory = changed(&f.save);
+    assert_eq!(
+        f.ok(&keep),
+        format!(
+            "closed {id} without completing it; live save kept, sha256 {}; \
+             use copy-backup {id} for a new restorable backup",
+            sha256(EDITED)
+        )
+    );
+    let kept = i.transaction.join("kept-live.json");
+    assert_eq!(added(&before, &files(&f.root)), [kept.as_path()]);
+    assert_eq!(changed(&f.save), save_directory);
+    assert_eq!(fs::read(&i.slot).unwrap(), EDITED);
+    let record = read_json(&kept);
+    assert_eq!(
+        record["outcome"],
+        "closed without completing the restore; live save kept"
+    );
+    assert_eq!(record["restore"], i.receipt);
+    assert_eq!(record["live"]["identity"], i.receipt["new"]["identity"]);
+    assert_eq!(record["live"]["sha256"], sha256(EDITED));
+
+    // The attempt is terminal without ever counting as a completed restore.
+    i.refuse_with(&retry, &i.retry_closed_message());
+    i.refuse_with(
+        &["preserve-edited-save", id],
+        "no unfinished restore of this backup",
+    );
+    let current = f.backup();
+    assert_eq!(
+        fs::read(f.data.join(current).join("slot.dat")).unwrap(),
+        EDITED
+    );
+
+    // Copying the original adds one independent generation and nothing else.
+    let before = files(&f.root);
+    let copy = f.ok(&["copy-backup", id]);
+    assert_ne!(copy, id);
+    let copied = f.data.join(&copy);
+    assert_eq!(
+        added(&before, &files(&f.root)),
+        [copied.join("receipt.json"), copied.join("slot.dat")]
+    );
+    assert_eq!(changed(&f.save), save_directory);
+    assert_eq!(fs::read(copied.join("slot.dat")).unwrap(), ORIGINAL);
+    let record = read_json(&copied.join("receipt.json"));
+    assert_eq!(record["generation"], copy);
+    assert_eq!(record["bytes"]["sha256"], sha256(ORIGINAL));
+
+    // An ordinary restore of the new ID retains the save it replaces, here
+    // one edited again after closing.
+    let later: &[u8] = b"a later edit";
+    fs::write(&i.slot, later).unwrap();
+    let live = snapshot(&i.slot);
+    let mut before = files(&f.root);
+    before.remove(&i.slot);
+    f.ok(&["restore", &copy, "--confirm"]);
+    assert_eq!(fs::read(&i.slot).unwrap(), ORIGINAL);
+    assert_ne!(snapshot(&i.slot).1, live.1);
+    let transaction = f.data.join(format!("restore-{copy}"));
+    let receipt = read_json(&transaction.join("receipt.json"));
+    let swapped = f.save.join(receipt["external_stage"].as_str().unwrap());
+    let mut expected = [
+        transaction.join("complete.json"),
+        transaction.join("receipt.json"),
+        transaction.join("slot.dat"),
+        i.slot.clone(),
+        swapped.clone(),
+    ];
+    expected.sort();
+    assert_eq!(added(&before, &files(&f.root)), expected);
+    assert_eq!(snapshot(&swapped), live);
+    assert_eq!(fs::read(transaction.join("slot.dat")).unwrap(), later);
+
+    // Later restores do not reopen the closed attempt or break the chain.
+    i.refuse_with(&retry, &i.retry_closed_message());
+    let before = files(&f.root);
+    assert_eq!(f.ok(&keep), i.already_closed_message());
+    assert_eq!(added(&before, &files(&f.root)), [] as [PathBuf; 0]);
+    assert!(!i.transaction.join("complete.json").exists());
+    let last = f.backup();
+    assert_eq!(
+        fs::read(f.data.join(last).join("slot.dat")).unwrap(),
+        ORIGINAL
+    );
+}
+
+// No process is killed inside either command. These are the files that an
+// interruption on either side of the publishing rename would leave, rebuilt by
+// renaming a real result back to an unpublished name.
+#[test]
+fn closing_and_copying_retry_from_reconstructed_interruption_states() {
+    let i = Interrupted::new();
+    let (f, id) = (&i.f, i.generation.as_str());
+    let keep = ["keep-live-save", id, "--confirm"];
+    let copy = ["copy-backup", id];
+    fs::write(&i.slot, EDITED).unwrap();
+    f.ok(&keep);
+
+    // Before the rename: a full or partial temporary receipt decides nothing.
+    let kept = i.transaction.join("kept-live.json");
+    let unpublished = i.transaction.join(format!("stage-record-{LEFTOVER_ID}"));
+    fs::rename(&kept, unpublished).unwrap();
+    fs::write(i.transaction.join("stage-record-partial"), b"{\"outcome").unwrap();
+    i.refuse_with(
+        &["backup", "slot.dat"],
+        &format!("retry unfinished restore {id} --confirm first"),
+    );
+    i.refuse_with(
+        &["restore", id, "--confirm"],
+        "ambiguous restore state; both copies retained",
+    );
+    i.refuse_with(&copy, NOT_CLOSED);
+    let before = files(&f.root);
+    assert!(f.ok(&keep).starts_with("closed "));
+    assert_eq!(added(&before, &files(&f.root)), [kept]);
+
+    // After the rename: a repeat only reports, even once the save has moved on.
+    for edit in [EDITED, b"edited again after closing"] {
+        fs::write(&i.slot, edit).unwrap();
+        let before = files(&f.root);
+        assert_eq!(f.ok(&keep), i.already_closed_message());
+        assert_eq!(added(&before, &files(&f.root)), [] as [PathBuf; 0]);
+        assert_eq!(fs::read(&i.slot).unwrap(), edit);
+    }
+
+    // Before the copy is published: the stage stays, and a repeat succeeds.
+    let first = f.ok(&copy);
+    let stage = f.data.join(format!("stage-{LEFTOVER_ID}"));
+    fs::rename(f.data.join(&first), &stage).unwrap();
+    i.refuse_unchanged(&["restore", &first, "--confirm"]);
+    let before = files(&f.root);
+    let second = f.ok(&copy);
+    assert_eq!(added(&before, &files(&f.root)).len(), 2);
+
+    // After publication: a repeat adds another copy and leaves the first one.
+    let before = files(&f.root);
+    let third = f.ok(&copy);
+    assert_ne!(second, third);
+    assert_eq!(added(&before, &files(&f.root)).len(), 2);
+    for restorable in [&second, &third] {
+        fs::write(&i.slot, b"replaced by an explicit restore").unwrap();
+        f.ok(&["restore", restorable, "--confirm"]);
+        assert_eq!(fs::read(&i.slot).unwrap(), ORIGINAL);
+    }
+}
+
+#[test]
+fn closing_and_copying_refuse_unverified_evidence() {
+    let i = Interrupted::new();
+    let (f, id) = (&i.f, i.generation.as_str());
+    let keep = ["keep-live-save", id, "--confirm"];
+    let copy = ["copy-backup", id];
+    let retry = ["restore", id, "--confirm"];
+    let backup = ["backup", "slot.dat"];
+    let ambiguous = "ambiguous kept-live receipt";
+    let original = f.data.join(id);
+    let pre_copy = i.transaction.join("slot.dat");
+    let kept = i.transaction.join("kept-live.json");
+
+    i.refuse_with(&keep, "live save was not edited; retry the restore instead");
+    fs::write(&i.slot, EDITED).unwrap();
+    let unknown = format!("backup-{LEFTOVER_ID}");
+    for name in ["slot.dat", "backup-invalid", "../backup", &unknown] {
+        i.refuse_unchanged(&["keep-live-save", name, "--confirm"]);
+        i.refuse_unchanged(&["copy-backup", name]);
+    }
+
+    // Each retained version and record must still verify.
+    let stage = i.receipt["external_stage"].as_str().unwrap();
+    let changed_stage = format!("{stage}: identity or digest changed");
+    i.refuse_tampered(&i.swapped, b"tampered", &keep, &changed_stage);
+    let changed_slot = "slot.dat: identity or digest changed";
+    i.refuse_tampered(&pre_copy, b"tampered", &keep, changed_slot);
+    let changed_backup = "backup readback mismatch";
+    i.refuse_tampered(
+        &original.join("slot.dat"),
+        b"tampered",
+        &keep,
+        changed_backup,
+    );
+    let mut record = read_json(&original.join("receipt.json"));
+    record["generation"] = unknown.as_str().into();
+    i.refuse_tampered(
+        &original.join("receipt.json"),
+        &serde_json::to_vec(&record).unwrap(),
+        &keep,
+        "backup ownership changed",
+    );
+    let mut record = i.receipt.clone();
+    record["pre_copy"]["sha256"] = sha256(b"tampered").into();
+    i.refuse_tampered(
+        &i.transaction.join("receipt.json"),
+        &serde_json::to_vec(&record).unwrap(),
+        &keep,
+        "restore witness changed",
+    );
+
+    // The live file must be the witnessed one, after the exchange.
+    let large = vec![0; 64 * 1024 + 1];
+    i.refuse_tampered(&i.slot, &large, &keep, "file exceeds experiment size limit");
+    let held = f.root.join("held-slot");
+    fs::hard_link(&i.slot, &held).unwrap();
+    i.refuse_with(&keep, "expected one regular, non-linked file");
+    fs::remove_file(&held).unwrap();
+    fs::rename(&i.slot, &held).unwrap();
+    fs::copy(&held, &i.slot).unwrap();
+    i.refuse_with(&keep, "live save file was replaced or not yet exchanged");
+    fs::remove_file(&i.slot).unwrap();
+    fs::rename(&i.swapped, &i.slot).unwrap();
+    fs::rename(&held, &i.swapped).unwrap();
+    i.refuse_with(&keep, &changed_stage);
+    fs::rename(&i.swapped, &held).unwrap();
+    fs::rename(&i.slot, &i.swapped).unwrap();
+    fs::rename(&held, &i.slot).unwrap();
+
+    // A receipt that does not match the witness blocks every command.
+    let valid = serde_json::json!({
+        "outcome": "closed without completing the restore; live save kept",
+        "restore": i.receipt,
+        "live": {
+            "identity": i.receipt["new"]["identity"],
+            "sha256": sha256(EDITED),
+        },
+    });
+    for (pointer, value) in [
+        ("/outcome", "completed".into()),
+        ("/restore/generation", unknown.as_str().into()),
+        ("/live/identity", i.receipt["old"]["identity"].clone()),
+        ("/live/sha256", sha256(ORIGINAL).into()),
+    ] {
+        let mut record = valid.clone();
+        *record.pointer_mut(pointer).unwrap() = value;
+        fs::write(&kept, serde_json::to_vec(&record).unwrap()).unwrap();
+        for args in [&keep[..], &copy, &retry, &backup] {
+            i.refuse_with(args, ambiguous);
+        }
+        fs::remove_file(&kept).unwrap();
+    }
+
+    // With everything back in place the same request is accepted.
+    f.ok(&keep);
+    i.refuse_tampered(
+        &original.join("slot.dat"),
+        b"tampered",
+        &copy,
+        changed_backup,
+    );
+    i.refuse_tampered(&pre_copy, b"tampered", &copy, changed_slot);
+    let complete = i.transaction.join("complete.json");
+    fs::copy(i.transaction.join("receipt.json"), &complete).unwrap();
+    for args in [&keep[..], &copy, &retry, &backup] {
+        i.refuse_with(args, ambiguous);
+    }
+    fs::remove_file(&complete).unwrap();
+
+    // Only a closed attempt qualifies, and only while nothing else is pending.
+    let other = f.backup();
+    i.refuse_with(&["copy-backup", &other], NOT_CLOSED);
+    let interrupted = f
+        .cmd(&["restore", &other, "--confirm"])
+        .env("GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(interrupted.status.signal(), Some(libc::SIGKILL));
+    let pending = format!("retry unfinished restore {other} --confirm first");
+    i.refuse_with(&copy, &pending);
+    i.refuse_with(&keep, &pending);
+    f.ok(&["restore", &other, "--confirm"]);
+    i.refuse_with(&["copy-backup", &other], NOT_CLOSED);
+    i.refuse_with(
+        &["keep-live-save", &other, "--confirm"],
+        "no unfinished restore of this backup",
+    );
+    let copied = f.ok(&copy);
+    assert_eq!(
+        fs::read(f.data.join(copied).join("slot.dat")).unwrap(),
+        ORIGINAL
     );
 }
 

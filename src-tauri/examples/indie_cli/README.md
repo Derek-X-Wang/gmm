@@ -5,8 +5,8 @@ renameat2 exclusive publication and atomic exchange. Other platforms refuse
 before accessing data. One generated ZIP, one explicitly selected fixture
 and one explicitly selected generated external save directory per independent
 data directory. A save is the regular, single-link file slot.dat, at most
-64 KiB, with content edits allowed in place. Each backup can be restored once,
-with idempotent retry of the same transaction. The tool refuses ownership
+64 KiB, with content edits allowed in place. Each backup ID can be restored
+once, with idempotent retry of the same transaction. The tool refuses ownership
 ambiguity and retains all stages, receipts, previous generations and swapped
 files for inspection.
 
@@ -44,7 +44,7 @@ fixture flock fences commands until the child exits, including if its
 launcher is killed.
 
 The generated external directory is bound to its exact path, filesystem
-identity and the state that generated it. A chain of completed restore
+identity and the state that generated it. A chain of terminal restore
 receipts records the permitted slot inode changes. Backup publishes a
 verified, uniquely named generation by exclusive rename. Restore verifies the
 selected backup and keeps a separate verified pre-restore copy before
@@ -67,17 +67,43 @@ every recorded copy still matches and the live file is the restored one with
 different content. It prints the copy's path within the state directory and
 its SHA-256 only after repeating those checks, publishing by exclusive rename
 and reading the copy back. Each request makes a new uniquely named copy. The
-restore stays unfinished: no command consumes the copy or resolves the
-restore. A refusal of the initial checks writes nothing. A later failure
-leaves a new unreported stage or copy for inspection. An edit made before the
-exchange, or a replaced live file, is refused.
+restore stays unfinished, and no command consumes the copy. A refusal of the
+initial checks writes nothing. A later failure leaves a new unreported stage or
+copy for inspection. An edit made before the exchange, or a replaced live file,
+is refused.
+
+Two commands together resolve that state without losing a version:
+
+```sh
+"$cli" --data-dir "$scratch/state" keep-live-save "$generation" --confirm
+"$cli" --data-dir "$scratch/state" backup slot.dat
+copy=$("$cli" --data-dir "$scratch/state" copy-backup "$generation")
+"$cli" --data-dir "$scratch/state" restore "$copy" --confirm
+```
+
+`keep-live-save` applies under the same conditions as `preserve-edited-save`.
+It closes the interrupted restore and is not a restore: it writes nothing in
+the save directory and adds one receipt, kept-live.json, to the transaction.
+No completion receipt is written. The receipt records the witnessed exchange as
+a link in the permitted slot changes, so ordinary backup works again. The
+closed attempt is terminal. Repeating the command only reports that, and
+restoring that backup ID is refused from then on.
+
+`copy-backup` keeps the original bytes restorable. It accepts only a backup
+whose restore was closed this way, verifies the original again and publishes
+the same bytes as a new, independent backup ID. It changes neither the original
+nor the live save. Restoring the new ID is a separate, explicitly confirmed
+ordinary restore, which retains the save it replaces. If the original no longer
+verifies, the copy is refused. Each request makes another copy.
 
 The test process may set GMM_INDIE_TEST_INTERRUPT_AFTER_EXCHANGE=1 on a
 restore invocation to kill that experiment process immediately after the
 exchange and directory sync, before the completion receipt. The tests
 assert SIGKILL and retry in a fresh process. This models process interruption
-on the same running system. Power loss, disk failure and hardware write-cache
-durability have not been tested. Receipts are local integrity/ownership
+on the same running system. There is no such switch inside keep-live-save or
+copy-backup: their tests reconstruct the files that an interruption before or
+after publication would leave, and do not kill a process there. Power loss,
+disk failure and hardware write-cache durability have not been tested. Receipts are local integrity/ownership
 records, with private directories and cooperative writers as the trust
 boundary. A hostile process with the same UID, privileged mount changes,
 and concurrent external game writes are outside this synthetic experiment;
