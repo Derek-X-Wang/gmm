@@ -808,6 +808,12 @@ fn canonical_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+// The form disk::digest writes: 64 lowercase hexadecimal characters.
+fn canonical_digest(sha256: &str) -> bool {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(sha256, &mut bytes).is_ok() && hex::encode(bytes) == sha256
+}
+
 fn completed(dir: &Dir, receipt: &Restore) -> Result<bool> {
     if !dir.present(COMPLETE)? {
         return Ok(false);
@@ -819,7 +825,8 @@ fn completed(dir: &Dir, receipt: &Restore) -> Result<bool> {
 }
 
 // A restore ends either completed or closed with the live save kept. Refuse a
-// receipt that fits neither, or evidence of both.
+// receipt that fits neither, or evidence of both. The live digest is history:
+// check its form, but never compare it with a save that may have moved on.
 fn kept_live(dir: &Dir, receipt: &Restore) -> Result<Option<KeptLive>> {
     if !dir.present(KEPT_LIVE)? {
         return Ok(None);
@@ -829,6 +836,7 @@ fn kept_live(dir: &Dir, receipt: &Restore) -> Result<Option<KeptLive>> {
         || kept.outcome != KEPT_LIVE_OUTCOME
         || kept.restore != *receipt
         || kept.live.identity != receipt.new.identity
+        || !canonical_digest(&kept.live.sha256)
         || kept.live.sha256 == receipt.new.sha256
     {
         return Err("ambiguous kept-live receipt".into());

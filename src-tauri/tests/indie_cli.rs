@@ -816,11 +816,16 @@ fn closing_and_copying_refuse_unverified_evidence() {
             "sha256": sha256(EDITED),
         },
     });
+    let digest = sha256(EDITED);
     for (pointer, value) in [
         ("/outcome", "completed".into()),
         ("/restore/generation", unknown.as_str().into()),
         ("/live/identity", i.receipt["old"]["identity"].clone()),
         ("/live/sha256", sha256(ORIGINAL).into()),
+        ("/live/sha256", "".into()),
+        ("/live/sha256", digest[..63].into()),
+        ("/live/sha256", format!("g{}", &digest[1..]).into()),
+        ("/live/sha256", digest.to_uppercase().into()),
     ] {
         let mut record = valid.clone();
         *record.pointer_mut(pointer).unwrap() = value;
@@ -831,8 +836,18 @@ fn closing_and_copying_refuse_unverified_evidence() {
         fs::remove_file(&kept).unwrap();
     }
 
-    // With everything back in place the same request is accepted.
+    // With everything back in place the same request is accepted. Damage only
+    // the digest of that real receipt, then find it still valid once put back.
     f.ok(&keep);
+    for damaged in ["", &digest[..63], &format!("g{}", &digest[1..])] {
+        let mut record = read_json(&kept);
+        record["live"]["sha256"] = damaged.into();
+        let record = serde_json::to_vec(&record).unwrap();
+        for args in [&keep[..], &copy, &retry, &backup] {
+            i.refuse_tampered(&kept, &record, args, ambiguous);
+        }
+    }
+    assert_eq!(f.ok(&keep), i.already_closed_message());
     i.refuse_tampered(
         &original.join("slot.dat"),
         b"tampered",
