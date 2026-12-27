@@ -314,31 +314,79 @@ fn malformed_duplicate_and_windows_alias_names_are_rejected() {
 #[test]
 fn foreign_dlc_and_creation_club_labels_are_markers_not_folder_names() {
     let fixture = Fixture::new("Skyrim Special Edition", false);
-    let mut failures = Vec::new();
-    for label in ["DLC: Dawnguard", "Creation Club: ccBGSSSE001-Fish"] {
-        fixture.write("modlist.txt", format!("+Ordinary Mod\r\n*{label}\r\n"));
-        let before = contents(&fixture.root);
-        let actual = fixture.snapshot().map(|input| {
-            input
-                .mods_high_to_low
-                .unwrap()
-                .into_iter()
-                .map(|m| (m.name.name, m.state))
-                .collect::<Vec<_>>()
-        });
-        let expected = Ok(vec![
-            ("Ordinary Mod".to_owned(), ModState::Enabled),
-            (label.to_owned(), ModState::Foreign),
-        ]);
-        if actual != expected {
-            failures.push((label, actual));
-        }
-        assert_eq!(contents(&fixture.root), before, "{label}");
+    fixture.write(
+        "modlist.txt",
+        "+High Mod\r\n*DLC: Dawnguard\r\n-Low Mod\r\n*Creation Club: ccBGSSSE001-Fish\r\n",
+    );
+    fixture.write("plugins.txt", "*Patch.esp\nOff.esp\n");
+    fixture.write("loadorder.txt", "Dawnguard.esm\nPatch.esp\nOff.esp\n");
+    let before = contents(&fixture.root);
+    let input = fixture.snapshot().unwrap();
+    assert_eq!(contents(&fixture.root), before);
+    assert_eq!(
+        input
+            .mods_high_to_low
+            .unwrap()
+            .iter()
+            .map(|m| (m.name.name.as_str(), m.state, m.separator))
+            .collect::<Vec<_>>(),
+        [
+            ("High Mod", ModState::Enabled, false),
+            ("DLC: Dawnguard", ModState::Foreign, false),
+            ("Low Mod", ModState::Disabled, false),
+            ("Creation Club: ccBGSSSE001-Fish", ModState::Foreign, false),
+        ]
+    );
+    assert_eq!(
+        input
+            .plugins
+            .unwrap()
+            .iter()
+            .map(|p| (p.name.name.as_str(), p.enabled))
+            .collect::<Vec<_>>(),
+        [("Patch.esp", true), ("Off.esp", false)]
+    );
+    assert_eq!(
+        input
+            .load_order
+            .unwrap()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Dawnguard.esm", "Patch.esp", "Off.esp"]
+    );
+
+    // One refused row refuses the whole snapshot, even after valid rows.
+    for row in [
+        // Ordinary rows are folder names.
+        "+DLC: Dawnguard",
+        "-DLC: Dawnguard",
+        "+Creation Club: ccBGSSSE001-Fish",
+        "-Creation Club: ccBGSSSE001-Fish",
+        // Only the exact prefixes are labels.
+        "*dlc: Dawnguard",
+        "*DLC:Dawnguard",
+        "*Other: Dawnguard",
+        "*DLC : Dawnguard",
+        // What follows a prefix must still be a safe name.
+        "*DLC: ",
+        "*DLC:  Dawnguard",
+        "*DLC: ..",
+        "*DLC: ../Other",
+        "*DLC: a\\b",
+        "*DLC: C:\\Data",
+        "*DLC: DLC: Dawnguard",
+        "*DLC: CON",
+        "*DLC: Dawnguard.",
+        "*Creation Club: ",
+        "*Creation Club: ../Other",
+        "*Creation Club: name:stream",
+    ] {
+        fixture.write("modlist.txt", format!("+High Mod\r\n{row}\r\n"));
+        assert_eq!(fixture.snapshot(), Err(Error::UnsafePath), "{row}");
     }
-    // The same label on an ordinary mod line stays refused.
-    fixture.write("modlist.txt", "+DLC: Dawnguard\r\n");
-    assert_eq!(fixture.snapshot(), Err(Error::UnsafePath));
-    assert!(failures.is_empty(), "foreign labels refused: {failures:?}");
+    fixture.write("modlist.txt", "*DLC: Dawnguard\n*DLC: DAWNGUARD\n");
+    assert_eq!(fixture.snapshot(), Err(Error::DuplicateName));
 }
 
 #[test]
