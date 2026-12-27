@@ -160,7 +160,7 @@ fn refusal(error: &Error) -> String {
         Error::UnsafePath => {
             "a path or a name is not supported. Give the instance folder as a full path, spelled \
              and capitalised exactly as on disk, with no trailing slash. Not yet supported: \
-             links, non-ASCII or localized names, names containing ~, and 'Unmanaged:' entries."
+             links, non-ASCII or localized names, and names containing ~."
         }
         Error::MissingInstance => "the instance folder was not found.",
         Error::MissingConfig => "ModOrganizer.ini is not in that folder.",

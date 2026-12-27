@@ -23,7 +23,7 @@ impl Fixture {
         fixture.config("[General]\ngameName=Skyrim Special Edition\n");
         fixture.write(
             "modlist.txt",
-            "# generated\r\n+High Mod\r\n-Low Mod\r\n-Group_separator\r\n*DLC: Dawnguard\r\n",
+            "# generated\r\n+High Mod\r\n-Low Mod\r\n-Group_separator\r\n*DLC: Dawnguard\r\n*Unmanaged: LoosePlugin\r\n",
         );
         fixture.write("plugins.txt", "*Patch.esp\r\nOff.esp\r\n");
         fixture.write("loadorder.txt", "Skyrim.esm\r\nPatch.esp\r\nOff.esp\r\n");
@@ -102,6 +102,7 @@ Mods managed by MO2 (highest file priority first; separators not listed)
 
 Entries MO2 does not manage (labels from modlist.txt)
   1. DLC: Dawnguard
+  2. Unmanaged: LoosePlugin
 
 Plugin on/off (plugins.txt; load order is the next list)
   1. [enabled]  Patch.esp
@@ -165,8 +166,8 @@ fn refusals_are_visible_and_repeat_no_input() {
     let fixture = Fixture::new();
     refused(&fixture, "Private Missing", "that profile was not found");
     refused(&fixture, "../Private", "a path or a name is not supported");
-    fixture.write("modlist.txt", "+High Mod\n*Unmanaged: PrivatePlugin\n");
-    refused(&fixture, "Sample Profile", "'Unmanaged:' entries");
+    fixture.write("modlist.txt", "+High Mod\n+Unmanaged: PrivatePlugin\n");
+    refused(&fixture, "Sample Profile", "names containing ~");
     fixture.config(
         "[General]\ngameName=Skyrim Special Edition\n[Settings]\nprofiles_directory=../elsewhere\n",
     );
