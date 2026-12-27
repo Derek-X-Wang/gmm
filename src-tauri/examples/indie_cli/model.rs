@@ -20,6 +20,9 @@ const ACTIVE: &str = "fixture.lock";
 const RECEIPT: &str = "receipt.json";
 const SELECTION: &str = "selection.json";
 const SAVE_SELECTION: &str = "save-selection.json";
+const COMPLETE: &str = "complete.json";
+const KEPT_LIVE: &str = "kept-live.json";
+const KEPT_LIVE_OUTCOME: &str = "closed without completing the restore; live save kept";
 const NOTE: &[u8] = b"GMM synthetic indie fixture v1\n";
 const EXE: &str = "/proc/self/exe";
 
@@ -95,6 +98,16 @@ struct EditedSave {
     name: String,
     live: Fingerprint,
     bytes: Fingerprint,
+}
+
+/// The terminal receipt of an interrupted restore that was closed, not
+/// completed. The live digest is the one seen when it was closed; the save may
+/// be edited afterwards.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptLive {
+    outcome: String,
+    restore: Restore,
+    live: Fingerprint,
 }
 
 pub struct Store {
@@ -405,25 +418,36 @@ impl Store {
         if live.identity != expected {
             return Err("live save file was replaced".into());
         }
+        let (stage_name, stage, receipt) = self.stage_backup(save, &bytes, &live.sha256)?;
+        self.check_save(&receipt.save, &dir)?;
+        live.matches(&dir, SLOT, SAVE_LIMIT)?;
+        self.publish(&stage_name, &stage, &receipt.generation)?;
+        self.read_backup(&receipt.generation, &receipt.save)?;
+        println!("{}", receipt.generation);
+        Ok(())
+    }
+
+    // Stage a complete, uniquely named generation. The caller repeats its own
+    // source checks before publishing it.
+    fn stage_backup(
+        &self,
+        save: SaveDir,
+        bytes: &[u8],
+        sha256: &str,
+    ) -> Result<(String, Dir, Backup)> {
         let (stage_name, stage) = self.stage()?;
-        stage.write(SLOT, &bytes)?;
-        let generation = format!("backup-{}", Ulid::new());
+        stage.write(SLOT, bytes)?;
         let receipt = Backup {
             save,
             directory: stage.identity()?,
-            generation: generation.clone(),
+            generation: format!("backup-{}", Ulid::new()),
             bytes: Fingerprint::of(&stage, SLOT, SAVE_LIMIT)?,
         };
-        if receipt.bytes.sha256 != live.sha256 {
+        if receipt.bytes.sha256 != sha256 {
             return Err("backup content mismatch".into());
         }
         write_json(&stage, RECEIPT, &receipt)?;
-        self.check_save(&receipt.save, &dir)?;
-        live.matches(&dir, SLOT, SAVE_LIMIT)?;
-        self.publish(&stage_name, &stage, &generation)?;
-        self.read_backup(&generation, &receipt.save)?;
-        println!("{generation}");
-        Ok(())
+        Ok((stage_name, stage, receipt))
     }
 
     fn read_backup(&self, generation: &str, save: &SaveDir) -> Result<Vec<u8>> {
@@ -445,8 +469,10 @@ impl Store {
     }
 
     // A generated slot can change inode only through our verified exchanges.
-    // Reconstruct the chain from immutable completion receipts, refusing
-    // forks, gaps, and any unfinished transaction other than the explicit retry.
+    // Reconstruct the chain from immutable terminal receipts, refusing forks,
+    // gaps, and any unfinished transaction other than the explicit retry. A
+    // restore closed by keeping the live save did exchange the slot, so it is
+    // a link in the chain even though it never completed.
     fn live_identity(&self, save: &SaveDir, allowed: Option<&str>) -> Result<Identity> {
         let mut transitions = Vec::new();
         for name in self.root.names()? {
@@ -460,7 +486,7 @@ impl Store {
                 {
                     return Err("ambiguous restore ownership".into());
                 }
-                if completed(&dir, &restore)? {
+                if kept_live(&dir, &restore)?.is_some() || completed(&dir, &restore)? {
                     transitions.push((restore.old.identity, restore.new.identity));
                 } else if allowed != Some(id) {
                     return Err(format!("retry unfinished restore {id} --confirm first").into());
@@ -548,6 +574,13 @@ impl Store {
             self.publish(&stage_name, &stage, &transaction_name)?;
         }
         let (transaction, restore) = self.witness(generation, &save, &bytes)?;
+        if kept_live(&transaction, &restore)?.is_some() {
+            return Err(format!(
+                "restore of {generation} was closed without completing and cannot be retried; \
+                 use copy-backup {generation} for a new restorable backup"
+            )
+            .into());
+        }
         let external_stage = &restore.external_stage;
         self.check_save(&save, &dir)?;
         let live = Fingerprint::of(&dir, SLOT, SAVE_LIMIT)?;
@@ -582,7 +615,7 @@ impl Store {
             return Err("restored bytes do not match backup".into());
         }
         if !completed(&transaction, &restore)? {
-            self.record(&transaction, "complete.json", &restore)?;
+            self.record(&transaction, COMPLETE, &restore)?;
         }
         println!("restored and verified {generation}; pre-restore bytes retained");
         Ok(())
@@ -597,7 +630,7 @@ impl Store {
         let backup = self.read_backup(generation, &save)?;
         let (transaction, restore) = self.witness(generation, &save, &backup)?;
         if completed(&transaction, &restore)? || expected != restore.old.identity {
-            return Err("no unfinished restore of this backup to preserve an edit from".into());
+            return Err("no unfinished restore of this backup".into());
         }
         restore
             .old
@@ -649,6 +682,90 @@ impl Store {
         );
         Ok(())
     }
+
+    // Read a restore that was closed by keeping the live save, verifying the
+    // chain, the original backup and the restore witness. None means that no
+    // such receipt exists; an invalid one is an error.
+    fn closed(&self, generation: &str) -> Result<Option<(Dir, KeptLive, Vec<u8>)>> {
+        backup_id(generation)?;
+        let (save, _) = self.save()?;
+        self.live_identity(&save, Some(generation))?;
+        let bytes = self.read_backup(generation, &save)?;
+        if !self.root.present(&format!("restore-{generation}"))? {
+            return Ok(None);
+        }
+        let (transaction, restore) = self.witness(generation, &save, &bytes)?;
+        Ok(kept_live(&transaction, &restore)?.map(|kept| (transaction, kept, bytes)))
+    }
+
+    /// Close an interrupted restore whose live save was edited, leaving that
+    /// save as it is. This only adds a receipt to the owned transaction. It
+    /// never writes to the save directory and never records a completion.
+    pub fn keep_live_save(&self, generation: &str) -> Result<()> {
+        if let Some((transaction, kept, _)) = self.closed(generation)? {
+            // An earlier request may have died after publishing the receipt.
+            transaction.sync()?;
+            println!(
+                "already closed {generation} without completing it; \
+                 sha256 recorded when closed {}",
+                kept.live.sha256
+            );
+            return Ok(());
+        }
+        let (restore, live, _) = self.edited_live(generation)?;
+        let kept = KeptLive {
+            outcome: KEPT_LIVE_OUTCOME.to_owned(),
+            restore,
+            live,
+        };
+        // Repeat every check, including the live bytes, before publication.
+        let (restore, live, _) = self.edited_live(generation)?;
+        if restore != kept.restore || live != kept.live {
+            return Err("live save or restore witness changed while closing".into());
+        }
+        let transaction = self
+            .root
+            .child(Path::new(&format!("restore-{generation}")))?;
+        if transaction.identity()? != kept.restore.directory {
+            return Err("restore witness changed".into());
+        }
+        // The exclusive rename in record is the only commitment point.
+        self.record(&transaction, KEPT_LIVE, &kept)?;
+        match self.closed(generation)? {
+            Some((_, read, _)) if read == kept => {}
+            _ => return Err("closed restore readback mismatch".into()),
+        }
+        println!(
+            "closed {generation} without completing it; live save kept, sha256 {}; \
+             use copy-backup {generation} for a new restorable backup",
+            kept.live.sha256
+        );
+        Ok(())
+    }
+
+    /// Publish the original bytes of a closed restore's backup as a new,
+    /// independent backup. The closed attempt stays closed, and the live save
+    /// is not touched until someone explicitly restores the new backup.
+    pub fn copy_backup(&self, generation: &str) -> Result<()> {
+        let closed = || -> Result<(Dir, KeptLive, Vec<u8>)> {
+            self.closed(generation)?
+                .ok_or_else(|| "no restore of this backup was closed by keep-live-save".into())
+        };
+        let (_, kept, bytes) = closed()?;
+        let (stage_name, stage, receipt) =
+            self.stage_backup(kept.restore.save.clone(), &bytes, &kept.restore.new.sha256)?;
+        // Repeat every check of the source before publication.
+        let (_, again, bytes_again) = closed()?;
+        if again != kept || bytes_again != bytes {
+            return Err("closed restore or original backup changed while copying".into());
+        }
+        self.publish(&stage_name, &stage, &receipt.generation)?;
+        if self.read_backup(&receipt.generation, &receipt.save)? != bytes {
+            return Err("backup copy readback mismatch".into());
+        }
+        println!("{}", receipt.generation);
+        Ok(())
+    }
 }
 
 fn trusted_descriptor() -> Result<Vec<u8>> {
@@ -691,14 +808,40 @@ fn canonical_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+// The form disk::digest writes: 64 lowercase hexadecimal characters.
+fn canonical_digest(sha256: &str) -> bool {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(sha256, &mut bytes).is_ok() && hex::encode(bytes) == sha256
+}
+
 fn completed(dir: &Dir, receipt: &Restore) -> Result<bool> {
-    if !dir.present("complete.json")? {
+    if !dir.present(COMPLETE)? {
         return Ok(false);
     }
-    if json::<Restore>(dir, "complete.json")? != *receipt {
+    if json::<Restore>(dir, COMPLETE)? != *receipt {
         return Err("ambiguous completion receipt".into());
     }
     Ok(true)
+}
+
+// A restore ends either completed or closed with the live save kept. Refuse a
+// receipt that fits neither, or evidence of both. The live digest is history:
+// check its form, but never compare it with a save that may have moved on.
+fn kept_live(dir: &Dir, receipt: &Restore) -> Result<Option<KeptLive>> {
+    if !dir.present(KEPT_LIVE)? {
+        return Ok(None);
+    }
+    let kept: KeptLive = json(dir, KEPT_LIVE)?;
+    if dir.present(COMPLETE)?
+        || kept.outcome != KEPT_LIVE_OUTCOME
+        || kept.restore != *receipt
+        || kept.live.identity != receipt.new.identity
+        || !canonical_digest(&kept.live.sha256)
+        || kept.live.sha256 == receipt.new.sha256
+    {
+        return Err("ambiguous kept-live receipt".into());
+    }
+    Ok(Some(kept))
 }
 
 fn json<T: DeserializeOwned>(dir: &Dir, name: &str) -> Result<T> {
