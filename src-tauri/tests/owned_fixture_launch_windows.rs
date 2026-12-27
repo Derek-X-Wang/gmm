@@ -1,7 +1,7 @@
-//! Narrow Windows capability check: launch one harmless fixture from a
+//! Narrow Windows capability checks: launch a harmless fixture from a
 //! directory the test owns, by its exact path, and confirm what ran.
 //!
-//! The fixture is a copy of the existing `concurrency-probe` helper in its
+//! The first fixture is a copy of the existing `concurrency-probe` helper in its
 //! `hold-process` mode, which opens no database or Library: it prints one
 //! readiness line, waits for stdin to close, and exits.
 //!
@@ -9,12 +9,20 @@
 //! `--name value` pairs, so this does not prove the child received *only* what
 //! the parent passed. A wrong path is refused by the OS because nothing is
 //! there; this is not a policy against a different executable at another path.
-//! No environment scrubbing, restore or indie runtime is covered.
+//! No environment scrubbing or restore is covered.
+//!
+//! The second is a copy of the `indie_cli` example, which on Windows runs only
+//! its inert `--synthetic-fixture` mode. It prints only when that is its sole
+//! argument, so its output is the confirmation that it received exactly that.
+//! The directory checks see test-owned directories only; they are not a trace
+//! of every file the process could open.
 
 #![cfg(windows)]
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead as _, BufReader};
+use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -89,12 +97,18 @@ struct Owned {
 impl Owned {
     /// Only `spawn` itself returns an error; every later failure panics with
     /// the guard already in place.
-    fn spawn(exe: &Path, cwd: &Path, args: &[&str]) -> io::Result<Self> {
+    fn spawn(
+        exe: &Path,
+        cwd: &Path,
+        args: &[impl AsRef<OsStr>],
+        stderr: Stdio,
+    ) -> io::Result<Self> {
         let child = Command::new(exe)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()?;
         let mut owned = Self {
             child,
@@ -195,12 +209,13 @@ fn owned_fixture_launches_by_exact_path_and_confirms_readiness_and_exit() {
 
     let wrong = owned.path().join("wrong").join(HELPER);
     // An unexpected success is guarded like any other child.
-    match Owned::spawn(&wrong, owned.path(), &args) {
+    match Owned::spawn(&wrong, owned.path(), &args, Stdio::inherit()) {
         Ok(_unexpected) => panic!("a wrong path must not launch"),
         Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
     }
 
-    let mut fixture = Owned::spawn(&exe, owned.path(), &args).expect("spawn owned fixture");
+    let mut fixture =
+        Owned::spawn(&exe, owned.path(), &args, Stdio::inherit()).expect("spawn owned fixture");
     assert_eq!(fixture.line()["ok"], true, "readiness");
     assert!(
         fixture.child.try_wait().expect("poll").is_none(),
@@ -214,7 +229,8 @@ fn owned_fixture_launches_by_exact_path_and_confirms_readiness_and_exit() {
 
     let mut extra = args.to_vec();
     extra.push("unexpected");
-    let mut refused = Owned::spawn(&exe, owned.path(), &extra).expect("spawn owned fixture");
+    let mut refused =
+        Owned::spawn(&exe, owned.path(), &extra, Stdio::inherit()).expect("spawn owned fixture");
     assert_eq!(refused.line()["ok"], false, "extra argument");
     assert_eq!(refused.exit_code(), Some(1));
 
@@ -222,4 +238,75 @@ fn owned_fixture_launches_by_exact_path_and_confirms_readiness_and_exit() {
         let error = fs::symlink_metadata(untouched).expect_err("fixture must not create state");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
+}
+
+#[test]
+fn owned_indie_example_runs_only_for_the_exact_fixture_argument() {
+    // `cargo test --workspace` builds examples; `cargo build --workspace` does not.
+    let built =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/examples/indie_cli.exe");
+    let owned = TempDir::new().expect("owned directory");
+    let outputs = TempDir::new().expect("owned outputs");
+    let exe = owned.path().join("indie_cli.exe");
+    fs::copy(&built, &exe).expect("run `cargo build --example indie_cli` before this test");
+    let stderr = outputs.path().join("stderr.txt");
+    let spawn = |args: &[OsString]| {
+        let file = fs::File::create(&stderr).expect("owned stderr file");
+        Owned::spawn(&exe, owned.path(), args, file.into()).expect("spawn owned fixture")
+    };
+    let exact = OsString::from("--synthetic-fixture");
+
+    let mut fixture = spawn(std::slice::from_ref(&exact));
+    assert_eq!(
+        fixture.receive(TIMEOUT).expect("readiness"),
+        "synthetic fixture running"
+    );
+    assert!(
+        fixture.child.try_wait().expect("poll").is_none(),
+        "fixture must still be running at readiness"
+    );
+    let running = fs::canonicalize(image_path(&fixture.child)).expect("running image");
+    assert_eq!(running, fs::canonicalize(&exe).expect("owned copy"));
+    assert_eq!(
+        fixture.receive(TIMEOUT).expect("completion"),
+        "synthetic fixture finished"
+    );
+    assert_eq!(fixture.exit_code(), Some(0));
+    assert_eq!(fs::read_to_string(&stderr).expect("stderr"), "");
+
+    let data = outputs.path().join("data");
+    let word = |text: &str| OsString::from(text);
+    let refused = [
+        vec![],
+        vec![word("")],
+        vec![word("--synthetic-fixtur")],
+        vec![word("--Synthetic-Fixture")],
+        vec![word("--synthetic-fixture ")],
+        vec![word("--synthetic-fixture=1")],
+        // An unpaired surrogate: not valid Unicode.
+        vec![OsString::from_wide(&[0xD800])],
+        vec![exact.clone(), word("")],
+        vec![exact.clone(), word("extra")],
+        vec![exact.clone(), exact.clone()],
+        vec![word("extra"), exact.clone()],
+        vec![word("--data-dir"), data.clone().into(), word("init")],
+    ];
+    for args in refused {
+        let mut child = spawn(&args);
+        // `exit_code` also requires that nothing was written to stdout.
+        assert_eq!(child.exit_code(), Some(1), "{args:?}");
+        assert_eq!(
+            fs::read_to_string(&stderr).expect("stderr"),
+            "indie experiment: Linux only; no operation performed\n",
+            "{args:?}"
+        );
+    }
+
+    let error = fs::symlink_metadata(&data).expect_err("no data directory");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let left: Vec<OsString> = fs::read_dir(owned.path())
+        .expect("owned directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, [OsString::from("indie_cli.exe")]);
 }

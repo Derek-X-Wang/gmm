@@ -2,7 +2,6 @@ mod fs;
 mod model;
 
 use std::path::Path;
-use std::time::Duration;
 
 use model::Store;
 
@@ -10,10 +9,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--synthetic-fixture"] {
-        println!("synthetic fixture running");
-        std::thread::sleep(Duration::from_secs(5));
-        println!("synthetic fixture finished");
+    if args == [crate::fixture::ARGUMENT] {
+        crate::fixture::run();
         return Ok(());
     }
     let [flag, data, command @ ..] = args.as_slice() else {
