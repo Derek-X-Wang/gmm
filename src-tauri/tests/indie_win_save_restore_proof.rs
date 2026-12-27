@@ -43,7 +43,7 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use gmm_lib::core::instance_lock::{self, LOCK_FILE_NAME};
@@ -269,19 +269,6 @@ fn spawn_line_reader(stream: impl io::Read + Send + 'static) -> Receiver<String>
     receive
 }
 
-fn read_line_matching(stream: &Receiver<String>, prefix: &str) -> String {
-    let deadline = Instant::now() + TIMEOUT;
-    let mut seen = Vec::new();
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match stream.recv_timeout(remaining) {
-            Ok(line) if line.starts_with(prefix) => return line,
-            Ok(line) => seen.push(line),
-            Err(error) => panic!("no line starting with {prefix:?} ({error}); saw {seen:?}"),
-        }
-    }
-}
-
 struct OwnedChild {
     phase: &'static str,
     child: Child,
@@ -358,6 +345,59 @@ impl OwnedChild {
         let stdin = self.stdin.as_mut().expect("child stdin open");
         writeln!(stdin, "{text}").expect("write control line");
         stdin.flush().expect("flush control line");
+    }
+
+    fn drain_stderr_bounded(&mut self, wait_exit: bool) -> (Option<i32>, Vec<String>) {
+        const MAX_STDERR_LINES: usize = 64;
+        let mut errs = Vec::new();
+        if wait_exit {
+            let deadline = Instant::now() + CLEANUP_TIMEOUT;
+            let _ = wait_handle(self.child.as_raw_handle(), CLEANUP_TIMEOUT);
+            while errs.len() < MAX_STDERR_LINES {
+                match self
+                    .stderr
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(line) => errs.push(line),
+                    Err(_) => break,
+                }
+            }
+        } else {
+            while errs.len() < MAX_STDERR_LINES {
+                match self.stderr.try_recv() {
+                    Ok(line) => errs.push(line),
+                    Err(_) => break,
+                }
+            }
+        }
+        let exit_code = self
+            .child
+            .try_wait()
+            .ok()
+            .flatten()
+            .and_then(|status| status.code());
+        (exit_code, errs)
+    }
+
+    fn expect_stdout_line(&mut self, prefix: &str) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.stdout.recv_timeout(remaining) {
+                Ok(line) if line.starts_with(prefix) => return line,
+                Ok(line) => seen.push(line),
+                Err(error) => {
+                    let disconnected = error == RecvTimeoutError::Disconnected;
+                    let (exit_code, stderr_lines) = self.drain_stderr_bounded(disconnected);
+                    panic!(
+                        "phase {}: no line starting with {prefix:?} ({error}); \
+                         exit_code={exit_code:?}; stdout={seen:?}; stderr={stderr_lines:?}",
+                        self.phase
+                    );
+                }
+            }
+        }
     }
 
     fn terminate_verified(&mut self, exit_code: u32) {
@@ -458,12 +498,15 @@ impl Drop for OwnedChild {
     }
 }
 
+/// Stable NTFS object identity across renames (`dwVolumeSerialNumber` + 64-bit
+/// `nFileIndex`). Deliberately excludes `ftCreationTime`, which NTFS filename
+/// tunneling (KB 172190 / MS-FSA) can copy from a recent occupant when renaming
+/// onto a recently vacated name; full SHA-256/byte checks and single-link /
+/// non-reparse checks remain enforced on every read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FileIdentity {
     volume_serial: u32,
     file_index: u64,
-    created_low: u32,
-    created_high: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,8 +640,6 @@ fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
     FileIdentity {
         volume_serial: info.dwVolumeSerialNumber,
         file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        created_low: info.ftCreationTime.dwLowDateTime,
-        created_high: info.ftCreationTime.dwHighDateTime,
     }
 }
 
@@ -1356,7 +1397,7 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
         &save_path,
         &backup_id,
     );
-    let ready = read_line_matching(&child1.stdout, READY_PARKED_PREFIX);
+    let ready = child1.expect_stdout_line(READY_PARKED_PREFIX);
     let mut parts = ready
         .strip_prefix(READY_PARKED_PREFIX)
         .expect("parked prefix")
@@ -1413,7 +1454,7 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
         &save_path,
         &backup_id,
     );
-    let _ = read_line_matching(&child2.stdout, READY_BEFORE_PUBLISH);
+    let _ = child2.expect_stdout_line(READY_BEFORE_PUBLISH);
     evidence("handshake-before-second-rename");
 
     // Plant late synthetic colliding file while Child 2 is paused after vacant check.
@@ -1428,7 +1469,7 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
     };
 
     child2.send_line("resume");
-    let collision_line = read_line_matching(&child2.stdout, COLLISION_PREFIX);
+    let collision_line = child2.expect_stdout_line(COLLISION_PREFIX);
     let collision_code = child2.wait_exit_code();
     assert_eq!(
         collision_code, EXIT_COLLISION,
@@ -1494,7 +1535,7 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
         &save_path,
         &backup_id,
     );
-    let _ = read_line_matching(&child3.stdout, COMPLETED_LINE);
+    let _ = child3.expect_stdout_line(COMPLETED_LINE);
     assert_eq!(
         child3.wait_exit_code(),
         0,
@@ -1544,7 +1585,7 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
         &save_path,
         &backup_id,
     );
-    let _ = read_line_matching(&child4.stdout, REREAD_LINE);
+    let _ = child4.expect_stdout_line(REREAD_LINE);
     assert_eq!(child4.wait_exit_code(), 0, "idempotent reread must succeed");
     evidence("verified-idempotent-reread");
 
