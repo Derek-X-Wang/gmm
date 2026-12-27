@@ -1,0 +1,76 @@
+# First use of a ZIP game: isolated Windows experiment
+
+Windows only, on local NTFS. On other systems the tool refuses and does
+nothing. It has been tested with generated files only. Do not point it at real
+games or saves yet. It is separate from GMM's app, CLI, database and library,
+and is not part of any installer or release.
+
+Each step is its own command. All paths must be full and exactly spelled.
+
+```powershell
+cd src-tauri
+cargo build --locked --example indie_first_use
+$tool = "target\debug\examples\indie_first_use.exe"
+& $tool inspect C:\scratch\generated.zip          # prints the ZIP's SHA-256 and files
+& $tool init C:\scratch\state                     # must not exist yet
+& $tool import C:\scratch\state C:\scratch\generated.zip SHA256
+& $tool launch C:\scratch\state bin/program.exe   # always refused, see below
+& $tool backup C:\scratch\state C:\scratch\save\slot.dat main
+& $tool list C:\scratch\state                     # verifies every backup
+```
+
+| Command | Reads | Writes |
+|---|---|---|
+| `inspect` | the ZIP | nothing |
+| `init` | the parent directory | a new private state directory |
+| `import` | the ZIP | `game` in the state directory |
+| `launch` | `game` | nothing |
+| `backup` | the save file | a new `save-LABEL-ID` in the state directory |
+| `list` | all backups | nothing |
+
+## What is enforced
+
+- **Inputs are only read.** While in use, nobody else can write, rename or
+  delete them. A file that a program has open for writing is refused.
+- **One spelling.** Links, junctions, hard links, short names, other letter
+  case, streams, relative paths and network paths are refused.
+- **The ZIP must be unambiguous.** `archive.rs` refuses traversal, links,
+  duplicate names, device names, non-ASCII names, comments, encryption, ZIP64,
+  hidden data and headers that disagree. Some valid ZIPs are refused too.
+  GMM's own planner and extractor then run on a private copy, and the result
+  must match the plan.
+- **Limits apply before anything is written**, and again whenever imported
+  files are read back: 256 entries, 240 bytes and 16 levels in one path, 1,024
+  files and directories including implied ones, 64 KiB of paths together, and
+  64 MiB each for the ZIP and for all extracted files together.
+- **Import takes the digest that `inspect` printed**, and starts nothing.
+- **Writes are staged.** A finished stage is verified and renamed to its final
+  name without ever replacing anything. A failed or interrupted run leaves a
+  `stage-` directory and changes nothing else. Run the command again. Nothing
+  is deleted, so remove old stages by hand.
+- **The state directory is private.** Owner and access list are set when it is
+  created and checked by every command.
+- **Every use re-verifies** the recorded file identities and SHA-256 digests.
+
+## Launch is refused
+
+`State::start` runs a program only if its caller vouches for the exact set of
+imported files, by path and SHA-256. The tool has no such set, so `launch`
+always refuses. Only the test supplies one, for the inert `indie_cli` fixture.
+It is then created suspended in a kill-on-close job with an empty environment
+and three inherited handles, and resumed only if its running image is the held
+file. While it runs, every other command on that state directory is refused.
+
+This does not make unknown programs safe: a started program has all the rights
+of the user. Before launch can be enabled, someone must decide which programs
+to trust and how that is recorded, and whether they need to be sandboxed.
+
+## Not covered
+
+Restoring a save is refused on Windows. To go back, copy a backup's file by
+hand; the original save is never changed by this tool. Also not covered: saves
+made of several files, other processes of the same user, administrators, power
+loss, and files that a virus scanner blocks for more than two seconds.
+
+`GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH` ends the process between staging
+and publishing. It exists for the test.
