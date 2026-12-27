@@ -6,20 +6,32 @@
 //! of the same user are not kept out.
 
 use std::ffi::{c_void, OsStr};
-use std::fs::OpenOptions;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek as _, Write as _};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::ptr;
 
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::windows_files::{create_dir, directory_identity, AnchoredDir, ALL_SHARE};
+use crate::windows_files::{
+    create_dir, directory_identity, ntstatus_to_io, read_open_regular, regular_identity,
+    require_simple_name, AnchoredDir, Fingerprint, ALL_SHARE, FILE_NON_DIRECTORY_FILE,
+    FILE_READ_DATA,
+};
+
+const OPEN_FILE: u32 =
+    FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+const READ_FILE: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
 const TOKEN_QUERY: u32 = 0x8;
 const TOKEN_USER: i32 = 1;
@@ -163,6 +175,22 @@ fn owner_only() -> io::Result<Local> {
     descriptor(&format!("O:{user}D:P(A;OICI;FA;;;{user})"))
 }
 
+/// Compare the complete owner and DACL. Old children have the same single
+/// grant as their parent, with the inherited ACE flag and an unprotected DACL.
+fn matches_policy(actual: &str, user: &str, directory: bool, child: bool) -> io::Result<bool> {
+    let flags = if directory { "OICI" } else { "" };
+    let expected = |dacl: &str, ace_flags: &str| {
+        describe(&descriptor(&format!(
+            "O:{user}D:{dacl}(A;{ace_flags};FA;;;{user})"
+        ))?)
+    };
+    if actual == expected("P", flags)? {
+        return Ok(true);
+    }
+    let inherited = format!("{flags}ID");
+    Ok(child && (actual == expected("AI", &inherited)? || actual == expected("", &inherited)?))
+}
+
 /// Create a new private directory. It never exists with other permissions.
 pub fn create(parent: &AnchoredDir, name: &str) -> io::Result<AnchoredDir> {
     let security = owner_only()?;
@@ -181,6 +209,10 @@ pub fn verify(dir: &AnchoredDir) -> io::Result<()> {
     if directory_identity(&file)? != dir.identity {
         return Err(io::Error::other("directory changed while it was checked"));
     }
+    verify_handle(&file, true, false)
+}
+
+fn security_of(file: &File) -> io::Result<String> {
     let mut raw = ptr::null_mut();
     // SAFETY: the handle is live with READ_CONTROL, unused outputs may be null
     // and `raw` receives an allocation that we own.
@@ -199,11 +231,175 @@ pub fn verify(dir: &AnchoredDir) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let actual = describe(&Local(raw))?;
-    if actual != describe(&owner_only()?)? {
-        return Err(io::Error::other(format!(
-            "the state directory is not private to the current user: {actual}"
-        )));
+    describe(&Local(raw))
+}
+
+fn verify_handle(file: &File, directory: bool, child: bool) -> io::Result<()> {
+    if !matches_policy(&security_of(file)?, &current_user()?, directory, child)? {
+        return Err(io::Error::other(
+            "the object is not private to the current user",
+        ));
     }
     Ok(())
+}
+
+/// The security descriptor is read through the same anchored directory handle.
+pub fn open_directory(parent: &AnchoredDir, name: &str) -> io::Result<AnchoredDir> {
+    let dir = parent.open_child_dir_with_access(name, READ_CONTROL)?;
+    verify_handle(&dir.handle, true, true)?;
+    Ok(dir)
+}
+
+/// Verify the owner and DACL before reading any bytes through this handle.
+pub fn read_file(parent: &AnchoredDir, name: &str) -> io::Result<(Fingerprint, Vec<u8>)> {
+    require_simple_name(name)?;
+    let file = parent
+        .nt_open_relative(name, READ_FILE, FILE_SHARE_READ, OPEN_FILE)
+        .map_err(ntstatus_to_io)?;
+    regular_identity(&file)?;
+    verify_handle(&file, false, true)?;
+    read_open_regular(&file)
+}
+
+/// New backups have an explicit owner and owner-only DACL from creation.
+/// Verify it before writing the first byte, then read back on that same handle.
+pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<Fingerprint> {
+    let user = current_user()?;
+    let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
+    require_simple_name(name)?;
+    let mut file = parent
+        .nt_relative(
+            name,
+            READ_FILE | FILE_WRITE_DATA,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            OPEN_FILE,
+            security.0,
+        )
+        .map_err(ntstatus_to_io)?;
+    regular_identity(&file)?;
+    verify_handle(&file, false, true)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    file.rewind()?;
+    let (fingerprint, readback) = read_open_regular(&file)?;
+    if readback != bytes {
+        return Err(io::Error::other("write readback mismatch"));
+    }
+    Ok(fingerprint)
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    // Supply only the owner at creation so NTFS inherits the old DACL. This
+    // also works when the test worker's default owner is an administrator group.
+    pub fn inherited_dir(parent: &AnchoredDir, name: &str) -> AnchoredDir {
+        let security = descriptor(&format!("O:{}", current_user().unwrap())).unwrap();
+        let dir = create_dir(parent, name, security.0).unwrap();
+        let checked = open_directory(parent, name).unwrap();
+        assert!(security_of(&checked.handle).unwrap().contains("ID;FA;"));
+        dir
+    }
+
+    pub fn file(parent: &AnchoredDir, name: &str, bytes: &[u8], restricted: bool) -> Fingerprint {
+        let user = current_user().unwrap();
+        let sddl = if restricted {
+            // A narrower grant to the worker only. No other principal receives access.
+            format!("O:{user}D:P(A;;FRFW;;;{user})")
+        } else {
+            format!("O:{user}")
+        };
+        let security = descriptor(&sddl).unwrap();
+        let mut file = parent
+            .nt_relative(
+                name,
+                READ_FILE | FILE_WRITE_DATA,
+                FILE_SHARE_READ,
+                FILE_CREATE,
+                OPEN_FILE,
+                security.0,
+            )
+            .map_err(ntstatus_to_io)
+            .unwrap();
+        let actual = security_of(&file).unwrap();
+        if restricted {
+            assert_eq!(actual, describe(&security).unwrap());
+        } else {
+            assert!(actual.contains("ID;FA;"));
+            verify_handle(&file, false, true).unwrap();
+        }
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        file.rewind().unwrap();
+        read_open_regular(&file).unwrap().0
+    }
+
+    pub fn file_policy(parent: &AnchoredDir, name: &str) -> String {
+        let file = parent
+            .nt_open_relative(name, READ_FILE, FILE_SHARE_READ, OPEN_FILE)
+            .map_err(ntstatus_to_io)
+            .unwrap();
+        security_of(&file).unwrap()
+    }
+
+    #[test]
+    fn owner_only_policy_refuses_mismatched_ownership_and_permissions() {
+        // Generated policy values, no real accounts or permission changes.
+        let user = "S-1-5-21-100-200-300-1001";
+        let other = "S-1-5-21-100-200-300-1002";
+        let check = |sddl: String, directory: bool, child: bool| {
+            matches_policy(
+                &describe(&descriptor(&sddl).unwrap()).unwrap(),
+                user,
+                directory,
+                child,
+            )
+            .unwrap()
+        };
+        assert!(check(
+            format!("O:{user}D:P(A;OICI;FA;;;{user})"),
+            true,
+            false
+        ));
+        assert!(check(
+            format!("O:{user}D:AI(A;OICIID;FA;;;{user})"),
+            true,
+            true
+        ));
+        assert!(check(
+            format!("O:{user}D:AI(A;ID;FA;;;{user})"),
+            false,
+            true
+        ));
+        assert!(check(format!("O:{user}D:(A;ID;FA;;;{user})"), false, true));
+        assert!(check(format!("O:{user}D:P(A;;FA;;;{user})"), false, true));
+        assert!(!check(format!("O:{other}D:P(A;;FA;;;{user})"), false, true));
+        assert!(!check(
+            format!("O:{user}D:P(A;;FRFW;;;{user})"),
+            false,
+            true
+        ));
+        assert!(!check(
+            format!("O:{user}D:AI(A;ID;FA;;;{other})"),
+            false,
+            true
+        ));
+        assert!(!check(
+            format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FR;;;{other})"),
+            true,
+            true
+        ));
+        assert!(!check(
+            format!("O:{other}D:P(A;OICI;FA;;;{user})"),
+            true,
+            true
+        ));
+        assert!(!check(
+            format!("O:{user}D:AI(A;OICIID;FA;;;{user})"),
+            true,
+            false
+        ));
+    }
 }

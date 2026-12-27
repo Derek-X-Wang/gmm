@@ -553,8 +553,10 @@ impl State {
         archive::Budget::default().charge(&source.name)?;
 
         let id = format!("{SAVE_PREFIX}{label}-{}", Ulid::new());
-        let (stage_name, stage, content) = self.stage()?;
-        let file = content.write_new_synced(&source.name, &source.bytes)?;
+        let stage_name = format!("stage-{}", Ulid::new());
+        let stage = private::create(self.root(), &stage_name)?;
+        let content = private::create(&stage, CONTENT)?;
+        let file = private::write_file(&content, &source.name, &source.bytes)?;
         let record = Save {
             owner: self.owner.clone(),
             directory: stage.identity,
@@ -566,9 +568,12 @@ impl State {
             size: source.bytes.len() as u64,
             file,
         };
-        stage.write_new_json(RECEIPT, &record)?;
+        private::write_file(&stage, RECEIPT, &serde_json::to_vec(&record)?)?;
         source.check_unchanged()?;
         drop((content, stage));
+        if self.save_at(&stage_name, &id)? != record {
+            return Err("the backup changed while it was staged".into());
+        }
         self.publish(&stage_name, record.directory, &id)?;
         if self.save(&id)? != record {
             return Err("the backup changed while it was published".into());
@@ -580,21 +585,32 @@ impl State {
 
     /// Verify one backup from disk.
     fn save(&self, id: &str) -> Result<Save> {
-        let dir = self.root().open_child_dir(id)?;
-        let save: Save = dir.read_json(RECEIPT)?;
-        let content = dir.open_child_dir(CONTENT)?;
-        let tree = Tree::hold(&content)?;
-        let expected = [GameFile {
-            path: save.name.clone(),
-            file: save.file.clone(),
-        }];
+        self.save_at(id, id)
+            .map_err(|error| format!("backup {id}: {error}").into())
+    }
+
+    fn save_at(&self, name: &str, id: &str) -> Result<Save> {
+        let dir = private::open_directory(self.root(), name)?;
+        let (_, receipt) = private::read_file(&dir, RECEIPT)?;
+        let save: Save = serde_json::from_slice(&receipt)?;
+        let content = private::open_directory(&dir, CONTENT)?;
         if save.owner != self.owner
             || save.id != id
             || save.directory != dir.identity
             || save.content != content.identity
-            || !tree.directories.is_empty()
-            || tree.files != expected
         {
+            return Err(format!("backup {id} changed").into());
+        }
+        // A backup has exactly one save file. Check the name before opening
+        // it, and refuse unexpected entries without reading any of their bytes.
+        archive::Budget::default().charge(&save.name)?;
+        let mut entries = fs::read_dir(&content.path)?;
+        let entry = entries.next().transpose()?.ok_or("the backup is empty")?;
+        if entry.file_name() != std::ffi::OsStr::new(&save.name) || entries.next().is_some() {
+            return Err(format!("backup {id} changed").into());
+        }
+        let (file, bytes) = private::read_file(&content, &save.name)?;
+        if file != save.file || bytes.len() as u64 != save.size {
             return Err(format!("backup {id} changed").into());
         }
         Ok(save)
@@ -638,4 +654,77 @@ pub struct Running {
     pub child: Fixture,
     _tree: Tree,
     _content: AnchoredDir,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use private::fixtures;
+
+    #[test]
+    fn inherited_backups_remain_valid_and_restrictive_policy_is_not_repaired() {
+        let scratch = tempfile::tempdir().unwrap();
+        let exact = fs::canonicalize(scratch.path()).unwrap();
+        let base = Path::new(exact.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let root = base.join("state");
+        let inputs = base.join("inputs");
+        fs::create_dir(&inputs).unwrap();
+        let source = inputs.join("slot.dat");
+        let original = b"generated legacy save";
+        fs::write(&source, original).unwrap();
+        init(&root).unwrap();
+        let state = State::open(&root).unwrap();
+
+        // Construct the old receipt layout with genuine inherited permissions.
+        let legacy = |id: &str, restricted: bool| {
+            let source = Source::open(&source).unwrap();
+            let dir = fixtures::inherited_dir(state.root(), id);
+            let content = fixtures::inherited_dir(&dir, CONTENT);
+            let record = Save {
+                owner: state.owner.clone(),
+                directory: dir.identity,
+                content: content.identity,
+                id: id.into(),
+                source_path: source.path,
+                source: source.identity,
+                name: source.name,
+                size: source.bytes.len() as u64,
+                file: fixtures::file(&content, "slot.dat", &source.bytes, restricted),
+            };
+            fixtures::file(&dir, RECEIPT, &serde_json::to_vec(&record).unwrap(), false);
+            record
+        };
+        let old_id = format!("save-legacy-{}", Ulid::new());
+        let old = legacy(&old_id, false);
+        assert_eq!(state.save(&old_id).unwrap(), old);
+        let old_file = root.join(&old_id).join(CONTENT).join("slot.dat");
+        let old_receipt = fs::read(root.join(&old_id).join(RECEIPT)).unwrap();
+        let updated = b"generated newer save";
+        fs::write(&source, updated).unwrap();
+        state.backup(&source, "new").unwrap();
+        state.list().unwrap();
+        assert_eq!(fs::read(&old_file).unwrap(), original);
+        assert_eq!(
+            fs::read(root.join(&old_id).join(RECEIPT)).unwrap(),
+            old_receipt
+        );
+        assert_eq!(fs::read(&source).unwrap(), updated);
+
+        // A worker-owned generated backup with a narrower grant is refused.
+        // It was born with that descriptor; no existing ACL is ever edited.
+        let refused_id = format!("save-refused-{}", Ulid::new());
+        legacy(&refused_id, true);
+        let dir = private::open_directory(state.root(), &refused_id).unwrap();
+        let content = private::open_directory(&dir, CONTENT).unwrap();
+        let policy = fixtures::file_policy(&content, "slot.dat");
+        let receipt = fs::read(dir.path.join(RECEIPT)).unwrap();
+        let refusal = state.save(&refused_id).unwrap_err().to_string();
+        assert!(refusal.contains("not private"), "{refusal}");
+        assert!(state.list().unwrap_err().to_string().contains(&refused_id));
+        assert_eq!(fixtures::file_policy(&content, "slot.dat"), policy);
+        assert_eq!(fs::read(content.path.join("slot.dat")).unwrap(), updated);
+        assert_eq!(fs::read(dir.path.join(RECEIPT)).unwrap(), receipt);
+        assert_eq!(fs::read(old_file).unwrap(), original);
+        assert_eq!(fs::read(source).unwrap(), updated);
+    }
 }
