@@ -269,10 +269,14 @@ impl AnchoredDir {
     }
 
     pub fn open_child_dir(&self, name: &str) -> io::Result<Self> {
+        self.open_child_dir_with_access(name, 0)
+    }
+
+    pub fn open_child_dir_with_access(&self, name: &str, extra_access: u32) -> io::Result<Self> {
         let handle = self
             .nt_open_relative(
                 name,
-                DIR_ACCESS,
+                DIR_ACCESS | extra_access,
                 DIR_SHARE,
                 FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             )
@@ -332,22 +336,7 @@ impl AnchoredDir {
                 FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             )
             .map_err(ntstatus_to_io)?;
-        let identity = regular_identity(&file)?;
-        let mut bytes = Vec::new();
-        (&file).take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > READ_LIMIT {
-            return Err(io::Error::other("file exceeds the read limit"));
-        }
-        if regular_identity(&file)? != identity {
-            return Err(io::Error::other("file identity changed during read"));
-        }
-        Ok((
-            Fingerprint {
-                identity,
-                sha256: sha256_hex(&bytes),
-            },
-            bytes,
-        ))
+        read_open_regular(&file)
     }
 
     pub fn write_new_synced(&self, name: &str, bytes: &[u8]) -> io::Result<Fingerprint> {
@@ -469,6 +458,26 @@ impl AnchoredDir {
         }
         Ok(())
     }
+}
+
+/// Read an already-open regular file, preserving a caller's handle checks.
+pub fn read_open_regular(file: &File) -> io::Result<(Fingerprint, Vec<u8>)> {
+    let identity = regular_identity(file)?;
+    let mut bytes = Vec::new();
+    file.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > READ_LIMIT {
+        return Err(io::Error::other("file exceeds the read limit"));
+    }
+    if regular_identity(file)? != identity {
+        return Err(io::Error::other("file identity changed during read"));
+    }
+    Ok((
+        Fingerprint {
+            identity,
+            sha256: sha256_hex(&bytes),
+        },
+        bytes,
+    ))
 }
 
 pub fn ntstatus_to_io(status: i32) -> io::Error {

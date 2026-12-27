@@ -49,7 +49,11 @@ $tool = "target\debug\examples\indie_first_use.exe"
   `stage-` directory and changes nothing else. Run the command again. Nothing
   is deleted, so remove old stages by hand.
 - **The state directory is private.** Owner and access list are set when it is
-  created and checked by every command.
+  created and checked by every command. A backup's two directories, receipt
+  and save file must also have the current user as owner and a single
+  full-access grant to that user. New backups set this policy at creation.
+  Existing backups with the same inherited owner-only grant remain valid.
+  A different or unreadable permission policy causes refusal without repair.
 - **Every use re-verifies** the recorded file identities and SHA-256 digests.
 
 ## Launch is refused
