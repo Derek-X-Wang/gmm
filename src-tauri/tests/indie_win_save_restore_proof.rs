@@ -1,5 +1,10 @@
-//! Isolated native Windows save-side capability proof for a witnessed two-step,
-//! same-directory, no-overwrite NTFS restore sequence.
+//! One isolated native Windows flow over generated data: a generated ZIP, one
+//! launch of the inert fixture, then a witnessed two-step, same-directory,
+//! no-overwrite NTFS restore of a generated save.
+//!
+//! The launch phase, its checks and its own limits are in
+//! `indie_win_save_restore_proof/launch.rs`. It runs after the backup is taken
+//! and must leave the state and save trees unchanged.
 //!
 //! What this proves on native Windows (local NTFS, generated temporary files only):
 //! - A synced, process-restart-durable witness (`receipt.json` + independent
@@ -25,12 +30,18 @@
 //! What this explicitly does NOT claim:
 //! - No NTFS ACL / user-privacy isolation (`0o700`/`0o600` equivalent).
 //! - No directory `fsync` or power-loss / hardware write-cache durability.
-//! - No real game or player restore implementation, and no launch coverage.
+//! - No real game, no player restore implementation, and no `indie_cli` launch
+//!   or restore command: those stay refused on Windows.
 //! - No defense against concurrent hostile writers or unprivileged AV/desktop
 //!   interference (`windows-latest` runs elevated).
 //! - Windows-only; compiles away on non-Windows hosts.
 
 #![cfg(windows)]
+
+#[path = "indie_win_save_restore_proof/launch.rs"]
+mod launch;
+#[path = "support/windows_spawn.rs"]
+mod windows_spawn;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_void, OsStr, OsString};
@@ -54,7 +65,7 @@ use tempfile::TempDir;
 use ulid::Ulid;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, NtOpenFile, NtSetInformationFile, FILE_DIRECTORY_FILE,
+    FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_DIRECTORY_FILE, FILE_OPEN,
     FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0,
     FILE_SYNCHRONOUS_IO_NONALERT,
 };
@@ -63,9 +74,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
@@ -74,7 +85,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const TEST_NAME: &str =
-    "windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions";
+    "windows_pinned_fixture_launch_then_no_overwrite_restore_preserves_every_save_version";
 const ENV_MODE: &str = "GMM_WIN_SAVE_PROOF_MODE";
 const ENV_STATE: &str = "GMM_WIN_SAVE_PROOF_STATE";
 const ENV_SAVE: &str = "GMM_WIN_SAVE_PROOF_SAVE";
@@ -700,6 +711,17 @@ impl AnchoredDir {
         share: u32,
         options: u32,
     ) -> Result<File, i32> {
+        self.nt_relative(name, access, share, FILE_OPEN, options)
+    }
+
+    fn nt_relative(
+        &self,
+        name: &str,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+    ) -> Result<File, i32> {
         require_simple_name(name).expect("simple relative name");
         let wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
         let len = u16::try_from(wide.len() * size_of::<u16>()).expect("name length fits u16");
@@ -720,13 +742,18 @@ impl AnchoredDir {
         let mut status_block = MaybeUninit::<IO_STATUS_BLOCK>::zeroed();
         // SAFETY: `self.handle`, `attrs`, and `unicode` stay valid for the call.
         let status = unsafe {
-            NtOpenFile(
+            NtCreateFile(
                 &mut raw,
                 access,
                 &attrs,
                 status_block.as_mut_ptr(),
+                ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
                 share,
+                disposition,
                 options,
+                ptr::null(),
+                0,
             )
         };
         if status < 0 {
@@ -734,9 +761,9 @@ impl AnchoredDir {
         }
         assert!(
             !raw.is_null() && raw != INVALID_HANDLE_VALUE,
-            "NtOpenFile succeeded without returning a handle"
+            "NtCreateFile succeeded without returning a handle"
         );
-        // SAFETY: `NtOpenFile` returned a fresh handle owned by this caller.
+        // SAFETY: `NtCreateFile` returned a fresh handle owned by this caller.
         Ok(unsafe { File::from_raw_handle(raw) })
     }
 
@@ -1304,7 +1331,7 @@ fn dir_names(path: &Path) -> Vec<OsString> {
 }
 
 #[test]
-fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions() {
+fn windows_pinned_fixture_launch_then_no_overwrite_restore_preserves_every_save_version() {
     if let Some(mode) = std::env::var_os(ENV_MODE) {
         run_child_role(mode.to_str().expect("UTF-8 mode"));
         return;
@@ -1366,6 +1393,23 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
         .expect("write backup receipt");
     drop(backup_dir);
 
+    let job = Job::create_owned();
+
+    // Launch the fixture selected by a generated ZIP. It must exit before the
+    // save is edited or restored, and must not touch either tree.
+    {
+        let snapshot = || {
+            let mut tree = TreeSnapshot::new();
+            snapshot_tree(&state_dir, Path::new("state"), &mut tree);
+            snapshot_tree(&save_dir, Path::new("save"), &mut tree);
+            tree
+        };
+        let before = snapshot();
+        launch::generated_zip_to_fixture_exit(tmp.path(), &job);
+        assert_eq!(snapshot(), before, "launch must not change state or save");
+        evidence("verified-launch-left-state-and-save-unchanged");
+    }
+
     // Edit slot.dat in place to PREDECESSOR while keeping initial_slot identity.
     {
         let mut slot_edit = OpenOptions::new()
@@ -1384,8 +1428,6 @@ fn windows_same_dir_two_step_no_overwrite_restore_preserves_all_three_versions()
     // Drop parent dir handles before child work; open fresh handles for assertions.
     drop(save_dir);
     drop(state_dir);
-
-    let job = Job::create_owned();
 
     // 1. Child 1 commits synced witness, executes Step 1 park rename, signals
     //    readiness at the vacant-name boundary, then is abruptly terminated.
