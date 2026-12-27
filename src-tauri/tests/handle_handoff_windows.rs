@@ -22,10 +22,12 @@
 
 #![cfg(windows)]
 
+#[path = "support/windows_spawn.rs"]
+mod windows_spawn;
+
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
-use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::os::windows::process::CommandExt as _;
@@ -35,22 +37,19 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use windows_spawn::{mark_inheritable, spawn_suspended};
 use windows_sys::Win32::Foundation::{
-    SetHandleInformation, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_SHARING_VIOLATION, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
     PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Threading::{
-    DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessIdOfThread, GetProcessTimes,
-    InitializeProcThreadAttributeList, OpenProcess, OpenThread, QueryFullProcessImageNameW,
-    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetExitCodeProcess, GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenThread,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 const HELPER: &str = "concurrency-probe.exe";
@@ -63,8 +62,7 @@ const REPORT: &str = "handoff-child ";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Job objects and `CreateProcessW` are declared here so that no Cargo feature
-// or dependency changes.
+// Declared here so that no Cargo feature or dependency changes.
 const KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
@@ -104,18 +102,6 @@ extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
-    fn CreateProcessW(
-        application: *const u16,
-        command_line: *mut u16,
-        process_attributes: *const c_void,
-        thread_attributes: *const c_void,
-        inherit_handles: i32,
-        flags: u32,
-        environment: *const c_void,
-        directory: *const u16,
-        startup: *const c_void,
-        information: *mut PROCESS_INFORMATION,
-    ) -> i32;
 }
 
 /// Evidence for the CI log. Writing to the handle bypasses libtest's capture.
@@ -299,92 +285,6 @@ fn create_exclusive(path: &Path) -> File {
         .expect("create generated file")
 }
 
-fn mark_inheritable(handle: HANDLE) {
-    // SAFETY: the caller keeps `handle` open.
-    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
-    assert_ne!(ok, 0, "mark inheritable: {}", io::Error::last_os_error());
-}
-
-fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
-}
-
-/// Create the suspended helper so that it receives exactly this process's
-/// stdin and stdout and `capability`, whatever else is inheritable here.
-fn spawn_listed(dir: &Path, capability: HANDLE) -> (OwnedHandle, u32) {
-    let (stdin, stdout) = (io::stdin().as_raw_handle(), io::stdout().as_raw_handle());
-    let listed: [HANDLE; 3] = [stdin, stdout, capability];
-    for handle in listed {
-        mark_inheritable(handle);
-    }
-
-    let exe = dir.join(HELPER);
-    let mut command_line = std::ffi::OsString::new();
-    for word in std::iter::once(exe.clone().into_os_string()).chain(probe_args(dir)) {
-        let text = word.to_str().expect("Unicode argument");
-        assert!(!text.contains('"') && !text.ends_with('\\'), "{text:?}");
-        command_line.push(format!("\"{text}\" "));
-    }
-    let mut command_line = wide(&command_line);
-
-    let mut size = 0;
-    // SAFETY: a null list only asks for the size; this call reports failure.
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
-    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-    let list = buffer.as_mut_ptr().cast();
-    // SAFETY: `buffer` has the requested size and pointer alignment.
-    let ok = unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) };
-    assert_ne!(ok, 0, "handle list: {}", io::Error::last_os_error());
-    // SAFETY: `list` is initialized and `listed` outlives its use below.
-    let ok = unsafe {
-        UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            listed.as_ptr().cast(),
-            std::mem::size_of_val(&listed),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    };
-    assert_ne!(ok, 0, "handle list: {}", io::Error::last_os_error());
-
-    // SAFETY: all fields are integers or pointers, so zero is valid.
-    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdin;
-    startup.StartupInfo.hStdOutput = stdout;
-    startup.lpAttributeList = list;
-    // SAFETY: as above.
-    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: strings are NUL-terminated, the command line is writable, and
-    // the startup information with its list outlives the call.
-    let ok = unsafe {
-        CreateProcessW(
-            wide(exe.as_os_str()).as_ptr(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
-            wide(dir.as_os_str()).as_ptr(),
-            std::ptr::from_ref(&startup).cast(),
-            &mut information,
-        )
-    };
-    let error = io::Error::last_os_error();
-    // SAFETY: `list` is initialized and no longer used.
-    unsafe { DeleteProcThreadAttributeList(list) };
-    assert_ne!(ok, 0, "spawn suspended child: {error}");
-    drop(owned(information.hThread, "child thread"));
-    (
-        owned(information.hProcess, "child process"),
-        information.dwProcessId,
-    )
-}
-
 /// The launching process. A no-op unless this test binary was re-run for it.
 #[test]
 fn handoff_launcher_role() {
@@ -406,7 +306,16 @@ fn handoff_launcher_role() {
         mark_inheritable(unlisted.as_raw_handle());
     }
     let (child, pid) = if mode == "listed" {
-        spawn_listed(&dir, file.as_raw_handle())
+        let child = spawn_suspended(
+            &dir.join(HELPER),
+            &probe_args(&dir),
+            &dir,
+            [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()],
+            file.as_raw_handle(),
+            false,
+        );
+        drop(child.thread);
+        (child.process, child.pid)
     } else {
         let child = Command::new(dir.join(HELPER))
             .args(probe_args(&dir))
