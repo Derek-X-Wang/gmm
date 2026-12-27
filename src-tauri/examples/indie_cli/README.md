@@ -2,7 +2,11 @@
 
 Linux only, with procfs, directory fsync, flock, filesystem birth times and
 renameat2 exclusive publication and atomic exchange. Other platforms refuse
-before accessing data. One generated ZIP, one explicitly selected fixture
+before accessing data. The one exception is Windows with exactly the single
+argument `--synthetic-fixture`, which runs the inert fixture mode described
+below: two messages and exit, with no data access or launch.
+
+The experiment covers one generated ZIP, one explicitly selected fixture
 and one explicitly selected generated external save directory per independent
 data directory. A save is the regular, single-link file slot.dat, at most
 64 KiB, with content edits allowed in place. Each backup ID can be restored
