@@ -298,11 +298,11 @@ fn unique<T>(
     Ok(output)
 }
 
-// A '*' row is content MO2 does not manage. MO2 labels built-in DLC and
-// Creation Club content with these exact prefixes. The label is display data,
-// not a folder name; what follows the prefix must still pass the name check.
+// A '*' row is content MO2 does not manage. MO2 labels built-in DLC, Creation
+// Club and other unmanaged content with these exact English prefixes. The label
+// is display data, not a folder name; the rest must still pass the name check.
 fn foreign_name(value: &str) -> Result<Name, Error> {
-    let Some(rest) = ["DLC: ", "Creation Club: "]
+    let Some(rest) = ["DLC: ", "Creation Club: ", "Unmanaged: "]
         .iter()
         .find_map(|prefix| value.strip_prefix(prefix))
     else {

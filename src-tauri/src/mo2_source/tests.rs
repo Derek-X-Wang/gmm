@@ -389,6 +389,75 @@ fn foreign_dlc_and_creation_club_labels_are_markers_not_folder_names() {
     assert_eq!(fixture.snapshot(), Err(Error::DuplicateName));
 }
 
+// MO2 labels other content it does not manage, such as a plugin placed
+// directly in the game's Data folder, "Unmanaged: <name>".
+#[test]
+fn foreign_unmanaged_label_is_a_marker_not_a_folder_name() {
+    let fixture = Fixture::new("Skyrim Special Edition", false);
+    fixture.write(
+        "modlist.txt",
+        "+High Mod\r\n*Unmanaged: LoosePlugin\r\n-Low Mod\r\n",
+    );
+    fixture.write("plugins.txt", "*LoosePlugin.esp\nOff.esp\n");
+    fixture.write("loadorder.txt", "Off.esp\nLoosePlugin.esp\n");
+    let before = contents(&fixture.root);
+    let input = fixture.snapshot().unwrap();
+    assert_eq!(contents(&fixture.root), before);
+    assert_eq!(
+        input
+            .mods_high_to_low
+            .unwrap()
+            .iter()
+            .map(|m| (m.name.name.as_str(), m.state, m.separator))
+            .collect::<Vec<_>>(),
+        [
+            ("High Mod", ModState::Enabled, false),
+            ("Unmanaged: LoosePlugin", ModState::Foreign, false),
+            ("Low Mod", ModState::Disabled, false),
+        ]
+    );
+    assert_eq!(
+        input
+            .plugins
+            .unwrap()
+            .iter()
+            .map(|p| (p.name.name.as_str(), p.enabled))
+            .collect::<Vec<_>>(),
+        [("LoosePlugin.esp", true), ("Off.esp", false)]
+    );
+    assert_eq!(
+        input
+            .load_order
+            .unwrap()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Off.esp", "LoosePlugin.esp"]
+    );
+
+    for row in [
+        "+Unmanaged: LoosePlugin",
+        "-Unmanaged: LoosePlugin",
+        "*unmanaged: LoosePlugin",
+        "*Unmanaged:LoosePlugin",
+        "*Unmanaged: ",
+        "*Unmanaged:  LoosePlugin",
+        "*Unmanaged: ..",
+        "*Unmanaged: ../Other",
+        "*Unmanaged: a\\b",
+        "*Unmanaged: name:stream",
+        "*Unmanaged: CON",
+        "*Unmanaged: LoosePlugin.",
+        "*Unmanaged: Loose~1",
+        "*Unmanaged: \u{e9}l\u{e9}ment",
+    ] {
+        fixture.write("modlist.txt", format!("+High Mod\r\n{row}\r\n"));
+        assert_eq!(fixture.snapshot(), Err(Error::UnsafePath), "{row}");
+    }
+    fixture.write("modlist.txt", "*Unmanaged: Loose\n*Unmanaged: LOOSE\n");
+    assert_eq!(fixture.snapshot(), Err(Error::DuplicateName));
+}
+
 #[test]
 fn limits_and_non_regular_files_fail_closed() {
     let fixture = Fixture::new("Fallout 4", false);
