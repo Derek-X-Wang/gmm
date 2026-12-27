@@ -56,6 +56,8 @@ pub enum Warning {
 }
 
 /// Names have ASCII lowercase identities and retain their original spelling.
+/// A foreign mod entry may be an MO2 display label such as "DLC: Dawnguard",
+/// which is not a folder name and must not be used to build a path.
 /// Each list is optional so an absent file cannot imply an empty list.
 /// The value owns its data and retains no path, handle or access capability.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +298,23 @@ fn unique<T>(
     Ok(output)
 }
 
+// A '*' row is content MO2 does not manage. MO2 labels built-in DLC and
+// Creation Club content with these exact prefixes. The label is display data,
+// not a folder name; what follows the prefix must still pass the name check.
+fn foreign_name(value: &str) -> Result<Name, Error> {
+    let Some(rest) = ["DLC: ", "Creation Club: "]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+    else {
+        return name(value);
+    };
+    name(rest)?;
+    Ok(Name {
+        id: value.to_ascii_lowercase(),
+        name: value.to_owned(),
+    })
+}
+
 fn mods(bytes: &[u8]) -> Result<Vec<ModEntry>, Error> {
     unique(bytes, |line| {
         let state = match line.as_bytes().first() {
@@ -304,7 +323,10 @@ fn mods(bytes: &[u8]) -> Result<Vec<ModEntry>, Error> {
             Some(b'*') => ModState::Foreign,
             _ => return Err(Error::UnsupportedFormat),
         };
-        let name = name(&line[1..])?;
+        let name = match state {
+            ModState::Foreign => foreign_name(&line[1..])?,
+            ModState::Enabled | ModState::Disabled => name(&line[1..])?,
+        };
         let separator = name.id.ends_with("_separator");
         Ok((
             name.id.clone(),

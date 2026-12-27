@@ -309,6 +309,86 @@ fn malformed_duplicate_and_windows_alias_names_are_rejected() {
     assert_eq!(fixture.snapshot(), Err(Error::UnsupportedFormat));
 }
 
+// MO2 writes content it does not manage (built-in DLC, Creation Club) as '*'
+// plus a display label. The label is not a folder name, so ':' is expected.
+#[test]
+fn foreign_dlc_and_creation_club_labels_are_markers_not_folder_names() {
+    let fixture = Fixture::new("Skyrim Special Edition", false);
+    fixture.write(
+        "modlist.txt",
+        "+High Mod\r\n*DLC: Dawnguard\r\n-Low Mod\r\n*Creation Club: ccBGSSSE001-Fish\r\n",
+    );
+    fixture.write("plugins.txt", "*Patch.esp\nOff.esp\n");
+    fixture.write("loadorder.txt", "Dawnguard.esm\nPatch.esp\nOff.esp\n");
+    let before = contents(&fixture.root);
+    let input = fixture.snapshot().unwrap();
+    assert_eq!(contents(&fixture.root), before);
+    assert_eq!(
+        input
+            .mods_high_to_low
+            .unwrap()
+            .iter()
+            .map(|m| (m.name.name.as_str(), m.state, m.separator))
+            .collect::<Vec<_>>(),
+        [
+            ("High Mod", ModState::Enabled, false),
+            ("DLC: Dawnguard", ModState::Foreign, false),
+            ("Low Mod", ModState::Disabled, false),
+            ("Creation Club: ccBGSSSE001-Fish", ModState::Foreign, false),
+        ]
+    );
+    assert_eq!(
+        input
+            .plugins
+            .unwrap()
+            .iter()
+            .map(|p| (p.name.name.as_str(), p.enabled))
+            .collect::<Vec<_>>(),
+        [("Patch.esp", true), ("Off.esp", false)]
+    );
+    assert_eq!(
+        input
+            .load_order
+            .unwrap()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Dawnguard.esm", "Patch.esp", "Off.esp"]
+    );
+
+    // One refused row refuses the whole snapshot, even after valid rows.
+    for row in [
+        // Ordinary rows are folder names.
+        "+DLC: Dawnguard",
+        "-DLC: Dawnguard",
+        "+Creation Club: ccBGSSSE001-Fish",
+        "-Creation Club: ccBGSSSE001-Fish",
+        // Only the exact prefixes are labels.
+        "*dlc: Dawnguard",
+        "*DLC:Dawnguard",
+        "*Other: Dawnguard",
+        "*DLC : Dawnguard",
+        // What follows a prefix must still be a safe name.
+        "*DLC: ",
+        "*DLC:  Dawnguard",
+        "*DLC: ..",
+        "*DLC: ../Other",
+        "*DLC: a\\b",
+        "*DLC: C:\\Data",
+        "*DLC: DLC: Dawnguard",
+        "*DLC: CON",
+        "*DLC: Dawnguard.",
+        "*Creation Club: ",
+        "*Creation Club: ../Other",
+        "*Creation Club: name:stream",
+    ] {
+        fixture.write("modlist.txt", format!("+High Mod\r\n{row}\r\n"));
+        assert_eq!(fixture.snapshot(), Err(Error::UnsafePath), "{row}");
+    }
+    fixture.write("modlist.txt", "*DLC: Dawnguard\n*DLC: DAWNGUARD\n");
+    assert_eq!(fixture.snapshot(), Err(Error::DuplicateName));
+}
+
 #[test]
 fn limits_and_non_regular_files_fail_closed() {
     let fixture = Fixture::new("Fallout 4", false);
