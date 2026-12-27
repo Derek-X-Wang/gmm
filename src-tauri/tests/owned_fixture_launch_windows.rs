@@ -276,7 +276,7 @@ fn owned_indie_example_runs_only_for_the_exact_fixture_argument() {
 
     let data = outputs.path().join("data");
     let word = |text: &str| OsString::from(text);
-    let refused = [
+    let mut refused = vec![
         vec![],
         vec![word("")],
         vec![word("--synthetic-fixtur")],
@@ -291,6 +291,22 @@ fn owned_indie_example_runs_only_for_the_exact_fixture_argument() {
         vec![word("extra"), exact.clone()],
         vec![word("--data-dir"), data.clone().into(), word("init")],
     ];
+    // Launching and every save command stay refused on Windows.
+    for command in [
+        &["launch", "fixture.json"][..],
+        &["select", "fixture.json"],
+        &["generate-save", "save"],
+        &["set-save-dir", "save"],
+        &["backup", "slot.dat"],
+        &["restore", "backup-0", "--confirm"],
+        &["preserve-edited-save", "backup-0"],
+        &["keep-live-save", "backup-0", "--confirm"],
+        &["copy-backup", "backup-0"],
+    ] {
+        let mut args = vec![word("--data-dir"), data.clone().into()];
+        args.extend(command.iter().copied().map(word));
+        refused.push(args);
+    }
     for args in refused {
         let mut child = spawn(&args);
         // `exit_code` also requires that nothing was written to stdout.

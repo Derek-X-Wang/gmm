@@ -7,6 +7,11 @@
 //! and is never told the file's path. A control run without inheritance shows
 //! that the child does not hold the file by any other means.
 //!
+//! A second generated file is open and inheritable in the launcher too.
+//! Ordinary creation hands the child both. Creation with an explicit handle
+//! list hands it only the listed ones, so the second file is free as soon as
+//! the launcher is gone, while the first stays denied.
+//!
 //! Limits: nothing here kills the launcher *during* process creation, so no
 //! claim is made about that interval. This says nothing about product restart
 //! behaviour, games or saves.
@@ -20,6 +25,7 @@
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::os::windows::process::CommandExt as _;
@@ -38,14 +44,18 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenThread,
-    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessIdOfThread, GetProcessTimes,
+    InitializeProcThreadAttributeList, OpenProcess, OpenThread, QueryFullProcessImageNameW,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 const HELPER: &str = "concurrency-probe.exe";
 const CAPABILITY: &str = "capability.bin";
+const UNLISTED: &str = "unlisted.bin";
 const ROLE_TEST: &str = "handoff_launcher_role";
 const ROLE_MODE: &str = "GMM_HANDOFF_MODE";
 const ROLE_DIR: &str = "GMM_HANDOFF_DIR";
@@ -53,7 +63,8 @@ const REPORT: &str = "handoff-child ";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Job objects are declared here so that no Cargo feature or dependency changes.
+// Job objects and `CreateProcessW` are declared here so that no Cargo feature
+// or dependency changes.
 const KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
@@ -93,6 +104,18 @@ extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        directory: *const u16,
+        startup: *const c_void,
+        information: *mut PROCESS_INFORMATION,
+    ) -> i32;
 }
 
 /// Evidence for the CI log. Writing to the handle bypasses libtest's capture.
@@ -266,6 +289,102 @@ fn assert_opens(path: &Path, when: &str) {
     evidence(&format!("competing open succeeded: {when}"));
 }
 
+fn create_exclusive(path: &Path) -> File {
+    OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .expect("create generated file")
+}
+
+fn mark_inheritable(handle: HANDLE) {
+    // SAFETY: the caller keeps `handle` open.
+    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    assert_ne!(ok, 0, "mark inheritable: {}", io::Error::last_os_error());
+}
+
+fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Create the suspended helper so that it receives exactly this process's
+/// stdin and stdout and `capability`, whatever else is inheritable here.
+fn spawn_listed(dir: &Path, capability: HANDLE) -> (OwnedHandle, u32) {
+    let (stdin, stdout) = (io::stdin().as_raw_handle(), io::stdout().as_raw_handle());
+    let listed: [HANDLE; 3] = [stdin, stdout, capability];
+    for handle in listed {
+        mark_inheritable(handle);
+    }
+
+    let exe = dir.join(HELPER);
+    let mut command_line = std::ffi::OsString::new();
+    for word in std::iter::once(exe.clone().into_os_string()).chain(probe_args(dir)) {
+        let text = word.to_str().expect("Unicode argument");
+        assert!(!text.contains('"') && !text.ends_with('\\'), "{text:?}");
+        command_line.push(format!("\"{text}\" "));
+    }
+    let mut command_line = wide(&command_line);
+
+    let mut size = 0;
+    // SAFETY: a null list only asks for the size; this call reports failure.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let list = buffer.as_mut_ptr().cast();
+    // SAFETY: `buffer` has the requested size and pointer alignment.
+    let ok = unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) };
+    assert_ne!(ok, 0, "handle list: {}", io::Error::last_os_error());
+    // SAFETY: `list` is initialized and `listed` outlives its use below.
+    let ok = unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            listed.as_ptr().cast(),
+            std::mem::size_of_val(&listed),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(ok, 0, "handle list: {}", io::Error::last_os_error());
+
+    // SAFETY: all fields are integers or pointers, so zero is valid.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin;
+    startup.StartupInfo.hStdOutput = stdout;
+    startup.lpAttributeList = list;
+    // SAFETY: as above.
+    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: strings are NUL-terminated, the command line is writable, and
+    // the startup information with its list outlives the call.
+    let ok = unsafe {
+        CreateProcessW(
+            wide(exe.as_os_str()).as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null(),
+            wide(dir.as_os_str()).as_ptr(),
+            std::ptr::from_ref(&startup).cast(),
+            &mut information,
+        )
+    };
+    let error = io::Error::last_os_error();
+    // SAFETY: `list` is initialized and no longer used.
+    unsafe { DeleteProcThreadAttributeList(list) };
+    assert_ne!(ok, 0, "spawn suspended child: {error}");
+    drop(owned(information.hThread, "child thread"));
+    (
+        owned(information.hProcess, "child process"),
+        information.dwProcessId,
+    )
+}
+
 /// The launching process. A no-op unless this test binary was re-run for it.
 #[test]
 fn handoff_launcher_role() {
@@ -280,40 +399,35 @@ fn handoff_launcher_role() {
     if go.trim() != "go" {
         return;
     }
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(dir.join(CAPABILITY))
-        .expect("create capability file");
-    if mode == "inherit" {
-        // SAFETY: the handle is owned by `file`.
-        let ok = unsafe {
-            SetHandleInformation(
-                file.as_raw_handle(),
-                HANDLE_FLAG_INHERIT,
-                HANDLE_FLAG_INHERIT,
-            )
-        };
-        assert_ne!(ok, 0, "mark inheritable: {}", io::Error::last_os_error());
+    let file = create_exclusive(&dir.join(CAPABILITY));
+    let unlisted = create_exclusive(&dir.join(UNLISTED));
+    if mode != "private" {
+        mark_inheritable(file.as_raw_handle());
+        mark_inheritable(unlisted.as_raw_handle());
     }
-    let mut child = Command::new(dir.join(HELPER))
-        .args(probe_args(&dir))
-        .current_dir(&dir)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_SUSPENDED)
-        .spawn()
-        .expect("spawn suspended child");
+    let (child, pid) = if mode == "listed" {
+        spawn_listed(&dir, file.as_raw_handle())
+    } else {
+        let child = Command::new(dir.join(HELPER))
+            .args(probe_args(&dir))
+            .current_dir(&dir)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .expect("spawn suspended child");
+        let pid = child.id();
+        (OwnedHandle::from(child), pid)
+    };
     let created = creation_time(child.as_raw_handle()).expect("child start identity");
-    eprintln!("{REPORT}{} {created}", child.id());
+    eprintln!("{REPORT}{pid} {created}");
     // Only a bound on an abandoned run: the parent terminates this process.
     std::thread::sleep(TIMEOUT * 4);
-    let _ = child.kill();
-    let _ = child.wait();
-    drop(file);
+    // SAFETY: our own handle to the child created above.
+    unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+    wait(child.as_raw_handle(), CLEANUP_TIMEOUT);
+    drop((file, unlisted));
 }
 
 fn lines(stream: impl Read + Send + 'static) -> Receiver<String> {
@@ -554,24 +668,35 @@ fn start(mode: &str, dir: &Path, job: &Job) -> Launcher {
 }
 
 fn handoff(mode: &str) {
-    let inherited = mode == "inherit";
     let (dir, exe) = owned_directory();
     let file = dir.path().join(CAPABILITY);
+    let unlisted = dir.path().join(UNLISTED);
     // Declared in this order so that cleanup runs child, launcher, job, files.
     let job = Job::new();
     let mut launcher = start(mode, dir.path(), &job);
     let child = Contained::adopt(&mut launcher, &job, &exe);
     evidence(&format!("case {mode}"));
     let expect = |when: &str| {
-        let when = format!("{mode}: {when}");
-        if inherited {
-            assert_denied(&file, &when);
-        } else {
-            assert_opens(&file, &when);
+        for (path, name, held) in [
+            (&file, "listed file", mode != "private"),
+            (&unlisted, "unlisted file", mode == "inherit"),
+        ] {
+            let when = format!("{mode}: {name}: {when}");
+            if held {
+                assert_denied(path, &when);
+            } else {
+                assert_opens(path, &when);
+            }
         }
+        // Checked afterwards, so all of the above happened in its lifetime.
+        assert!(
+            child.alive(),
+            "{mode}: child must outlive the checks: {when}"
+        );
     };
 
     assert_denied(&file, &format!("{mode}: launcher alive, child never run"));
+    assert_denied(&unlisted, &format!("{mode}: unlisted file: launcher alive"));
     launcher.kill();
     assert!(child.alive());
     expect("launcher gone, child never run");
@@ -585,6 +710,7 @@ fn handoff(mode: &str) {
     drop(launcher.stdin.take());
     assert_eq!(child.exit_code(), 0);
     assert_opens(&file, &format!("{mode}: child exited"));
+    assert_opens(&unlisted, &format!("{mode}: unlisted file: child exited"));
 
     for untouched in ["data", "library"] {
         let error = fs::symlink_metadata(dir.path().join(untouched)).expect_err("no child state");
@@ -600,6 +726,11 @@ fn inherited_handle_alone_denies_opens_from_before_the_child_runs_until_it_exits
 #[test]
 fn without_inheritance_the_file_opens_as_soon_as_the_launcher_is_gone() {
     handoff("private");
+}
+
+#[test]
+fn an_explicit_handle_list_withholds_another_inheritable_handle_from_the_child() {
+    handoff("listed");
 }
 
 /// The backstop for any failure that leaves a suspended child without a
