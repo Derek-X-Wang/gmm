@@ -19,17 +19,19 @@ use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetProcessTimes, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
 };
 
 const HELPER: &str = "concurrency-probe.exe";
 /// Same bound as the probe harness in `tests/concurrency.rs`.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Same post-termination bound as that harness.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn creation_time(child: &Child) -> io::Result<u64> {
     const ZERO: FILETIME = FILETIME {
@@ -69,24 +71,43 @@ fn image_path(child: &Child) -> PathBuf {
     PathBuf::from(String::from_utf16(&buffer[..length as usize]).expect("UTF-16 image path"))
 }
 
-/// A child this test spawned, identified by its handle and creation time.
+/// Whether the process behind our own handle exited within `bound`.
+fn exited_within(child: &Child, bound: Duration) -> bool {
+    let millis = u32::try_from(bound.as_millis()).expect("bound fits in u32");
+    // SAFETY: the handle is owned by `child` for the duration of the call.
+    unsafe { WaitForSingleObject(child.as_raw_handle(), millis) == WAIT_OBJECT_0 }
+}
+
+/// A child this test spawned. It is guarded from the moment `spawn` returns and
+/// identified by its handle, PID and creation time.
 struct Owned {
     child: Child,
-    created: u64,
-    stdout: Receiver<String>,
+    identity: Option<(u32, u64)>,
+    stdout: Option<Receiver<String>>,
 }
 
 impl Owned {
-    fn spawn(exe: &Path, cwd: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(exe)
+    /// Only `spawn` itself returns an error; every later failure panics with
+    /// the guard already in place.
+    fn spawn(exe: &Path, cwd: &Path, args: &[&str]) -> io::Result<Self> {
+        let child = Command::new(exe)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn owned fixture");
-        let stdout = child.stdout.take().expect("piped stdout");
+            .spawn()?;
+        let mut owned = Self {
+            child,
+            identity: None,
+            stdout: None,
+        };
+        let pid = owned.child.id();
+        let created = creation_time(&owned.child).expect("start identity");
+        owned.identity = Some((pid, created));
+        println!("owned fixture pid {pid} created {created}");
+        let stdout = owned.child.stdout.take().expect("piped stdout");
         let (send, receive) = mpsc::channel();
+        // Never joined: every receive below is bounded instead.
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if send.send(line).is_err() {
@@ -94,28 +115,39 @@ impl Owned {
                 }
             }
         });
-        let created = creation_time(&child).expect("start identity");
-        println!("owned fixture pid {} created {created}", child.id());
-        Self {
-            child,
-            created,
-            stdout: receive,
-        }
+        owned.stdout = Some(receive);
+        Ok(owned)
+    }
+
+    fn receive(&self, bound: Duration) -> Result<String, RecvTimeoutError> {
+        self.stdout
+            .as_ref()
+            .expect("stdout reader")
+            .recv_timeout(bound)
     }
 
     fn line(&self) -> serde_json::Value {
-        let line = self.stdout.recv_timeout(TIMEOUT).expect("fixture output");
+        let line = self.receive(TIMEOUT).expect("fixture output");
         serde_json::from_str(&line).expect("fixture JSON")
     }
 
-    /// Stdout reaching end-of-file is the exit signal; then reap.
+    /// Stdout end-of-file then process exit, both within one `TIMEOUT`.
     fn exit_code(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + TIMEOUT;
         assert_eq!(
-            self.stdout.recv_timeout(TIMEOUT),
+            self.receive(TIMEOUT),
             Err(RecvTimeoutError::Disconnected),
             "fixture must close stdout without further output"
         );
-        self.child.wait().expect("reap owned fixture").code()
+        assert!(
+            exited_within(
+                &self.child,
+                deadline.saturating_duration_since(Instant::now())
+            ),
+            "fixture did not exit in time"
+        );
+        let status = self.child.try_wait().expect("exit status");
+        status.expect("fixture has exited").code()
     }
 }
 
@@ -124,10 +156,19 @@ impl Drop for Owned {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        // Only ever act through our own handle, after re-reading identity.
-        if creation_time(&self.child).ok() == Some(self.created) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // Closing stdin releases a held fixture even if identity is unknown.
+        drop(self.child.stdin.take());
+        // Terminate only through our own handle, after re-reading identity.
+        let now = creation_time(&self.child)
+            .ok()
+            .map(|created| (self.child.id(), created));
+        if self.identity.is_some() && self.identity == now {
+            if let Err(error) = self.child.kill() {
+                eprintln!("owned fixture termination failed: {error}");
+            }
+        }
+        if !exited_within(&self.child, CLEANUP_TIMEOUT) {
+            eprintln!("owned fixture pid {} still running", self.child.id());
         }
     }
 }
@@ -153,13 +194,13 @@ fn owned_fixture_launches_by_exact_path_and_confirms_readiness_and_exit() {
     ];
 
     let wrong = owned.path().join("wrong").join(HELPER);
-    let error = Command::new(&wrong)
-        .args(args)
-        .spawn()
-        .expect_err("a wrong path must not launch");
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    // An unexpected success is guarded like any other child.
+    match Owned::spawn(&wrong, owned.path(), &args) {
+        Ok(_unexpected) => panic!("a wrong path must not launch"),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+    }
 
-    let mut fixture = Owned::spawn(&exe, owned.path(), &args);
+    let mut fixture = Owned::spawn(&exe, owned.path(), &args).expect("spawn owned fixture");
     assert_eq!(fixture.line()["ok"], true, "readiness");
     assert!(
         fixture.child.try_wait().expect("poll").is_none(),
@@ -173,7 +214,7 @@ fn owned_fixture_launches_by_exact_path_and_confirms_readiness_and_exit() {
 
     let mut extra = args.to_vec();
     extra.push("unexpected");
-    let mut refused = Owned::spawn(&exe, owned.path(), &extra);
+    let mut refused = Owned::spawn(&exe, owned.path(), &extra).expect("spawn owned fixture");
     assert_eq!(refused.line()["ok"], false, "extra argument");
     assert_eq!(refused.exit_code(), Some(1));
 
