@@ -309,6 +309,38 @@ fn malformed_duplicate_and_windows_alias_names_are_rejected() {
     assert_eq!(fixture.snapshot(), Err(Error::UnsupportedFormat));
 }
 
+// MO2 writes content it does not manage (built-in DLC, Creation Club) as '*'
+// plus a display label. The label is not a folder name, so ':' is expected.
+#[test]
+fn foreign_dlc_and_creation_club_labels_are_markers_not_folder_names() {
+    let fixture = Fixture::new("Skyrim Special Edition", false);
+    let mut failures = Vec::new();
+    for label in ["DLC: Dawnguard", "Creation Club: ccBGSSSE001-Fish"] {
+        fixture.write("modlist.txt", format!("+Ordinary Mod\r\n*{label}\r\n"));
+        let before = contents(&fixture.root);
+        let actual = fixture.snapshot().map(|input| {
+            input
+                .mods_high_to_low
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.name.name, m.state))
+                .collect::<Vec<_>>()
+        });
+        let expected = Ok(vec![
+            ("Ordinary Mod".to_owned(), ModState::Enabled),
+            (label.to_owned(), ModState::Foreign),
+        ]);
+        if actual != expected {
+            failures.push((label, actual));
+        }
+        assert_eq!(contents(&fixture.root), before, "{label}");
+    }
+    // The same label on an ordinary mod line stays refused.
+    fixture.write("modlist.txt", "+DLC: Dawnguard\r\n");
+    assert_eq!(fixture.snapshot(), Err(Error::UnsafePath));
+    assert!(failures.is_empty(), "foreign labels refused: {failures:?}");
+}
+
 #[test]
 fn limits_and_non_regular_files_fail_closed() {
     let fixture = Fixture::new("Fallout 4", false);
