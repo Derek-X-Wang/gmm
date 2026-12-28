@@ -1965,3 +1965,306 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
             .2
     );
 }
+
+#[test]
+fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
+    use super::flow::install_play::{
+        install,
+        prepare_archive::{
+            generated_command,
+            reinstall_suggestion::{suggest, Destination},
+            Checkpoint, GeneratedSession,
+        },
+    };
+    use super::private;
+    use super::uninstall_guard::Session;
+    use super::windows_files::AnchoredDir;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temp = TempDir::new().unwrap();
+    let root = exact(temp.path());
+    let parent = root.join("installs");
+    fs::create_dir(&parent).unwrap();
+    let source = root.join("original.zip");
+    let original = generated_zip(&[
+        ("Outer/bin/game.exe", b"inert generated game"),
+        ("readme.txt", NOTE),
+    ]);
+    fs::write(&source, &original).unwrap();
+    let child = install(&source, &sha256_hex(&original), &parent).unwrap();
+    let content = child.join("content");
+    let output = child.join("archives");
+    let save = content.join("Outer").join("Saves");
+    fs::create_dir(&save).unwrap();
+    fs::write(save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    let session = Mutex::new(GeneratedSession::new(Session::Idle(1)));
+    let gate = session.lock().unwrap();
+    let read = || {
+        let before = snapshot(&root);
+        let result = suggest(&child, &source);
+        assert_eq!(
+            snapshot(&root),
+            before,
+            "suggestion modified generated inputs"
+        );
+        result
+    };
+    let prepare = |mode, name, path| {
+        generated_command(&child, mode, name, &["--save", path], &gate, |_, _| Ok(())).unwrap();
+    };
+    assert!(read().unwrap().is_none());
+    prepare("game-and-save", "full.zip", "content/Outer/Saves");
+    let mut pending_name = String::new();
+    assert!(generated_command(
+        &child,
+        "save-only",
+        "unfinished.zip",
+        &["--save", "content/Outer/Saves"],
+        &gate,
+        |phase, name| {
+            if phase == Checkpoint::BeforePersist {
+                pending_name = name.to_owned();
+            }
+            if phase == Checkpoint::BeforeFinalRecheck {
+                return Err("generated interruption before completion".into());
+            }
+            Ok(())
+        },
+    )
+    .is_err());
+    assert!(output.join("unfinished.zip").is_file());
+    assert!(output.join(&pending_name).is_file());
+    assert!(read().unwrap().is_none());
+
+    // A legacy record with a readable ZIP remains historical, even if a
+    // final-name completion is present and points at its actual fingerprint.
+    let owned = AnchoredDir::open(&child).unwrap();
+    let archives = private::open_directory(&owned, "archives").unwrap();
+    let operation = ulid::Ulid::new().to_string();
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join(&pending_name)).unwrap()).unwrap();
+    legacy["version"] = serde_json::json!(1);
+    legacy["operation"] = serde_json::json!(operation);
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("completed");
+    fields.remove("idle_generation");
+    fields.remove("output");
+    let legacy_pin = private::write_file(
+        &archives,
+        &format!("prepare-{operation}.json"),
+        &serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    private::write_file(
+        &archives,
+        &format!("complete-{operation}.json"),
+        format!(
+            r#"{{"version":2,"completed":true,"operation":"{operation}","pending":{}}}"#,
+            serde_json::to_string(&legacy_pin).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(read().unwrap().is_none());
+
+    prepare("save-only", "z-first.zip", "content/Outer/Saves");
+    let first = read().unwrap().unwrap();
+    assert_eq!(first.archive_name, "z-first.zip");
+    assert_eq!(
+        first.destination,
+        Destination::InsideContent("Outer/Saves".into())
+    );
+    assert_eq!(read().unwrap().unwrap(), first);
+    let first_time = ulid::Ulid::from_string(&first.operation)
+        .unwrap()
+        .timestamp_ms();
+    // The recorded time has millisecond precision. Distinct operation times
+    // are needed for the newest eligible test; random ULID suffixes cannot order it.
+    for _ in 0..100 {
+        if ulid::Ulid::new().timestamp_ms() > first_time {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(ulid::Ulid::new().timestamp_ms() > first_time);
+    fs::write(save.join("Slot.dat"), SECOND_SAVE).unwrap();
+    gate.set(Session::Idle(2));
+    prepare("save-only", "a-later.zip", "content/Outer/Saves");
+    let later = read().unwrap().unwrap();
+    assert_eq!(later.archive_name, "a-later.zip");
+    assert_eq!(later.destination, first.destination);
+    assert_eq!(
+        later.archive.sha256,
+        sha256_hex(&fs::read(output.join("a-later.zip")).unwrap())
+    );
+    assert_eq!(read().unwrap().unwrap(), later);
+
+    // Independent rereads must discard a missing or changed completion, a
+    // modified pending receipt, and a moved/changed/replaced archive. The
+    // older fully eligible backup is still safe to offer.
+    let completion = output.join(format!("complete-{}.json", later.operation));
+    let moved_completion = output.join("moved-completion.json");
+    fs::rename(&completion, &moved_completion).unwrap();
+    assert_eq!(read().unwrap().unwrap(), first);
+    fs::rename(&moved_completion, &completion).unwrap();
+    let pending = output.join(format!("prepare-{}.json", later.operation));
+    for path in [&completion, &pending, &output.join("a-later.zip")] {
+        let bytes = fs::read(path).unwrap();
+        fs::write(path, b"generated corrupt bytes").unwrap();
+        assert_eq!(read().unwrap().unwrap(), first);
+        fs::write(path, bytes).unwrap();
+        assert_eq!(read().unwrap().unwrap(), later);
+    }
+    let archive = output.join("a-later.zip");
+    let moved_archive = output.join("moved-save.zip");
+    fs::rename(&archive, &moved_archive).unwrap();
+    assert_eq!(read().unwrap().unwrap(), first);
+    private::write_file(&archives, "a-later.zip", &fs::read(&moved_archive).unwrap()).unwrap();
+    assert_eq!(
+        read().unwrap().unwrap(),
+        first,
+        "equal bytes at a new identity are insufficient"
+    );
+    fs::rename(&archive, output.join("replacement-save.zip")).unwrap();
+    fs::rename(&moved_archive, &archive).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+
+    // Same original bytes at a different source, or a changed private
+    // original copy, cannot establish the installation's original evidence.
+    let other = root.join("other.zip");
+    fs::write(&other, &original).unwrap();
+    let before = snapshot(&root);
+    assert!(suggest(&child, &other).is_err());
+    assert_eq!(snapshot(&root), before);
+    fs::write(child.join("archive.zip"), b"changed original copy").unwrap();
+    assert!(read().is_err());
+    fs::write(child.join("archive.zip"), &original).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+    let moved_save = content.join("Outer").join("Moved");
+    fs::rename(&save, &moved_save).unwrap();
+    assert!(read().is_err());
+    fs::rename(&moved_save, &save).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+
+    // A second confirmed save scope is ambiguous, even in the same game.
+    let other_save = content.join("Other");
+    fs::create_dir(&other_save).unwrap();
+    fs::write(other_save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    prepare("save-only", "conflicting.zip", "content/Other");
+    assert!(read()
+        .unwrap_err()
+        .to_string()
+        .contains("conflicting save selections"));
+
+    // Moving the whole private history to another ordinary install of the
+    // same original preserves its files and output ID, but not its owner.
+    drop((archives, owned));
+    let second = install(&source, &sha256_hex(&original), &parent).unwrap();
+    let second_output = second.join("archives");
+    let reserved = second.join("reserved-archives");
+    fs::rename(&second_output, &reserved).unwrap();
+    fs::rename(&output, &second_output).unwrap();
+    let before = snapshot(&root);
+    assert!(suggest(&second, &source).unwrap().is_none());
+    assert_eq!(snapshot(&root), before);
+    fs::rename(&second_output, &output).unwrap();
+    fs::rename(&reserved, &second_output).unwrap();
+    evidence("reinstall suggestion: completed scope/identity/digest reopened, invalid history excluded, generated inputs unchanged");
+}
+
+#[test]
+fn reinstall_suggestion_checks_destination_and_proves_external_preservation() {
+    use super::flow::install_play::{
+        install,
+        prepare_archive::{
+            generated_command,
+            reinstall_suggestion::{suggest, Destination},
+            GeneratedSession,
+        },
+    };
+    use super::private;
+    use super::uninstall_guard::Session;
+    use super::windows_files::AnchoredDir;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temp = TempDir::new().unwrap();
+    let root = exact(temp.path());
+    let parent = root.join("installs");
+    fs::create_dir(&parent).unwrap();
+    let source = root.join("game.zip");
+    let original = generated_zip(&[
+        ("bin/game.exe", b"inert game"),
+        ("saves/default.dat", FIRST_SAVE),
+    ]);
+    fs::write(&source, &original).unwrap();
+    let session = Mutex::new(GeneratedSession::new(Session::Idle(1)));
+    let gate = session.lock().unwrap();
+    let setup = || install(&source, &sha256_hex(&original), &parent).unwrap();
+    let prepare = |child: &Path, name, path| {
+        generated_command(
+            child,
+            "save-only",
+            name,
+            &["--save", path],
+            &gate,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    };
+    let read = |child: &Path| {
+        let before = snapshot(&root);
+        let result = suggest(child, &source);
+        assert_eq!(snapshot(&root), before);
+        result
+    };
+    let collision = setup();
+    prepare(&collision, "inside.zip", "content/saves");
+    assert!(read(&collision)
+        .unwrap_err()
+        .to_string()
+        .contains("already supplies"));
+
+    // Ordinary installation flattens a sole wrapper. The existing original
+    // ZIP reinstall instead preserves literal names. There is no recorded
+    // correspondence from the captured save path to that other layout.
+    let wrapped_source = root.join("wrapped.zip");
+    let wrapped = generated_zip(&[("Wrapper/bin/game.exe", b"inert wrapped game")]);
+    fs::write(&wrapped_source, &wrapped).unwrap();
+    let flattened = install(&wrapped_source, &sha256_hex(&wrapped), &parent).unwrap();
+    let flattened_save = flattened.join("content").join("Saves");
+    fs::create_dir(&flattened_save).unwrap();
+    fs::write(flattened_save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    prepare(&flattened, "flattened.zip", "content/Saves");
+    let before = snapshot(&root);
+    assert!(suggest(&flattened, &wrapped_source)
+        .unwrap_err()
+        .to_string()
+        .contains("no durable save path mapping"));
+    assert_eq!(snapshot(&root), before);
+
+    let outside = setup();
+    let owned = AnchoredDir::open(&outside).unwrap();
+    let external = private::create(&owned, "external").unwrap();
+    let selected = private::create(&external, "Profiles").unwrap();
+    private::write_file(&selected, "Slot.dat", SECOND_SAVE).unwrap();
+    drop((selected, external, owned));
+    assert!(read(&outside).unwrap().is_none());
+    prepare(&outside, "outside.zip", "external/Profiles");
+    let preserved = read(&outside).unwrap().unwrap();
+    assert_eq!(
+        preserved.destination,
+        Destination::ExistingExternal("external/Profiles".into())
+    );
+    assert_eq!(read(&outside).unwrap().unwrap(), preserved);
+    let live = outside.join("external").join("Profiles");
+    fs::write(live.join("Slot.dat"), FIRST_SAVE).unwrap();
+    assert!(read(&outside).is_err());
+    fs::write(live.join("Slot.dat"), SECOND_SAVE).unwrap();
+    assert_eq!(read(&outside).unwrap().unwrap(), preserved);
+    let moved = outside.join("external").join("Moved");
+    fs::rename(&live, &moved).unwrap();
+    assert!(read(&outside).is_err());
+    fs::rename(&moved, &live).unwrap();
+    assert_eq!(read(&outside).unwrap().unwrap(), preserved);
+    evidence("reinstall suggestion: original payload collision refused; matching external identity and payload need no import; changed or missing external stays unknown");
+}
