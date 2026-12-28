@@ -6,6 +6,8 @@ mod archive;
 #[path = "../examples/indie_first_use/private.rs"]
 #[allow(dead_code)]
 mod private;
+#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+mod reinstall_archive;
 #[path = "../examples/indie_first_use/uninstall_archive.rs"]
 mod uninstall_archive;
 #[path = "support/windows_files.rs"]
@@ -361,4 +363,333 @@ fn failure_and_interruption_do_not_authorize_cleanup() {
             .count(),
         5
     );
+}
+
+#[test]
+fn reinstall_reader_roundtrips_writer_outputs_without_writing_destinations() {
+    use reinstall_archive::{
+        ExternalDestination as External, LocalHistory, LocalSaveOrigin, Payload, SaveNeed,
+    };
+
+    let fixture = Fixture::new();
+    let external = private::open_directory(&fixture.root, "external").unwrap();
+    // Generic mod import intentionally drops platform junk. The archive reader
+    // has to preserve every recorded file, even a name that importer drops.
+    private::write_file(&external, "Thumbs.db", b"generated payload").unwrap();
+    private::write_file(&external, "zero.dat", b"").unwrap();
+    drop(external);
+    for (name, mode, selection, expected_save, new_game) in [
+        (
+            "full-inside.zip",
+            Mode::GameAndSave,
+            SaveSelection::Selected("game/saves"),
+            SaveNeed::IncludedInGame("saves".into()),
+            true,
+        ),
+        (
+            "full-external.zip",
+            Mode::GameAndSave,
+            SaveSelection::Selected("external"),
+            SaveNeed::ChooseExternalDestination,
+            true,
+        ),
+        (
+            "full-no-save.zip",
+            Mode::GameAndSave,
+            SaveSelection::NoSave,
+            SaveNeed::NoSave,
+            true,
+        ),
+        (
+            "save-inside.zip",
+            Mode::SaveOnly,
+            SaveSelection::Selected("game/saves"),
+            SaveNeed::ChooseSaveDestination,
+            false,
+        ),
+        (
+            "save-external.zip",
+            Mode::SaveOnly,
+            SaveSelection::Selected("external"),
+            SaveNeed::ChooseSaveDestination,
+            false,
+        ),
+    ] {
+        uninstall_archive::write(&fixture.root, mode, selection, name, |_, _, _| Ok(())).unwrap();
+        let bytes = fixture.output(name);
+        let digest = windows_files::sha256_hex(&bytes);
+        let (verified, needs) =
+            reinstall_archive::read_saved(Some(&digest), Some(&bytes), None, External::Unchosen)
+                .unwrap();
+        assert_eq!(needs.new_game, new_game);
+        assert_eq!(needs.save, expected_save);
+
+        // Compare to an independent direct ZIP read, with no filtered entries.
+        let (_, actual) = readback(&bytes);
+        let expected: BTreeMap<_, _> = actual
+            .into_iter()
+            .map(|(name, data)| {
+                let payload = if name.ends_with('/') {
+                    Payload::Directory
+                } else {
+                    Payload::File(data)
+                };
+                (name.trim_end_matches('/').to_owned(), payload)
+            })
+            .collect();
+        assert_eq!(verified.payload(), &expected);
+        if new_game {
+            assert_eq!(
+                verified.payload()["game/data.bin"],
+                Payload::File(GAME.to_vec())
+            );
+            assert_eq!(
+                verified.payload()["game/saves/slot.dat"],
+                Payload::File(INSIDE.to_vec())
+            );
+            if selection_is_external(selection) {
+                assert_eq!(
+                    verified.payload()["save/slot.dat"],
+                    Payload::File(OUTSIDE.to_vec())
+                );
+                assert!(reinstall_archive::read_saved(
+                    Some(&digest),
+                    Some(&bytes),
+                    None,
+                    External::OccupiedOrUncertain
+                )
+                .is_err());
+                assert_eq!(
+                    verified
+                        .destination_needs(None, External::ProvenAbsent)
+                        .unwrap()
+                        .save,
+                    SaveNeed::ExternalNewOnly
+                );
+            } else {
+                assert!(!verified.payload().contains_key("save"));
+            }
+        } else {
+            assert!(!verified.payload().contains_key("game"));
+            let external = selection_is_external(selection);
+            assert_eq!(
+                verified.payload()["save/slot.dat"],
+                Payload::File(if external { OUTSIDE } else { INSIDE }.to_vec())
+            );
+            let origin = if external {
+                LocalSaveOrigin::External
+            } else {
+                LocalSaveOrigin::InsideGame("saves")
+            };
+            let history = LocalHistory {
+                archive_sha256: &digest,
+                origin,
+            };
+            let expected = if external {
+                SaveNeed::ChooseExternalDestination
+            } else {
+                SaveNeed::InsideGameFromHistory("saves".into())
+            };
+            assert_eq!(
+                verified
+                    .destination_needs(Some(history), External::Unchosen)
+                    .unwrap()
+                    .save,
+                expected
+            );
+            assert_eq!(
+                verified
+                    .destination_needs(
+                        Some(LocalHistory {
+                            archive_sha256: "different archive",
+                            origin
+                        }),
+                        External::Unchosen
+                    )
+                    .unwrap()
+                    .save,
+                SaveNeed::ChooseSaveDestination
+            );
+            if external {
+                assert!(reinstall_archive::read_saved(
+                    Some(&digest),
+                    Some(&bytes),
+                    Some(history),
+                    External::OccupiedOrUncertain
+                )
+                .is_err());
+                assert_eq!(
+                    verified
+                        .destination_needs(Some(history), External::ProvenAbsent)
+                        .unwrap()
+                        .save,
+                    SaveNeed::ExternalNewOnly
+                );
+            }
+        }
+        assert!(
+            reinstall_archive::read_saved(None, Some(&bytes), None, External::Unchosen).is_err()
+        );
+        assert!(
+            reinstall_archive::read_saved(Some(&digest), None, None, External::Unchosen).is_err()
+        );
+        assert!(reinstall_archive::read_saved(
+            Some("different archive"),
+            Some(&bytes),
+            None,
+            External::Unchosen
+        )
+        .is_err());
+        if selection_is_external(selection) {
+            assert_eq!(
+                verified.payload()["save/Thumbs.db"],
+                Payload::File(b"generated payload".to_vec())
+            );
+            assert_eq!(
+                verified.payload()["save/zero.dat"],
+                Payload::File(Vec::new())
+            );
+        }
+        assert_eq!(fixture.output(name), bytes);
+        fixture.unchanged();
+        assert_eq!(
+            fs::read(fixture.root.path.join("external/Thumbs.db")).unwrap(),
+            b"generated payload"
+        );
+        assert!(fs::read(fixture.root.path.join("external/zero.dat"))
+            .unwrap()
+            .is_empty());
+    }
+}
+
+fn selection_is_external(selection: SaveSelection<'_>) -> bool {
+    matches!(selection, SaveSelection::Selected("external"))
+}
+
+/// Build generated variants of a verified archive without touching its file.
+fn reader_variant(manifest: &[u8], payload: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("manifest.json", options).unwrap();
+    zip.write_all(manifest).unwrap();
+    for (name, bytes) in payload {
+        if name.ends_with('/') {
+            zip.add_directory(name, options).unwrap();
+        } else {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reinstall_reader_refuses_inconsistent_generated_archives_and_preserves_originals() {
+    let fixture = Fixture::new();
+    uninstall_archive::write(
+        &fixture.root,
+        Mode::SaveOnly,
+        SaveSelection::Selected("game/saves"),
+        "good.zip",
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    let good = fixture.output("good.zip");
+    let (manifest, payload) = readback(&good);
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    assert!(reinstall_archive::read(&reader_variant(&raw, &payload)).is_ok());
+
+    let mut wrong_version: Manifest = serde_json::from_slice(&raw).unwrap();
+    wrong_version.version = 2;
+    let mut wrong_mode: Manifest = serde_json::from_slice(&raw).unwrap();
+    wrong_mode.mode = Mode::GameAndSave;
+    let mut wrong_root: Manifest = serde_json::from_slice(&raw).unwrap();
+    wrong_root.save_root = Some("other".into());
+    let mut wrong_kind: Manifest = serde_json::from_slice(&raw).unwrap();
+    let file = wrong_kind
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == "save/slot.dat")
+        .unwrap();
+    file.bytes = None;
+    file.sha256 = None;
+    let mut wrong_size: Manifest = serde_json::from_slice(&raw).unwrap();
+    wrong_size
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == "save/slot.dat")
+        .unwrap()
+        .bytes = Some(99);
+    let mut wrong_hash: Manifest = serde_json::from_slice(&raw).unwrap();
+    wrong_hash
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == "save/slot.dat")
+        .unwrap()
+        .sha256 = Some("0".repeat(64));
+    let mut missing_root: Manifest = serde_json::from_slice(&raw).unwrap();
+    missing_root.entries.retain(|entry| entry.path != "save");
+    let mut huge_size: Manifest = serde_json::from_slice(&raw).unwrap();
+    huge_size
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == "save/slot.dat")
+        .unwrap()
+        .bytes = Some(windows_files::READ_LIMIT + 1);
+    for altered in [
+        wrong_version,
+        wrong_mode,
+        wrong_root,
+        wrong_kind,
+        wrong_size,
+        wrong_hash,
+        missing_root,
+        huge_size,
+    ] {
+        assert!(reinstall_archive::read(&reader_variant(
+            &serde_json::to_vec(&altered).unwrap(),
+            &payload
+        ))
+        .is_err());
+    }
+
+    // Use original writer field order while omitting a required null or adding
+    // an unrecognized field, so the schema checks cannot pass accidentally.
+    let text = String::from_utf8(raw.clone()).unwrap();
+    let missing = text.replace("\"game_root\":null,", "");
+    let unknown = text.replacen("{", "{\"unknown\":true,", 1);
+    assert_ne!(missing, text);
+    assert_ne!(unknown, text);
+    for invalid_schema in [missing, unknown] {
+        assert!(
+            reinstall_archive::read(&reader_variant(invalid_schema.as_bytes(), &payload)).is_err()
+        );
+    }
+
+    // All variants have valid ZIP headers; their contents disagree with the
+    // original writer's manifest in count, name, kind, length or hash.
+    let mut missing = payload.clone();
+    missing.remove("save/empty/").unwrap();
+    let mut extra = payload.clone();
+    extra.insert("save/extra.dat".into(), vec![42]);
+    let mut renamed = payload.clone();
+    let data = renamed.remove("save/slot.dat").unwrap();
+    renamed.insert("save/other.dat".into(), data);
+    let mut wrong_kind = payload.clone();
+    wrong_kind.remove("save/empty/").unwrap();
+    wrong_kind.insert("save/empty".into(), Vec::new());
+    let mut changed = payload.clone();
+    changed.get_mut("save/slot.dat").unwrap()[0] ^= 1;
+    let mut shortened = payload.clone();
+    shortened.get_mut("save/slot.dat").unwrap().pop();
+    for altered in [missing, extra, renamed, wrong_kind, changed, shortened] {
+        let bytes = reader_variant(&raw, &altered);
+        archive::check(&bytes).unwrap();
+        assert!(reinstall_archive::read(&bytes).is_err());
+    }
+    let oversized_manifest = vec![b' '; archive::MAX_PATH_BYTES * 2];
+    assert!(reinstall_archive::read(&reader_variant(&oversized_manifest, &payload)).is_err());
+    assert!(reinstall_archive::read(&good[..good.len() - 1]).is_err());
+    assert_eq!(fixture.output("good.zip"), good);
+    fixture.unchanged();
 }
