@@ -1536,3 +1536,251 @@ fn original_game_and_save_only_reinstall_requires_an_exact_confirmed_plan() {
     assert_eq!(snapshot(&owned), source_before);
     assert_eq!(snapshot(&inputs), conflict_before);
 }
+
+#[test]
+fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session() {
+    use super::flow::install_play::prepare_archive::{
+        generated_command, Checkpoint, GeneratedSession,
+    };
+    use super::private;
+    use super::reinstall_archive::{self, Payload};
+    use super::uninstall_guard::Session;
+    use super::windows_files::{read_open_regular, AnchoredDir};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temp = TempDir::new().unwrap();
+    let root = exact(temp.path());
+    let parent = root.join("installs");
+    fs::create_dir(&parent).unwrap();
+    let source = root.join("game.zip");
+    let original = generated_zip(&[
+        ("bin/game.exe", b"inert generated game"),
+        ("saves/Slot.dat", FIRST_SAVE),
+        ("saves/empty/", b""),
+        ("data/level.txt", LEVEL),
+    ]);
+    fs::write(&source, &original).unwrap();
+    let hash = sha256_hex(&original);
+    let installed = run(
+        &[
+            OsStr::new("zip-install"),
+            source.as_os_str(),
+            OsStr::new(&hash),
+            parent.as_os_str(),
+        ],
+        false,
+    );
+    assert_eq!(installed.code, 0, "{:?}", installed.stderr);
+    let child = PathBuf::from(installed.stdout[0].strip_prefix("installation ").unwrap());
+    let output = child.join("archives");
+    let owned = AnchoredDir::open(&child).unwrap();
+    // This sibling is outside the game's content, and is never written by prepare.
+    let external = private::create(&owned, "external").unwrap();
+    private::write_file(&external, "Outside.dat", SECOND_SAVE).unwrap();
+    drop(external);
+    let receipt_path = child.join("zip-install-v1.json");
+    let receipt = private::open_file(&owned, "zip-install-v1.json").unwrap();
+    let (install_fingerprint, _) = read_open_regular(&receipt).unwrap();
+    drop(receipt);
+    let pristine = snapshot(&child);
+    let source_before = fs::read(&source).unwrap();
+
+    // The ordinary built command is isolated in a job and always fails closed
+    // because this install system has no compatible real session fence.
+    assert!(refused(
+        "zip-prepare-uninstall-archive",
+        &[&child],
+        &["game-and-save", "normal.zip", "--no-save"]
+    )
+    .contains("no trusted ZIP installation session fence"));
+    assert_eq!(snapshot(&child), pristine);
+    let session = Mutex::new(GeneratedSession::new(Session::Pending));
+    let gate = session.lock().unwrap();
+    let prepare = |mode, name, choice: &[&str]| {
+        generated_command(&child, mode, name, choice, &gate, |_, _| Ok(()))
+    };
+    assert!(prepare("game-and-save", "pending.zip", &["--no-save"]).is_err());
+    gate.set(Session::Unverified);
+    assert!(prepare("game-and-save", "uncertain.zip", &["--no-save"]).is_err());
+    gate.set(Session::Idle(1));
+    for (mode, choice) in [
+        ("", vec!["--no-save"]),
+        ("game-and-save", vec![]),
+        ("save-only", vec!["--no-save"]),
+        ("game-and-save", vec!["--save", "content/SAVES"]),
+        ("game-and-save", vec!["--save", "content/../external"]),
+        ("game-and-save", vec!["--save", "C:/outside"]),
+    ] {
+        assert!(prepare(mode, "bad.zip", &choice).is_err());
+    }
+    assert_eq!(snapshot(&child), pristine);
+
+    for (name, mode, choice, payload_path, expected) in [
+        (
+            "full.zip",
+            "game-and-save",
+            vec!["--save", "content/saves"],
+            "game/saves/Slot.dat",
+            FIRST_SAVE,
+        ),
+        (
+            "only.zip",
+            "save-only",
+            vec!["--save", "external"],
+            "save/Outside.dat",
+            SECOND_SAVE,
+        ),
+        (
+            "no-save.zip",
+            "game-and-save",
+            vec!["--no-save"],
+            "game/data/level.txt",
+            LEVEL,
+        ),
+    ] {
+        generated_command(&child, mode, name, &choice, &gate, |phase, _| {
+            if phase == Checkpoint::BeforePersist || phase == Checkpoint::BeforeReadback {
+                // The guard has reopened and holds the final exact archive across
+                // durable receipt write AND readback. A competing write cannot open.
+                assert!(OpenOptions::new()
+                    .write(true)
+                    .open(output.join(name))
+                    .is_err());
+                assert!(OpenOptions::new().write(true).open(&receipt_path).is_err());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let archive = fs::read(output.join(name)).unwrap();
+        let verified = reinstall_archive::read(&archive).unwrap();
+        assert_eq!(
+            verified.payload().get(payload_path),
+            Some(&Payload::File(expected.to_vec()))
+        );
+        assert_eq!(
+            verified.payload().contains_key("game"),
+            mode == "game-and-save"
+        );
+        let dir = private::open_directory(&owned, "archives").unwrap();
+        let actual = read_open_regular(&private::open_file(&dir, name).unwrap())
+            .unwrap()
+            .0;
+        let records: Vec<serde_json::Value> = names(&output)
+            .iter()
+            .filter(|n| n.starts_with("prepare-"))
+            .map(|n| serde_json::from_slice(&fs::read(output.join(n)).unwrap()).unwrap())
+            .filter(|value: &serde_json::Value| value["archive_name"] == name)
+            .collect();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record["archive"], serde_json::to_value(actual).unwrap());
+        assert_eq!(
+            record["installation"],
+            serde_json::to_value(&install_fingerprint).unwrap()
+        );
+        assert_eq!(record["mode"], mode.replace('-', "_"));
+        assert_eq!(record["original"]["sha256"], hash);
+        assert!(ulid::Ulid::from_string(record["operation"].as_str().unwrap()).is_ok());
+        match name {
+            "full.zip" => assert_eq!(record["save"]["inside"]["path"], "game/saves"),
+            "only.zip" => assert_eq!(record["save"]["outside"]["path"], "external"),
+            _ => assert_eq!(record["save"], "confirmed_none"),
+        }
+        evidence(&format!(
+            "prepared generated archive {name}: sha256={} payload={}",
+            sha256_hex(&archive),
+            expected
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join("")
+        ));
+    }
+    let prior = snapshot(&output);
+    assert!(prepare("game-and-save", "full.zip", &["--no-save"]).is_err());
+    assert_eq!(snapshot(&output), prior);
+
+    // A session generation change after publication leaves the archive but
+    // no new receipt and no successful result.
+    let error = generated_command(
+        &child,
+        "save-only",
+        "changed.zip",
+        &["--save", "content/saves"],
+        &gate,
+        |phase, _| {
+            if phase == Checkpoint::Published {
+                gate.set(Session::Idle(2));
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("incomplete"));
+    assert!(output.join("changed.zip").is_file());
+    assert_eq!(count(&output, "prepare-"), 3);
+
+    // A real create-only receipt collision, then an actual readback mismatch.
+    let mut collision = None;
+    let error = generated_command(
+        &child,
+        "game-and-save",
+        "persist-fail.zip",
+        &["--no-save"],
+        &gate,
+        |phase, name| {
+            if phase == Checkpoint::BeforePersist {
+                let dir = private::open_directory(&owned, "archives")?;
+                private::write_file(&dir, name, b"prior generated receipt")?;
+                collision = Some(output.join(name));
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("incomplete"));
+    assert_eq!(
+        fs::read(collision.unwrap()).unwrap(),
+        b"prior generated receipt"
+    );
+    let mut corrupt = None;
+    let error = generated_command(
+        &child,
+        "save-only",
+        "readback-fail.zip",
+        &["--save", "content/saves"],
+        &gate,
+        |phase, name| {
+            if phase == Checkpoint::BeforeReadback {
+                let path = output.join(name);
+                fs::write(&path, b"changed generated receipt")?;
+                corrupt = Some(path);
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("receipt readback differs"));
+    assert_eq!(
+        fs::read(corrupt.unwrap()).unwrap(),
+        b"changed generated receipt"
+    );
+    for name in ["changed.zip", "persist-fail.zip", "readback-fail.zip"] {
+        assert!(reinstall_archive::read(&fs::read(output.join(name)).unwrap()).is_ok());
+    }
+    let after = snapshot(&output);
+    for (path, contents) in prior {
+        assert_eq!(after.get(&path), Some(&contents));
+    }
+    let mut final_install = snapshot(&child);
+    final_install.retain(|p, _| !p.starts_with(&output) || p == &output);
+    assert_eq!(final_install, pristine);
+    assert_eq!(fs::read(&source).unwrap(), source_before);
+    assert_eq!(
+        fs::read(receipt_path).unwrap(),
+        pristine[&child.join("zip-install-v1.json")]
+            .as_ref()
+            .unwrap()
+            .2
+    );
+}

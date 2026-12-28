@@ -14,6 +14,9 @@ const SAVE_ARCHIVE: &str = "save-archive.zip";
 #[path = "save_only.rs"]
 pub mod save_only;
 
+#[path = "prepare_archive.rs"]
+pub mod prepare_archive;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Candidate {
     path: String,
@@ -126,7 +129,9 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
     let final_name = format!("zip-install-{token}");
     let stage = private::create(&parent.dir, &stage_name)?;
     let content = private::create(&stage, CONTENT)?;
-    let (pin, _) = create_pinned(&stage, ARCHIVE, &source.bytes)?;
+    let (pin, _) = write_archive_file(&stage, ARCHIVE, &source.bytes)?;
+    // Reserve a private archive output directory during the ordinary install.
+    private::create(&stage, "archives")?;
     let copy = stage.path.join(ARCHIVE);
     if plan(&copy)? != planned {
         return Err("the copied ZIP has a different plan".into());

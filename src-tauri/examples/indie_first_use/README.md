@@ -177,3 +177,48 @@ EXE selection; the experimental Play command still refuses execution.
 A failed or interrupted attempt retains its stage for inspection. The source
 ZIPs and previous installations remain untouched. External restoration,
 collision replacement, and persistent choice defaults are deferred.
+
+## Prepare an uninstall archive (source-only experiment)
+
+`zip-prepare-uninstall-archive CHILD MODE NAME CHOICE` has two explicit modes,
+`game-and-save` and `save-only`. `NAME` is a new simple `.zip` filename under
+the installation's private `archives` directory. Confirm `--no-save` for a
+full archive, or `--save content/RELATIVE` for an exact in-game directory.
+The supported generated outside-game case is an existing private `external`
+subtree beside `content` in the owned installation: confirm `--save external`
+or `--save external/RELATIVE`. Arbitrary external paths and older installs
+without the reserved private archive directory are unsupported.
+
+The ordinary command refuses before any mutation. `zip-install-v1.json`
+identifies an owned installation but supplies no running-session witness.
+The older `State` experiment's `running.lock` and GMM's data-directory lock
+belong to different ownership and launch paths. A future compatible session
+provider must fence cooperating writers and report current idle generation
+through the entire operation. Normal command arguments and environment cannot
+provide this authority. The generated integration test supplies a held,
+test-only mutex gate in an installation it creates using ordinary `zip-install`;
+there is no actual session or launched game in that test.
+
+The shared command implementation checks the installed receipt, root/content
+identities, digest of the held private original ZIP, and confirmed save scope.
+The writer maps the actual `content` directory to portable `game/`; the guard
+validates the same mode, selected directory identity, inventory and bytes,
+including a separate `save/` root where appropriate. The existing extractor's
+children are read-only through exact anchored no-reparse, single-link handles;
+the owned content root, outside selection, archive directory and archive files
+retain the explicit private policy. The guard keeps the final archive open
+against writes and replacement through durable recording and readback, and
+rechecks current authority and archive bytes afterwards. Held directory handles
+and repeated enumeration do not prevent arbitrary external processes from
+creating children or otherwise changing state. Only a truthful cooperating
+session fence can establish that scope of quiescence.
+
+A create-only private `prepare-<ULID>.json` receipt records the operation,
+installation receipt identity/digest, owned root and content identities,
+original copy fingerprint, archive filename/identity/SHA-256, mode and
+confirmed save scope with its directory identity. The portable archive carries
+no new absolute path. A persist or verification error reports incomplete and
+preserves the produced file and any receipt bytes for inspection. The receipt
+is a historical observation only. No removal authority or reusable token is
+issued. All source files and external saves stay in place. There is no real
+uninstall, Recycle Bin operation, save restoration, UI, or launch in this route.

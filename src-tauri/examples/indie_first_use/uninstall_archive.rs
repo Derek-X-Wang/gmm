@@ -1,16 +1,25 @@
-//! Internal experiment, included only by the generated-data integration test.
+//! Internal archive writer for the isolated experiment.
 //! The caller owns the private scratch root and keeps its trees quiescent.
 //! No application entry point, restoration or source cleanup is provided.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
+use std::path::Path;
+
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE};
 
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::windows_files::{read_open_regular, sha256_hex, AnchoredDir, READ_LIMIT};
+use crate::windows_files::{
+    normalized_handle_path, ntstatus_to_io, read_open_regular, regular_identity, sha256_hex,
+    AnchoredDir, FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, READ_LIMIT,
+};
 use crate::{archive, private};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -21,6 +30,67 @@ const MANIFEST: &str = "manifest.json";
 pub enum Mode {
     GameAndSave,
     SaveOnly,
+}
+
+/// Physical installation layout; the portable archive always uses `game` and
+/// `save`. The normal install's extracted files are read through exact anchored
+/// handles, since the existing extractor does not assign explicit child ACLs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Each standalone integration crate uses its own layout.
+pub enum Layout {
+    Fixture,
+    Installation,
+}
+
+impl Layout {
+    pub fn game(self) -> &'static str {
+        match self {
+            Self::Fixture => "game",
+            Self::Installation => "content",
+        }
+    }
+
+    #[allow(dead_code)] // Used by the guard, not the standalone writer test.
+    pub fn original(self) -> &'static str {
+        match self {
+            Self::Fixture => "original.zip",
+            Self::Installation => "archive.zip",
+        }
+    }
+
+    pub fn private_children(self, game: bool) -> bool {
+        self == Self::Fixture || !game
+    }
+}
+
+pub fn source_dir(parent: &AnchoredDir, name: &str, private_source: bool) -> Result<AnchoredDir> {
+    archive::check_component(name)?;
+    Ok(if private_source {
+        private::open_directory(parent, name)?
+    } else {
+        parent.open_child_dir(name)?
+    })
+}
+
+pub fn source_file(parent: &AnchoredDir, name: &str, private_source: bool) -> Result<File> {
+    archive::check_component(name)?;
+    let file = if private_source {
+        private::open_file(parent, name)?
+    } else {
+        parent
+            .nt_open_relative(
+                name,
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+            .map_err(ntstatus_to_io)?
+    };
+    regular_identity(&file)?;
+    if Path::new(&normalized_handle_path(&file)?) != parent.path.join(name) {
+        return Err("file spelling differs".into());
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +139,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn collect(&mut self, dir: AnchoredDir, prefix: &str) -> Result<()> {
+    fn collect(&mut self, dir: AnchoredDir, prefix: &str, private_source: bool) -> Result<()> {
         self.insert(prefix.to_owned(), None)?;
         for entry in fs::read_dir(&dir.path)? {
             let entry = entry?;
@@ -78,9 +148,13 @@ impl Snapshot {
             archive::check_component(name)?;
             let path = format!("{prefix}/{name}");
             if entry.file_type()?.is_dir() {
-                self.collect(private::open_directory(&dir, name)?, &path)?;
+                self.collect(
+                    source_dir(&dir, name, private_source)?,
+                    &path,
+                    private_source,
+                )?;
             } else {
-                let file = private::open_file(&dir, name)?;
+                let file = source_file(&dir, name, private_source)?;
                 if file.metadata()?.len() > READ_LIMIT - self.bytes {
                     return Err("source bytes exceed the limit".into());
                 }
@@ -118,7 +192,12 @@ impl Snapshot {
 
 /// Source roots are relative to the owned synthetic fixture, under `game` or
 /// `external`. Hold each ancestor by its exact, non-reparse name.
-fn selected(root: &AnchoredDir, path: &str, snapshot: &mut Snapshot) -> Result<AnchoredDir> {
+fn selected(
+    root: &AnchoredDir,
+    layout: Layout,
+    path: &str,
+    snapshot: &mut Snapshot,
+) -> Result<AnchoredDir> {
     let mut budget = archive::Budget::default();
     budget.charge(path)?;
     let mut parts = path.split('/');
@@ -126,10 +205,11 @@ fn selected(root: &AnchoredDir, path: &str, snapshot: &mut Snapshot) -> Result<A
     if !["game", "external"].contains(&top) {
         return Err("save must be in the owned fixture's game or external tree".into());
     }
-    let mut dir = private::open_directory(root, top)?;
+    let mut dir = private::open_directory(root, if top == "game" { layout.game() } else { top })?;
+    let private_source = layout.private_children(top == "game");
     for name in parts {
         archive::check_component(name)?;
-        let child = private::open_directory(&dir, name)?;
+        let child = source_dir(&dir, name, private_source)?;
         snapshot.directories.push(dir);
         dir = child;
     }
@@ -138,6 +218,7 @@ fn selected(root: &AnchoredDir, path: &str, snapshot: &mut Snapshot) -> Result<A
 
 fn capture(
     root: &AnchoredDir,
+    layout: Layout,
     mode: Mode,
     save: SaveSelection<'_>,
 ) -> Result<(Snapshot, Manifest)> {
@@ -152,19 +233,27 @@ fn capture(
             if path == "game" {
                 return Err("select a save directory within the game".into());
             }
-            let dir = selected(root, path, &mut snapshot)?;
+            let dir = selected(root, layout, path, &mut snapshot)?;
             if mode == Mode::GameAndSave && path.starts_with("game/") {
                 // The complete game tree already contains these exact bytes.
                 snapshot.directories.push(dir);
                 Some(path.to_owned())
             } else {
-                snapshot.collect(dir, "save")?;
+                snapshot.collect(
+                    dir,
+                    "save",
+                    layout.private_children(path.starts_with("game/")),
+                )?;
                 Some("save".to_owned())
             }
         }
     };
     if mode == Mode::GameAndSave {
-        snapshot.collect(private::open_directory(root, "game")?, "game")?;
+        snapshot.collect(
+            private::open_directory(root, layout.game())?,
+            "game",
+            layout.private_children(true),
+        )?;
     }
     let manifest = snapshot.manifest(mode, save_root);
     if let Some(path) = &manifest.save_root {
@@ -251,8 +340,20 @@ pub enum Phase {
 /// The hook models interruption, a failed stage, or a late collision. Only the
 /// generated-data test calls this function. Publication is create-only and a
 /// final name is reported ready only after reopening and checking its bytes.
+#[allow(dead_code)] // Standalone generated fixture entry point.
 pub fn write(
     root: &AnchoredDir,
+    mode: Mode,
+    save: SaveSelection<'_>,
+    name: &str,
+    checkpoint: impl FnMut(Phase, &AnchoredDir, &str) -> Result<()>,
+) -> Result<Manifest> {
+    write_in(root, Layout::Fixture, mode, save, name, checkpoint)
+}
+
+pub fn write_in(
+    root: &AnchoredDir,
+    layout: Layout,
     mode: Mode,
     save: SaveSelection<'_>,
     name: &str,
@@ -267,7 +368,7 @@ pub fn write(
     if !output.is_proven_absent(name)? {
         return Err("archive destination already exists".into());
     }
-    let (snapshot, manifest) = capture(root, mode, save)?;
+    let (snapshot, manifest) = capture(root, layout, mode, save)?;
     let bytes = encode(&snapshot, &manifest)?;
     archive::check(&bytes)?;
     let stage = format!("stage-{}", Ulid::new());
@@ -281,7 +382,7 @@ pub fn write(
     verify(&actual, &snapshot, &manifest)?;
     checkpoint(Phase::StageVerified, &output, &stage)?;
     // Re-enumerate the source, including newly created files, before publish.
-    let (current, current_manifest) = capture(root, mode, save)?;
+    let (current, current_manifest) = capture(root, layout, mode, save)?;
     if current.entries != snapshot.entries || current_manifest != manifest {
         return Err("source inventory changed".into());
     }
