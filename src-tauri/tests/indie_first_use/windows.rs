@@ -2,9 +2,9 @@
 //!
 //! Each command runs in its own job, whose accounting must show exactly one
 //! process ever: so importing, for example, started nothing. The program in
-//! the generated ZIP is the inert `indie_cli` fixture built from this source.
-//! Only this test vouches for it, and it is started through the same function
-//! that refuses in the tool.
+//! the generated ZIP includes the inert `indie_cli` example and a marker
+//! fixture compiled only for this test. Only this test vouches for them, and
+//! they are started through the same function that refuses in the tool.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -34,6 +34,7 @@ const INTERRUPT: &str = "GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH";
 const INTERRUPTED: i32 = 77;
 
 const PROGRAM: &str = "bin/indie_cli.exe";
+const MARKER_PROGRAM: &str = "bin/marker_fixture.exe";
 const LEVEL: &[u8] = b"generated level\n";
 const NOTE: &[u8] = b"generated note\n";
 const FIRST_SAVE: &[u8] = b"generated save, first\0";
@@ -114,9 +115,12 @@ fn collect(lines: &Receiver<String>) -> Vec<String> {
 }
 
 fn run(args: &[&OsStr], interrupt: bool) -> Output {
-    let exe = built("indie_first_use.exe");
+    run_built(&built("indie_first_use.exe"), args, interrupt)
+}
+
+fn run_built(exe: &Path, args: &[&OsStr], interrupt: bool) -> Output {
     let job = Job::create_owned();
-    let mut command = Command::new(&exe);
+    let mut command = Command::new(exe);
     command
         .args(args)
         .env_remove(INTERRUPT)
@@ -137,7 +141,7 @@ fn run(args: &[&OsStr], interrupt: bool) -> Output {
     let handle = owned.child.as_raw_handle();
     job.assign_and_verify(handle);
     let (created, image) = owned.identity.clone().expect("child identity");
-    assert_eq!(image, fs::canonicalize(&exe).expect("example path"));
+    assert_eq!(image, fs::canonicalize(exe).expect("example path"));
     // SAFETY: our own handle to the child we created suspended.
     assert_eq!(unsafe { NtResumeProcess(handle) }, 0, "resume");
     let stdout = spawn_line_reader(owned.child.stdout.take().expect("stdout"));
@@ -153,7 +157,7 @@ fn run(args: &[&OsStr], interrupt: bool) -> Output {
     };
     assert_eq!(job.total_processes(), 1, "a command must not start another");
     evidence(&format!(
-        "command {:?} pid={} handle=0x{:x} created={created} exit={} stderr={:?} processes=1",
+        "command {:?} pid={} handle=0x{:x} created={created} image={image:?} exit={} stderr={:?} processes=1",
         args[0],
         owned.child.id(),
         handle as usize,
@@ -243,6 +247,38 @@ fn game_zip(program: &[u8]) -> Vec<u8> {
     ])
 }
 
+/// Build the std-only test harness in an owned scratch directory using the
+/// runner's existing Rust toolchain. There is no marker mode in either example.
+fn build_marker_fixture(scratch: &AnchoredDir, data: &AnchoredDir) -> Vec<u8> {
+    let build = super::private::create(scratch, "fixture-build").expect("private build directory");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/indie_first_use/marker_fixture.rs");
+    let exe = exact(&build.path).join("marker_fixture.exe");
+    let output = Command::new("rustc")
+        .arg("--test")
+        .arg("--edition=2021")
+        .args(["-D", "warnings"])
+        .arg(source)
+        .arg("-o")
+        .arg(&exe)
+        .env("GMM_TEST_ZIP_MARKER_DIRECTORY", &data.path)
+        .env(
+            "GMM_TEST_ZIP_MARKER_VOLUME",
+            data.identity.volume_serial.to_string(),
+        )
+        .env(
+            "GMM_TEST_ZIP_MARKER_INDEX",
+            data.identity.file_index.to_string(),
+        )
+        .output()
+        .expect("compile test-only marker fixture");
+    assert!(output.status.success(), "{output:?}");
+    build
+        .read_regular("marker_fixture.exe")
+        .expect("fresh fixture")
+        .1
+}
+
 #[test]
 fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -251,8 +287,37 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     let (inputs, state) = (root.join("inputs"), root.join("state"));
     let (zip, save) = (inputs.join("generated.zip"), inputs.join("slot 1.dat"));
     let program = fs::read(built("indie_cli.exe")).expect("fixture built by `cargo test`");
+    let scratch = AnchoredDir::open(&root).expect("owned scratch root");
+    let data = super::private::create(&scratch, "fixture-data").expect("private data directory");
+    let marker_program = build_marker_fixture(&scratch, &data);
+    for mode in [
+        "--synthetic-fixture-write-first",
+        "--synthetic-fixture-write-second",
+    ] {
+        let output = run_built(
+            &built("indie_cli.exe"),
+            &[OsStr::new(mode), data.path.as_os_str()],
+            false,
+        );
+        assert_eq!(
+            output.code, 1,
+            "example must refuse the old marker argument"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.join("\n").contains("no operation performed"));
+        assert!(names(&data.path).is_empty());
+    }
     fs::create_dir(&inputs).expect("inputs directory");
-    fs::write(&zip, game_zip(&program)).expect("generated ZIP");
+    fs::write(
+        &zip,
+        generated_zip(&[
+            ("Generated Game/bin/indie_cli.exe", &program),
+            ("Generated Game/bin/marker_fixture.exe", &marker_program),
+            ("Generated Game/data/level.txt", LEVEL),
+            ("Generated Game/read-me.txt", NOTE),
+        ]),
+    )
+    .expect("generated ZIP");
     fs::write(&save, FIRST_SAVE).expect("generated save");
     let sha256 = sha256_hex(&fs::read(&zip).expect("ZIP bytes"));
     let inputs_before = snapshot(&inputs);
@@ -262,12 +327,13 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     let expected = [
         &format!("sha256 {sha256}"),
         "file bin/indie_cli.exe",
+        "file bin/marker_fixture.exe",
         "file data/level.txt",
         "file read-me.txt",
         "nothing was written or started",
     ];
     assert_eq!(listed, expected);
-    assert_eq!(names(&root), ["inputs"]);
+    assert_eq!(names(&root), ["fixture-build", "fixture-data", "inputs"]);
 
     accepted("init", &[&state], &[]);
     // A second opinion on the permissions: one entry, not inherited.
@@ -286,11 +352,12 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     assert_eq!((count(&state, "stage-"), count(&state, "game")), (1, 0));
     assert!(refused("launch", &[&state], &[PROGRAM]).contains("no game"));
     let done = accepted("import", &[&state, &zip], &[&sha256]);
-    assert_eq!(done, ["imported 3 files; nothing was started"]);
+    assert_eq!(done, ["imported 4 files; nothing was started"]);
     let content = state.join("game").join("content");
     let read = |name: &str| fs::read(content.join(name)).expect("imported file");
     assert_eq!(names(&content), ["bin", "data", "read-me.txt"]);
     assert_eq!(read(PROGRAM), program);
+    assert_eq!(read(MARKER_PROGRAM), marker_program);
     assert_eq!(read("data/level.txt"), LEVEL);
     assert_eq!(read("read-me.txt"), NOTE);
     assert_eq!(snapshot(&inputs), inputs_before);
@@ -304,16 +371,17 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
         arguments: vec![OsString::from("--synthetic-fixture")],
         files: vec![
             (PROGRAM.into(), sha256_hex(&program)),
+            (MARKER_PROGRAM.into(), sha256_hex(&marker_program)),
             ("data/level.txt".into(), sha256_hex(NOTE)),
             ("read-me.txt".into(), sha256_hex(NOTE)),
         ],
     };
     let job = Job::create_owned();
-    let start = |trusted: &Trusted| {
+    let start = |program: &str, trusted: &Trusted| {
         let state = State::open(&state).expect("open state");
-        state.start(PROGRAM, Some((&job, trusted)))
+        state.start(program, Some((&job, trusted)))
     };
-    let refusal = start(&trusted).err().expect("one untrusted file");
+    let refusal = start(PROGRAM, &trusted).err().expect("one untrusted file");
     assert!(refusal.to_string().contains("not the trusted files"));
     assert_eq!(
         job.total_processes(),
@@ -321,8 +389,8 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
         "refused before creating a process"
     );
 
-    trusted.files[1].1 = sha256_hex(LEVEL);
-    let running = start(&trusted).expect("start the trusted fixture");
+    trusted.files[2].1 = sha256_hex(LEVEL);
+    let running = start(PROGRAM, &trusted).expect("start the trusted fixture");
     let line = || running.child.stdout.recv_timeout(TIMEOUT);
     assert_eq!(line().expect("readiness"), "synthetic fixture running");
     // Only the fixture's inherited file keeps the state busy now.
@@ -414,50 +482,56 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
     // One incremental compatibility check: the fixture itself can write
     // outside the verified tree, then launch again with that data retained.
     // The scratch-owned sibling is private from creation and held by handle.
-    let scratch = AnchoredDir::open(&root).expect("owned scratch root");
-    let data = super::private::create(&scratch, "fixture-data").expect("private data directory");
     assert!(names(&data.path).is_empty());
+    let refusal = start(MARKER_PROGRAM, &trusted)
+        .err()
+        .expect("unconfirmed program");
+    assert!(refusal.to_string().contains("not the trusted files"));
+    assert_eq!(job.total_processes(), started);
     let mut markers = Snapshot::new();
-    for (index, (mode, name)) in [
-        ("--synthetic-fixture-write-first", "first-marker.txt"),
-        ("--synthetic-fixture-write-second", "second-marker.txt"),
+    for (index, (test, name)) in [
+        ("first_marker", "first-marker.txt"),
+        ("second_marker", "second-marker.txt"),
     ]
     .into_iter()
     .enumerate()
     {
         super::private::verify(&data).expect("data directory ownership");
         assert!(data.is_proven_absent(name).expect("marker absent"));
-        trusted.arguments = vec![OsString::from(mode), data.path.as_os_str().to_owned()];
-        let running = start(&trusted).expect("start exact fixture with external data directory");
+        let marker_trusted = Trusted {
+            program: MARKER_PROGRAM.into(),
+            arguments: ["--exact", test, "--nocapture"]
+                .map(OsString::from)
+                .to_vec(),
+            files: trusted.files.clone(),
+        };
+        let running =
+            start(MARKER_PROGRAM, &marker_trusted).expect("start exact test-only fixture");
         let identity = running
             .child
             .current_identity()
             .expect("owned fixture identity");
-        assert_eq!(identity.1, fs::canonicalize(content.join(PROGRAM)).unwrap());
         assert_eq!(
-            running
-                .child
-                .stdout
-                .recv_timeout(TIMEOUT)
-                .expect("marker readiness"),
-            "synthetic fixture running"
+            identity.1,
+            fs::canonicalize(content.join(MARKER_PROGRAM)).unwrap()
         );
+        assert!((0..8).any(|_| running
+            .child
+            .stdout
+            .recv_timeout(TIMEOUT)
+            .expect("marker readiness")
+            == "synthetic fixture running"));
         let (marker, bytes) = data.read_regular(name).expect("fixture-written marker");
         assert_eq!(bytes, b"synthetic ZIP fixture marker\n");
         assert_eq!(running.child.current_identity().as_ref(), Some(&identity));
-        assert_eq!(
-            running
-                .child
-                .stdout
-                .recv_timeout(TIMEOUT)
-                .expect("completion"),
-            "synthetic fixture finished"
-        );
         assert_eq!(running.child.exit_code(TIMEOUT), 0);
-        assert_eq!(
-            running.child.stdout.recv_timeout(TIMEOUT),
-            Err(RecvTimeoutError::Disconnected)
-        );
+        let output = collect(&running.child.stdout);
+        assert!(output
+            .iter()
+            .any(|line| line == "synthetic fixture finished"));
+        assert!(output
+            .iter()
+            .any(|line| line.contains("1 passed; 0 failed")));
         let pid = running.child.pid;
         drop(running);
         assert_eq!(job.total_processes(), started + index as u32 + 1);
@@ -491,10 +565,11 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
         assert_eq!(verified, expected);
         evidence(&format!(
             "fixture-marker run={} pid={pid} created={} exit=0 directory={:?} marker={name} fingerprint={marker:?} bytes={} ZIP={sha256} program={} save={} backups=2 verified; original inputs and complete state unchanged",
-            index + 1, identity.0, data.identity, bytes.len(), sha256_hex(&program), sha256_hex(SECOND_SAVE)
+            index + 1, identity.0, data.identity, bytes.len(), sha256_hex(&marker_program), sha256_hex(SECOND_SAVE)
         ));
     }
     assert!(refused("launch", &[&state], &[PROGRAM]).contains("trusts no program"));
+    assert!(refused("launch", &[&state], &[MARKER_PROGRAM]).contains("trusts no program"));
     assert!(refused("restore", &[&state], &[&first]).contains("not supported"));
     assert_eq!(snapshot(&state), before_list);
     assert_eq!(snapshot(&inputs), inputs_edited);
@@ -503,7 +578,7 @@ fn a_generated_zip_is_imported_then_launched_then_its_save_is_backed_up() {
 
     // A changed copy is never used or reported as good.
     fs::write(content.join("data/level.txt"), NOTE).expect("change an imported file");
-    let refusal = start(&trusted).err().expect("changed game");
+    let refusal = start(PROGRAM, &trusted).err().expect("changed game");
     assert!(refusal.to_string().contains("changed"), "{refusal}");
     assert_eq!(job.total_processes(), started);
     fs::write(state.join(&second).join("content/slot 1.dat"), b"x").expect("change a backup");
