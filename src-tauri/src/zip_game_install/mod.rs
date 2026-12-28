@@ -7,6 +7,7 @@
 
 mod archive;
 mod common;
+pub(crate) mod picker_locations;
 mod private;
 mod receipt;
 mod windows_files;
