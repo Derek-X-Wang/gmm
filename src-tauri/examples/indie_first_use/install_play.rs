@@ -263,7 +263,7 @@ fn stage_payload(content: &AnchoredDir, entries: BTreeMap<String, &Payload>) -> 
     let mut files = Vec::new();
     let mut pins = Vec::new();
     for (relative, payload) in entries {
-        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
         let parent = if parent.is_empty() {
             content
         } else {
