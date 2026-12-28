@@ -1,6 +1,6 @@
-//! A closed, generated Windows process tree. The two ignored tests are its
-//! fixed subprocess entry points, invoked only by the normal test below.
-//! They do no game, archive or receipt work.
+//! A closed, generated Windows process tree. The copied test executable
+//! enters one of two fixed subprocess roles through the same test entry.
+//! The roles do no game, archive or receipt work.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -38,20 +38,23 @@ use crate::windows_spawn::spawn_session_fixture;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE: &str = "session-fixture.exe";
-const ROOT_TEST: &str = "native::fixture_root";
-const HELPER_TEST: &str = "native::fixture_helper";
+const TEST: &str = "native::owned_windows_tree_blocks_archive_until_observed_drain";
 
-fn args(test: &str) -> Vec<OsString> {
-    ["--ignored", "--exact", test, "--nocapture"]
+fn args() -> Vec<OsString> {
+    ["--exact", TEST, "--nocapture"]
         .into_iter()
         .map(OsString::from)
         .collect()
 }
 
-fn input(expected: &str) {
+fn command() -> String {
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
-    assert_eq!(line.trim_end(), expected, "fixture control message");
+    line.trim_end().to_owned()
+}
+
+fn input(expected: &str) {
+    assert_eq!(command(), expected, "fixture control message");
 }
 
 fn marker(text: &str) {
@@ -97,10 +100,7 @@ fn resume(thread: &OwnedHandle) {
 /// This is an actual descendant of the test's root process. The root keeps
 /// its creation handles until the controller has duplicated and checked the
 /// helper's exact process handle and explicitly allowed it to run.
-#[test]
-#[ignore = "fixed subprocess fixture, run by native session test"]
 fn fixture_root() {
-    input("start-helper");
     let exe = std::env::current_exe().unwrap();
     assert_eq!(exe.file_name().unwrap(), IMAGE);
     let dir = AnchoredDir::open(exe.parent().unwrap()).unwrap();
@@ -110,7 +110,7 @@ fn fixture_root() {
     let drive = PathBuf::from(dir.canonical.strip_prefix(r"\\?\").unwrap());
     let child = spawn_session_fixture(
         &drive.join(IMAGE),
-        &args(HELPER_TEST),
+        &args(),
         &drive,
         [reader.as_raw_handle(), io::stdout().as_raw_handle()],
         nul.as_raw_handle(),
@@ -136,8 +136,6 @@ fn fixture_root() {
     // Ending this root leaves the helper inside the original managed Job.
 }
 
-#[test]
-#[ignore = "fixed subprocess fixture, run by native session test"]
 fn fixture_helper() {
     marker("helper-ready");
     input("exit-helper");
@@ -373,6 +371,18 @@ fn wait_active(job: &Job, expected: u32) {
 
 #[test]
 fn owned_windows_tree_blocks_archive_until_observed_drain() {
+    let exe = std::env::current_exe().unwrap();
+    // The ordinary Cargo test binary runs the controller. Its private,
+    // byte-identical copy runs only this exact test and a fixed pipe role.
+    if exe.file_name().unwrap() == IMAGE {
+        assert!(std::env::args_os().skip(1).eq(args()));
+        match command().as_str() {
+            "fixture-root" => fixture_root(),
+            "fixture-helper" => fixture_helper(),
+            _ => panic!("invalid fixture role"),
+        }
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let parent = AnchoredDir::open(temp.path()).unwrap();
     let install = private::create(&parent, "generated-install").unwrap();
@@ -380,7 +390,7 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     // Like the existing pinned indie_cli fixture, only bytes of our own
     // source-built executable are accepted. Its fixed test-only modes allow
     // a pipe-controlled descendant instead of the five-second fixture pause.
-    let bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let bytes = fs::read(exe).unwrap();
     let pinned = private::fixtures::pin_executable(&content, IMAGE, &bytes).unwrap();
     let image = regular_identity(&pinned).unwrap();
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -423,7 +433,7 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     let dir = Path::new(content.canonical.strip_prefix(r"\\?\").unwrap());
     let child = spawn_session_fixture(
         &dir.join(IMAGE),
-        &args(ROOT_TEST),
+        &args(),
         dir,
         [stdin.as_raw_handle(), writer.as_raw_handle()],
         nul.as_raw_handle(),
@@ -443,7 +453,7 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     };
     authority.started(owner, identity).unwrap();
     resume(&child.thread);
-    writeln!(root_control, "start-helper").unwrap();
+    writeln!(root_control, "fixture-root").unwrap();
     let handoff = receive(&lines, "helper-handoff ");
     let fields: Vec<u64> = handoff
         .split_whitespace()
@@ -468,6 +478,7 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     ));
     let mut helper_control = File::from(duplicate(&root.handle, *control as usize));
     writeln!(root_control, "resume-helper").unwrap();
+    writeln!(helper_control, "fixture-helper").unwrap();
     assert_eq!(receive(&lines, "helper-ready"), "helper-ready");
     let observations = Observations {
         job: &job,
