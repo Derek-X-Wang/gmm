@@ -27,9 +27,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::windows_files::{
-    create_dir, create_pinned, normalized_handle_path, ntstatus_to_io, regular_identity,
-    sha256_hex, AnchoredDir, FileIdentity, Fingerprint, RenameError, FILE_NON_DIRECTORY_FILE,
-    FILE_READ_DATA, READ_LIMIT,
+    create_dir, create_pinned, normalized_handle_path, ntstatus_to_io, read_open_regular,
+    regular_identity, sha256_hex, AnchoredDir, FileIdentity, Fingerprint, RenameError,
+    FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, READ_LIMIT,
 };
 use crate::windows_process::{Fixture, Job};
 use crate::{archive, private};
@@ -43,6 +43,7 @@ const CONTENT: &str = "content";
 const ARCHIVE: &str = "archive.zip";
 const RECEIPT: &str = "receipt.json";
 const SAVE_PREFIX: &str = "save-";
+const COPY_PREFIX: &str = "copy-";
 /// Test switch: end the process after a stage is complete, before its publish.
 const INTERRUPT: &str = "GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH";
 const INTERRUPTED: i32 = 77;
@@ -79,7 +80,7 @@ struct Game {
     files: Vec<GameFile>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Save {
     owner: Owner,
     directory: FileIdentity,
@@ -90,6 +91,34 @@ struct Save {
     name: String,
     size: u64,
     file: Fingerprint,
+}
+
+/// Verified bytes and the read-only handles that keep their source in place.
+struct HeldSave {
+    record: Save,
+    bytes: Vec<u8>,
+    _directory: AnchoredDir,
+    _content: AnchoredDir,
+    _receipt: File,
+    _file: File,
+}
+
+fn backup_id(id: &str) -> Result<()> {
+    let (label, token) = id
+        .strip_prefix(SAVE_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .ok_or("expected a backup ID")?;
+    if label.is_empty()
+        || label.len() > 32
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || token.len() != 26
+        || !Ulid::from_string(token).is_ok_and(|parsed| parsed.to_string() == token)
+    {
+        return Err("expected a backup ID".into());
+    }
+    Ok(())
 }
 
 /// A directory and everything above it, held against rename and deletion.
@@ -571,7 +600,7 @@ impl State {
         private::write_file(&stage, RECEIPT, &serde_json::to_vec(&record)?)?;
         source.check_unchanged()?;
         drop((content, stage));
-        if self.save_at(&stage_name, &id)? != record {
+        if self.save_at(&stage_name, &id)?.record != record {
             return Err("the backup changed while it was staged".into());
         }
         self.publish(&stage_name, record.directory, &id)?;
@@ -586,12 +615,14 @@ impl State {
     /// Verify one backup from disk.
     fn save(&self, id: &str) -> Result<Save> {
         self.save_at(id, id)
+            .map(|held| held.record)
             .map_err(|error| format!("backup {id}: {error}").into())
     }
 
-    fn save_at(&self, name: &str, id: &str) -> Result<Save> {
+    fn save_at(&self, name: &str, id: &str) -> Result<HeldSave> {
         let dir = private::open_directory(self.root(), name)?;
-        let (_, receipt) = private::read_file(&dir, RECEIPT)?;
+        let receipt_file = private::open_file(&dir, RECEIPT)?;
+        let (_, receipt) = read_open_regular(&receipt_file)?;
         let save: Save = serde_json::from_slice(&receipt)?;
         let content = private::open_directory(&dir, CONTENT)?;
         if save.owner != self.owner
@@ -609,11 +640,53 @@ impl State {
         if entry.file_name() != std::ffi::OsStr::new(&save.name) || entries.next().is_some() {
             return Err(format!("backup {id} changed").into());
         }
-        let (file, bytes) = private::read_file(&content, &save.name)?;
+        let held_file = private::open_file(&content, &save.name)?;
+        let (file, bytes) = read_open_regular(&held_file)?;
         if file != save.file || bytes.len() as u64 != save.size {
             return Err(format!("backup {id} changed").into());
         }
-        Ok(save)
+        Ok(HeldSave {
+            record: save,
+            bytes,
+            _directory: dir,
+            _content: content,
+            _receipt: receipt_file,
+            _file: held_file,
+        })
+    }
+
+    /// Make a separate private save copy using only a verified backup. Its
+    /// original live path is historical metadata; we never open that path.
+    pub fn copy_backup(&self, id: &str) -> Result<()> {
+        backup_id(id)?;
+        let source = self.save_at(id, id)?;
+        let destination = format!("{COPY_PREFIX}{id}");
+        let stage_name = format!("stage-{}", Ulid::new());
+        let stage = private::create(self.root(), &stage_name)?;
+        let content = private::create(&stage, CONTENT)?;
+        let file = private::write_file(&content, &source.record.name, &source.bytes)?;
+        let record = Save {
+            directory: stage.identity,
+            content: content.identity,
+            id: destination.clone(),
+            file,
+            ..source.record.clone()
+        };
+        private::write_file(&stage, RECEIPT, &serde_json::to_vec(&record)?)?;
+        drop((content, stage));
+        let verify_copy = |name: &str| -> Result<()> {
+            let copy = self.save_at(name, &destination)?;
+            if copy.record != record || copy.bytes != source.bytes {
+                return Err("save copy readback mismatch".into());
+            }
+            Ok(())
+        };
+        verify_copy(&stage_name)?;
+        self.publish(&stage_name, record.directory, &destination)?;
+        verify_copy(&destination)?;
+        println!("copy {destination}/content/{}", record.name);
+        println!("sha256 {}", record.file.sha256);
+        Ok(())
     }
 
     /// Verify and print every backup. Writes nothing.
@@ -720,6 +793,9 @@ mod tests {
         let receipt = fs::read(dir.path.join(RECEIPT)).unwrap();
         let refusal = state.save(&refused_id).unwrap_err().to_string();
         assert!(refusal.contains("not private"), "{refusal}");
+        let refusal = state.copy_backup(&refused_id).unwrap_err().to_string();
+        assert!(refusal.contains("not private"), "{refusal}");
+        assert!(!root.join(format!("copy-{refused_id}")).exists());
         assert!(state.list().unwrap_err().to_string().contains(&refused_id));
         assert_eq!(fixtures::file_policy(&content, "slot.dat"), policy);
         assert_eq!(fs::read(content.path.join("slot.dat")).unwrap(), updated);
