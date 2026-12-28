@@ -500,14 +500,20 @@ fn identical_receipt_bytes_in_a_different_file_are_refused_on_retry() {
     let installed = fixture.install();
     let receipt = installed.installation().join("zip-install-v1.json");
     let bytes = fs::read(&receipt).unwrap();
+    // Use another generated install's receipt so the replacement starts with
+    // the real backend's explicit private file security descriptor, including
+    // on an administrator runner. Rewriting its bytes preserves that descriptor.
+    let other = fixture.install();
+    let replacement = other.installation().join("zip-install-v1.json");
+    fs::write(&replacement, &bytes).unwrap();
     // Keep the original file alive so its filesystem identity cannot be reused.
     fs::rename(
         &receipt,
         installed.installation().join("original-receipt.json"),
     )
     .unwrap();
-    fs::write(&receipt, &bytes).unwrap();
-    assert!(zip_game_install::reopen(installed.installation()).is_ok());
+    fs::rename(&replacement, &receipt).unwrap();
+    zip_game_install::reopen(installed.installation()).unwrap();
     let result = Flow::begin(
         Fake::new(|_, _| panic!("a replaced receipt must not open a picker")),
         &fixture.gate,
@@ -519,5 +525,5 @@ fn identical_receipt_bytes_in_a_different_file_are_refused_on_retry() {
         .installation()
         .join("zip-selection-v1.json")
         .exists());
-    fixture.assert_preserved(1);
+    fixture.assert_preserved(2);
 }
