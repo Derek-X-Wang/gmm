@@ -26,13 +26,29 @@ mod windows_spawn;
 fn run() -> flow::Result<()> {
     use std::path::Path;
 
-    use flow::{install_play, State};
+    use flow::{install_play, install_play::save_only, State};
 
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be Unicode"))
         .collect::<Result<Vec<_>, _>>()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    fn save_choice<'a>(args: &[&'a str]) -> flow::Result<save_only::SaveChoice<'a>> {
+        use save_only::SaveChoice;
+        match args {
+            ["--without-save"] => Ok(SaveChoice::WithoutSave),
+            ["--save", archive, destination] => Ok(SaveChoice::Relative {
+                archive: Path::new(*archive),
+                destination,
+            }),
+            ["--history", archive, installation] => Ok(SaveChoice::History {
+                archive: Path::new(*archive),
+                installation: Path::new(*installation),
+            }),
+            _ => Err("explicitly choose --without-save, --save ARCHIVE RELATIVE or --history ARCHIVE OLD_CHILD".into()),
+        }
+    }
+
     match args[..] {
         ["inspect", zip] => flow::inspect(Path::new(zip)),
         ["zip-install", zip, sha256, parent] => {
@@ -43,6 +59,21 @@ fn run() -> flow::Result<()> {
         ["archive-inspect", zip] => install_play::inspect_archive(Path::new(zip)),
         ["archive-reinstall", zip, sha256, destination] => {
             let child = install_play::reinstall(Path::new(zip), sha256, Path::new(destination))?;
+            println!("installation {}", child.display());
+            install_play::list(&child)
+        }
+        ["zip-reinstall-plan", game, destination, ref choice @ ..] => save_only::inspect_pair(
+            Path::new(game),
+            Path::new(destination),
+            save_choice(choice)?,
+        ),
+        ["zip-reinstall", game, destination, confirmation, ref choice @ ..] => {
+            let child = save_only::reinstall_pair(
+                Path::new(game),
+                Path::new(destination),
+                confirmation,
+                save_choice(choice)?,
+            )?;
             println!("installation {}", child.display());
             install_play::list(&child)
         }
@@ -71,7 +102,9 @@ fn run() -> flow::Result<()> {
                   backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR | \
                   copy-backup STATE_DIR BACKUP_ID | zip-install ZIP SHA256 PARENT | \
                   zip-candidates CHILD | zip-select CHILD PROGRAM | zip-play CHILD | \
-                  archive-inspect ARCHIVE | archive-reinstall ARCHIVE SHA256 NEW_CHILD"
+                  archive-inspect ARCHIVE | archive-reinstall ARCHIVE SHA256 NEW_CHILD | \
+                  zip-reinstall-plan GAME NEW_CHILD CHOICE | \
+                  zip-reinstall GAME NEW_CHILD CONFIRMATION CHOICE (see README)"
             .into()),
     }
 }

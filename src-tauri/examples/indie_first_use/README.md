@@ -134,3 +134,46 @@ failure. Listing and selection use the same fresh installation receipt as
 `zip-install`; the experimental Play command still always refuses execution.
 The ordinary ZIP commands reserve `manifest.json` with an explicit `game/` or
 `save/` root for the archive reader.
+
+## Original game ZIP with an optional save-only package
+
+Use this separate experiment when the original game ZIP and a version-1 GMM
+save-only ZIP are available. Every plan requires an explicit choice:
+
+- `--save ARCHIVE RELATIVE` means the caller identifies the save package as
+  appropriate for this game and names a directory relative to the new
+  installation's `content`. Use plain safe slash-separated components.
+- `--history ARCHIVE OLD_CHILD` checks a previous completed import's private
+  installation receipt, ownership, and private copies of both ZIPs. Both
+  selected archives must match the exact recorded digests and copied bytes.
+  It proposes that receipt's recorded in-game destination without reading
+  or copying the previous live save. A plain installation, full archive,
+  skipped import, interrupted stage or mismatched history cannot supply it.
+- `--without-save` installs the original game ZIP alone. Any save files
+  already supplied by the original ZIP remain exactly as supplied.
+
+Run `zip-reinstall-plan GAME NEW_CHILD CHOICE` first. It lists the game digest,
+save digest and selected destination (or explicit skip), the resulting relative
+inventory and the confirmation SHA-256. `NEW_CHILD` follows the same exact
+absent NTFS `zip-install-<ULID>` naming contract as full archive reinstall.
+Confirm the displayed plan with
+`zip-reinstall GAME NEW_CHILD CONFIRMATION CHOICE`, repeating the same choice.
+The command rebuilds the plan and compares the confirmation before staging.
+A changed input, target, relative destination or history requires a fresh
+plan. A filename or the contents of a save cannot identify its game.
+
+This route preserves the literal relative game ZIP inventory, including an
+outer directory, empty directories, and normally filtered files. The proposed
+save directory must be entirely absent from that inventory, including case
+aliases and implicit directories. Existing exact ancestor directories are
+allowed, but files and conflicting spellings are refused. The caller can
+explicitly choose the without-save plan after a conflict.
+
+Game and vetted save entries are staged in the same private installation,
+checked by exact inventory and byte readback, then published by the existing
+identity-checked no-replace rename. Private copies of the selected ZIPs and
+the receipt preserve their provenance. Installed save files are excluded from
+EXE selection; the experimental Play command still refuses execution.
+A failed or interrupted attempt retains its stage for inspection. The source
+ZIPs and previous installations remain untouched. External restoration,
+collision replacement, and persistent choice defaults are deferred.

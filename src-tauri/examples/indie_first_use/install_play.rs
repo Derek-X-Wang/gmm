@@ -9,6 +9,10 @@ use crate::reinstall_archive::{self, ExternalDestination, Payload, SaveNeed, Ver
 
 const INSTALL_RECEIPT: &str = "zip-install-v1.json";
 const SELECTION: &str = "zip-selection-v1.json";
+const SAVE_ARCHIVE: &str = "save-archive.zip";
+
+#[path = "save_only.rs"]
+pub mod save_only;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Candidate {
@@ -32,6 +36,8 @@ struct Installation {
     preselected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gmm_archive_v1: Option<ArchiveSave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_import: Option<SaveImport>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +45,18 @@ struct Installation {
 enum ArchiveSave {
     NoSave,
     IncludedInGame(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SaveImport {
+    Skipped,
+    Imported {
+        source_path: String,
+        source: FileIdentity,
+        archive_sha256: String,
+        destination: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +146,7 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
             content,
             pin,
             tree,
+            save: None,
         },
         None,
     )
@@ -201,6 +220,7 @@ pub fn reinstall(zip: &Path, expected_sha256: &str, destination: &Path) -> Resul
             content,
             pin,
             tree,
+            save: None,
         },
         Some(save),
     )
@@ -222,16 +242,27 @@ fn write_archive_file(dir: &AnchoredDir, name: &str, bytes: &[u8]) -> Result<(Fi
 /// The reader already verified every entry, including explicit parents.
 /// Strip exactly the game root and create every entry once, using those bytes.
 fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Result<Tree> {
+    let entries = verified
+        .payload()
+        .iter()
+        .filter(|(path, payload)| !(path.as_str() == "game" && **payload == Payload::Directory))
+        .map(|(path, payload)| {
+            Ok((
+                path.strip_prefix("game/")
+                    .ok_or("unexpected non-game payload")?
+                    .to_owned(),
+                payload,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    stage_payload(content, entries)
+}
+
+fn stage_payload(content: &AnchoredDir, entries: BTreeMap<String, &Payload>) -> Result<Tree> {
     let mut directories = BTreeMap::new();
     let mut files = Vec::new();
     let mut pins = Vec::new();
-    for (path, payload) in verified.payload() {
-        if path == "game" && *payload == Payload::Directory {
-            continue;
-        }
-        let relative = path
-            .strip_prefix("game/")
-            .ok_or("unexpected non-game payload")?;
+    for (relative, payload) in entries {
         let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
         let parent = if parent.is_empty() {
             content
@@ -243,13 +274,13 @@ fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Resu
         match payload {
             Payload::Directory => {
                 let dir = private::create(parent, name)?;
-                directories.insert(relative.to_owned(), dir);
+                directories.insert(relative, dir);
             }
             Payload::File(bytes) => {
                 let (pin, file) = write_archive_file(parent, name, bytes)?;
                 pins.push(pin);
                 files.push(GameFile {
-                    path: relative.to_owned(),
+                    path: relative,
                     file,
                 });
             }
@@ -267,6 +298,16 @@ struct StagedInstall {
     content: AnchoredDir,
     pin: File,
     tree: Tree,
+    save: Option<StagedSave>,
+}
+
+enum StagedSave {
+    Skipped,
+    Imported {
+        source: Box<Source>,
+        pin: File,
+        destination: String,
+    },
 }
 
 fn publish(
@@ -282,8 +323,31 @@ fn publish(
         content,
         pin,
         tree,
+        save,
     } = staged;
-    let candidates = candidates(&content, &tree)?;
+    let (save_import, mut save_source, save_pin) = match save {
+        None => (None, None, None),
+        Some(StagedSave::Skipped) => (Some(SaveImport::Skipped), None, None),
+        Some(StagedSave::Imported {
+            source,
+            pin,
+            destination,
+        }) => (
+            Some(SaveImport::Imported {
+                source_path: source.path.clone(),
+                source: source.identity,
+                archive_sha256: sha256_hex(&source.bytes),
+                destination,
+            }),
+            Some(source),
+            Some(pin),
+        ),
+    };
+    let mut candidates = candidates(&content, &tree)?;
+    if let Some(SaveImport::Imported { destination, .. }) = &save_import {
+        let prefix = format!("{destination}/");
+        candidates.retain(|candidate| !candidate.path.starts_with(&prefix));
+    }
     let preselected = match candidates.as_slice() {
         [sole] => Some(sole.path.clone()),
         _ => None,
@@ -301,15 +365,18 @@ fn publish(
         candidates,
         preselected,
         gmm_archive_v1,
+        save_import,
     };
     source.check_unchanged()?;
+    if let Some(save_source) = &mut save_source {
+        save_source.check_unchanged()?;
+    }
     let bytes = serde_json::to_vec(&installation)?;
     let receipt = private::write_file(&stage, INSTALL_RECEIPT, &bytes)?;
-    let expected_tree = installation
-        .gmm_archive_v1
-        .as_ref()
-        .map(|_| (tree.directories.clone(), tree.files.clone()));
-    drop((tree, pin, content, stage));
+    let expected_tree = (installation.gmm_archive_v1.is_some()
+        || installation.save_import.is_some())
+    .then(|| (tree.directories.clone(), tree.files.clone()));
+    drop((tree, pin, save_pin, content, stage));
 
     if std::env::var_os(INTERRUPT).is_some() {
         eprintln!("test switch: ending before installation is published");
@@ -351,6 +418,13 @@ fn publish(
         let (_, archive_bytes) = read_open_regular(&archive_copy)?;
         if archive_bytes != source.bytes {
             return Err("published archive copy differs from verified source".into());
+        }
+        if let Some(save_source) = &save_source {
+            let save_copy = private::open_file(&opened.root.dir, SAVE_ARCHIVE)?;
+            let (_, save_bytes) = read_open_regular(&save_copy)?;
+            if save_bytes != save_source.bytes {
+                return Err("published save archive differs from verified source".into());
+            }
         }
         let content = private::open_directory(&opened.root.dir, CONTENT)?;
         let tree = Tree::hold(&content)?;
@@ -523,6 +597,18 @@ pub fn list(path: &Path) -> Result<()> {
         println!("source format GMM archive v1");
         println!("archive sha256 {}", install.record.archive_sha256);
         print_save(save);
+    }
+    match &install.record.save_import {
+        Some(SaveImport::Skipped) => println!("installed without importing a save"),
+        Some(SaveImport::Imported {
+            archive_sha256,
+            destination,
+            ..
+        }) => {
+            println!("save archive sha256 {archive_sha256}");
+            println!("imported save content/{destination}");
+        }
+        None => {}
     }
     println!("parent {}", install.record.parent_path);
     println!(
