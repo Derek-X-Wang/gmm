@@ -7,6 +7,10 @@ use crate::uninstall_archive::{self, Layout, Mode, Phase, SaveSelection};
 use crate::uninstall_guard::{Current, Operation, Save, Session};
 use std::fs::File;
 
+#[path = "reinstall_suggestion.rs"]
+#[allow(dead_code)] // Reusable read-only experiment; no command consumes it yet.
+pub mod reinstall_suggestion;
+
 // Version 1 prepare records are historical only. Version 2 is incomplete
 // unless its exact fingerprint is bound by the create-only completion at
 // complete-<operation>.json. A staged completion is never an observation.

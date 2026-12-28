@@ -72,6 +72,10 @@ struct ChosenSave {
 }
 
 impl ChosenSave {
+    fn payload_at_destination(&self) -> (&str, &VerifiedArchive) {
+        (&self.destination, &self.verified)
+    }
+
     fn open(game: &Source, choice: SaveChoice<'_>) -> Result<Option<Self>> {
         let (source, destination, history) = match choice {
             SaveChoice::WithoutSave => return Ok(None),
@@ -113,7 +117,7 @@ impl ChosenSave {
 /// Preserve the original game's literal relative paths, including its outer
 /// directory and normally filtered files. Every accepted file is read from
 /// the checked held ZIP, bounded and CRC-checked before any staging.
-fn game_payload(source: &Source) -> Result<BTreeMap<String, Payload>> {
+pub(super) fn game_payload(source: &Source) -> Result<BTreeMap<String, Payload>> {
     check_plain_zip(&source.bytes)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&source.bytes))?;
     let mut entries = BTreeMap::new();
@@ -153,16 +157,15 @@ fn game_payload(source: &Source) -> Result<BTreeMap<String, Payload>> {
     Ok(entries)
 }
 
-fn combined_payload<'a>(
+pub(super) fn combined_payload<'a>(
     game: &'a BTreeMap<String, Payload>,
-    save: Option<&'a ChosenSave>,
+    save: Option<(&str, &'a VerifiedArchive)>,
 ) -> Result<BTreeMap<String, &'a Payload>> {
     let mut entries: BTreeMap<_, _> = game
         .iter()
         .map(|(path, payload)| (path.clone(), payload))
         .collect();
-    if let Some(save) = save {
-        let destination = &save.destination;
+    if let Some((destination, save)) = save {
         let lower = destination.to_ascii_lowercase();
         let prefix = format!("{lower}/");
         if game.keys().any(|path| {
@@ -181,9 +184,9 @@ fn combined_payload<'a>(
                 entries.insert(parent.to_owned(), &Payload::Directory);
             }
         }
-        for (path, payload) in save.verified.payload() {
+        for (path, payload) in save.payload() {
             let path = if path == "save" {
-                destination.clone()
+                destination.to_owned()
             } else {
                 format!(
                     "{destination}/{}",
@@ -229,7 +232,10 @@ impl Plan {
         let game = Source::open(game_path)?;
         let payload = game_payload(&game)?;
         let save = ChosenSave::open(&game, choice)?;
-        combined_payload(&payload, save.as_ref())?;
+        combined_payload(
+            &payload,
+            save.as_ref().map(ChosenSave::payload_at_destination),
+        )?;
         let (parent, final_name) = split(destination)?;
         installation_name(final_name)?;
         let parent = Held::open(parent)?;
@@ -299,7 +305,10 @@ impl Plan {
         } else {
             println!("install without importing a save");
         }
-        for (path, payload) in combined_payload(&self.payload, self.save.as_ref())? {
+        for (path, payload) in combined_payload(
+            &self.payload,
+            self.save.as_ref().map(ChosenSave::payload_at_destination),
+        )? {
             let kind = match payload {
                 Payload::Directory => "directory",
                 Payload::File(_) => "file",
@@ -320,7 +329,10 @@ impl Plan {
         let (pin, _) = write_archive_file(&stage, ARCHIVE, &self.game.bytes)?;
         let tree = stage_payload(
             &content,
-            combined_payload(&self.payload, self.save.as_ref())?,
+            combined_payload(
+                &self.payload,
+                self.save.as_ref().map(ChosenSave::payload_at_destination),
+            )?,
         )?;
         // Retain the verified history handles until the publication returns.
         let (save, _history) = match self.save {

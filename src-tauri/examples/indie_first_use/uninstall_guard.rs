@@ -73,21 +73,21 @@ pub enum Observation {
     SavesOnlyArchive(SaveScope),
 }
 
-fn online(file: &File) -> Result<()> {
+pub(crate) fn online(file: &File) -> Result<()> {
     if handle_info(file)?.dwFileAttributes & FILE_ATTRIBUTE_OFFLINE != 0 {
         return Err("offline object".into());
     }
     Ok(())
 }
 
-fn open_dir(parent: &AnchoredDir, name: &str) -> Result<AnchoredDir> {
+pub(crate) fn open_dir(parent: &AnchoredDir, name: &str) -> Result<AnchoredDir> {
     archive::check_component(name)?;
     let dir = private::open_directory(parent, name)?;
     online(&dir.handle)?;
     Ok(dir)
 }
 
-fn open_file(parent: &AnchoredDir, name: &str) -> Result<File> {
+pub(crate) fn open_file(parent: &AnchoredDir, name: &str) -> Result<File> {
     archive::check_component(name)?;
     let file = private::open_file(parent, name)?;
     online(&file)?;
@@ -187,6 +187,27 @@ impl Snapshot {
         }
         self.collect(dir, path, true)
     }
+}
+
+/// A historical external selection is still present only when its exact
+/// directory identity and current payload can be independently read back.
+#[allow(dead_code)] // Only the isolated reinstall suggestion consumes this.
+pub(crate) fn external_save_matches(
+    root: &AnchoredDir,
+    path: &str,
+    identity: FileIdentity,
+    payload: &BTreeMap<String, Payload>,
+) -> Result<bool> {
+    let mut current = Snapshot::default();
+    current.selected_external(root, path, identity)?;
+    Ok(current.nodes.len() == payload.len()
+        && payload
+            .values()
+            .any(|node| matches!(node, Payload::File(_)))
+        && current.nodes.iter().all(|(name, node)| {
+            name.strip_prefix(path)
+                .is_some_and(|suffix| payload.get(&format!("save{suffix}")) == Some(&node.payload))
+        }))
 }
 
 struct Live {
