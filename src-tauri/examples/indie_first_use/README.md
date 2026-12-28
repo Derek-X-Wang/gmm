@@ -92,3 +92,45 @@ loss, and files that a virus scanner blocks for more than two seconds.
 
 `GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH` ends the process between staging
 and publishing. It exists for the test.
+
+## Separate local ZIP installation and Play candidate
+
+The new source experiment has its own installation and selection receipts.
+Use `inspect ZIP` to obtain the digest, then `zip-install ZIP SHA256 PARENT`
+with an existing, explicitly chosen local NTFS parent. It returns the full
+path of a new private `zip-install-…` child. The installed game files are in
+that child's `content` directory. The original ZIP stays where it was. An
+interrupted installation leaves a private stage that cannot be used for Play.
+
+`zip-candidates CHILD` displays the exact installed `.exe` paths relative to
+`content`. One candidate is preselected; with several, `zip-select CHILD
+EXACT_PATH` records the deliberate choice once. With none, Play refuses.
+`zip-play CHILD` is a separate action that checks only the selected EXE, its
+ancestor directories and installation ownership. It always refuses actual
+execution in this experimental command build. Only the integration test can
+exercise the known inert generated fixture using an owned process handle.
+There is no save, backup or full-installed-tree prerequisite for this action.
+A later fresh install gets a fresh child and selection. Changing an already
+recorded selection is deferred.
+
+## Full GMM archive experiment
+
+`archive-inspect ARCHIVE` verifies the version-1 package and prints its digest,
+relative entries, and declared save mode. Confirm that digest explicitly with
+`archive-reinstall ARCHIVE SHA256 NEW_CHILD`, where `NEW_CHILD` is an absent
+full path below an existing local NTFS directory, named `zip-install-<ULID>`
+with a fresh canonical ULID. The digest is checked against the held input bytes.
+Only a full game archive with an in-game save or an explicit no-save declaration
+is supported. Separate saves and save-only archives are refused before staging.
+
+The full package uses its verified inventory directly. Every entry under `game/`
+is created under `content/`, including empty directories and files and names
+that the ordinary ZIP importer would filter. A private copy of the package and
+a receipt naming the package's source identity, digest and declared save mode
+accompany the new installation. Old installations and the original archive are
+preserved. An occupied destination is refused. If readback fails after
+publication, the new child remains for inspection and the command reports
+failure. Listing and selection use the same fresh installation receipt as
+`zip-install`; the experimental Play command still always refuses execution.
+The ordinary ZIP commands reserve `manifest.json` with an explicit `game/` or
+`save/` root for the archive reader.
