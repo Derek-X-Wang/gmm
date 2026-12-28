@@ -193,7 +193,7 @@ fn both_modes_record_only_exact_current_capture() {
                 SaveSelection::Selected("external")
             }
             "none" => {
-                current.save = Save::NoSave;
+                current.save = Save::ConfirmedNone;
                 SaveSelection::NoSave
             }
             _ => unreachable!(),
@@ -276,7 +276,7 @@ fn unconfirmed_or_unverified_context_and_occupied_output_refuse_without_recordin
     }
     cases.push((
         Current {
-            save: Save::NoSave,
+            save: Save::ConfirmedNone,
             ..original.clone()
         },
         Some(Mode::SaveOnly),
@@ -432,6 +432,7 @@ fn missing_stage_wrong_capture_and_postpublication_replacement_never_record() {
     fixture.assert_refused(operation, || Ok(fixture.current.clone()));
 
     for (mode, selection) in [
+        (Mode::GameAndSave, SaveSelection::Unknown),
         (Mode::SaveOnly, SaveSelection::Selected("game/saves")),
         (Mode::GameAndSave, SaveSelection::Selected("external")),
     ] {

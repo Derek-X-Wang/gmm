@@ -25,7 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Save {
     Unknown,
-    NoSave,
+    ConfirmedNone,
     Inside {
         path: String,
         identity: FileIdentity,
@@ -213,7 +213,7 @@ fn live(root: &AnchoredDir, current: &Current) -> Result<Live> {
     snapshot.collect(game, "game")?;
     match &current.save {
         Save::Unknown => return Err("save selection is unknown".into()),
-        Save::NoSave => {}
+        Save::ConfirmedNone => {}
         Save::Inside { path, identity } => {
             if !path.starts_with("game/")
                 || !snapshot.nodes.get(path).is_some_and(|node| {
@@ -265,7 +265,7 @@ impl<'a> Operation<'a> {
         name: &str,
     ) -> Result<Self> {
         let mode = mode.ok_or("archive mode is unconfirmed")?;
-        if mode == Mode::SaveOnly && current.save == Save::NoSave {
+        if mode == Mode::SaveOnly && current.save == Save::ConfirmedNone {
             return Err("save-only requires a confirmed selected save".into());
         }
         archive::check_component(name)?;
@@ -317,7 +317,7 @@ impl<'a> Operation<'a> {
         // The adapter passes the actual selection supplied to this invocation
         // of the writer. Equal save bytes alone cannot establish its origin.
         let same_selection = match (&self.current.save, save) {
-            (Save::NoSave, SaveSelection::NoSave) => true,
+            (Save::ConfirmedNone, SaveSelection::NoSave) => true,
             (
                 Save::Inside { path, .. } | Save::Outside { path, .. },
                 SaveSelection::Selected(actual),
@@ -358,7 +358,7 @@ impl<'a> Operation<'a> {
         let verified = reinstall_archive::read(bytes)?;
         let needs = verified.destination_needs(None, ExternalDestination::Unchosen)?;
         let expected_save = match (&self.mode, &self.current.save) {
-            (Mode::GameAndSave, Save::NoSave) => SaveNeed::NoSave,
+            (Mode::GameAndSave, Save::ConfirmedNone) => SaveNeed::NoSave,
             (Mode::GameAndSave, Save::Inside { path, .. }) => SaveNeed::IncludedInGame(
                 path.strip_prefix("game/")
                     .ok_or("invalid save scope")?
@@ -451,7 +451,7 @@ impl<'a> Operation<'a> {
             return Err("archive or current authority changed before recording".into());
         }
         let scope = match self.current.save {
-            Save::NoSave => SaveScope::ConfirmedNone,
+            Save::ConfirmedNone => SaveScope::ConfirmedNone,
             Save::Inside { .. } => SaveScope::InsideGame,
             Save::Outside { .. } => SaveScope::OutsideGamePreserved,
             Save::Unknown => return Err("save selection is unknown".into()),
