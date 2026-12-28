@@ -882,8 +882,19 @@ fn full_gmm_archive_reinstall_preserves_inventory_and_requires_confirmation() {
     drop(owned);
     let owned = root.join("owned");
     let game = owned.join("game");
-    let archive = owned.join("archives/inside.zip");
-    let no_save = owned.join("archives/no-save.zip");
+    let archives = owned.join("archives");
+    let archive = archives.join("inside.zip");
+    let no_save = archives.join("no-save.zip");
+    // Commands require the native spelling of the held NTFS entry. Keep the
+    // previously supplied forward-slash spelling as a negative fixture.
+    let alias = owned.join("archives/inside.zip");
+    assert_eq!(archive.as_os_str(), exact(&archive).as_os_str());
+    assert_eq!(no_save.as_os_str(), exact(&no_save).as_os_str());
+    assert_ne!(alias.as_os_str(), archive.as_os_str());
+    assert_eq!(
+        regular_identity(&fs::File::open(&alias).unwrap()).unwrap(),
+        regular_identity(&fs::File::open(&archive).unwrap()).unwrap()
+    );
     let parent = root.join("installations");
     fs::create_dir(&parent).unwrap();
     let original_zip = root.join("original.zip");
@@ -922,6 +933,8 @@ fn full_gmm_archive_reinstall_preserves_inventory_and_requires_confirmation() {
     let original_identity = regular_identity(&fs::File::open(&original_zip).unwrap()).unwrap();
     let before = snapshot(&parent);
     let destination = parent.join(format!("zip-install-{}", ulid::Ulid::new()));
+    assert!(refused("archive-inspect", &[&alias], &[])
+        .contains("expected the full path of one file or directory"));
     let inspect = accepted("archive-inspect", &[&archive], &[]);
     let digest = inspect[0].strip_prefix("sha256 ").unwrap();
     assert_eq!(digest, sha256_hex(&fs::read(&archive).unwrap()));
@@ -947,6 +960,8 @@ fn full_gmm_archive_reinstall_preserves_inventory_and_requires_confirmation() {
         output.stderr.join("\n")
     };
     assert!(refused("archive-reinstall", &[&archive, &destination], &[]).contains("usage"));
+    assert!(refused_install(&alias, digest, &destination)
+        .contains("expected the full path of one file or directory"));
     assert!(refused_install(&archive, "", &destination).contains("differs from selected"));
     assert!(refused_install(&no_save, digest, &destination).contains("differs from selected"));
     let changed = root.join("changed.zip");
