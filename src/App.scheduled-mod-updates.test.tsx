@@ -336,12 +336,11 @@ it("a pre-write read that fails after the event does not hide the post-write row
   updates.gimi = [row("outfit", "Outfit", "2"), row("hair", "Hair", "1")];
   backgroundCheckFinished("gimi");
   for (const read of stale) {
-    read.reject(new Error("database busy"));
-    await settle();
+    await act(async () => { read.reject(new Error("database busy")); });
   }
   await releaseHeld("oldest first");
 
-  expect(screen.getByRole("button", { name: "Update → 2" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Update → 2" })).toBeVisible();
   expect(screen.queryByText(/database busy/)).toBeNull();
 });
 
