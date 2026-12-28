@@ -1,10 +1,12 @@
 //! Isolated Windows experiment for the first use of a ZIP game. See README.md.
 
 #[cfg(windows)]
+#[path = "../../src/zip_game_install/archive.rs"]
 mod archive;
 #[cfg(windows)]
 mod flow;
 #[cfg(windows)]
+#[path = "../../src/zip_game_install/private.rs"]
 mod private;
 #[cfg(windows)]
 #[allow(dead_code)] // The save-only reader is covered by its own tests.
@@ -15,7 +17,7 @@ mod uninstall_archive;
 #[cfg(windows)]
 mod uninstall_guard;
 #[cfg(windows)]
-#[path = "../../tests/support/windows_files.rs"]
+#[path = "../../src/zip_game_install/windows_files.rs"]
 mod windows_files;
 #[cfg(windows)]
 #[path = "../../tests/support/windows_process.rs"]

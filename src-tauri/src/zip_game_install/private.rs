@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::windows_files::{
+use super::windows_files::{
     create_dir, directory_identity, ntstatus_to_io, read_open_regular, regular_identity,
     require_simple_name, AnchoredDir, Fingerprint, ALL_SHARE, FILE_NON_DIRECTORY_FILE,
     FILE_READ_DATA,
@@ -343,6 +343,7 @@ pub(crate) mod fixtures {
 
     // Supply only the owner at creation so NTFS inherits the old DACL. This
     // also works when the test worker's default owner is an administrator group.
+    #[allow(dead_code)] // The standalone experiment exercises this fixture.
     pub fn inherited_dir(parent: &AnchoredDir, name: &str) -> AnchoredDir {
         let security = descriptor(&format!("O:{}", current_user().unwrap())).unwrap();
         let dir = create_dir(parent, name, security.0).unwrap();
@@ -351,6 +352,7 @@ pub(crate) mod fixtures {
         dir
     }
 
+    #[allow(dead_code)] // The standalone experiment exercises this fixture.
     pub fn file(parent: &AnchoredDir, name: &str, bytes: &[u8], restricted: bool) -> Fingerprint {
         let user = current_user().unwrap();
         let sddl = if restricted {
@@ -384,6 +386,7 @@ pub(crate) mod fixtures {
         read_open_regular(&file).unwrap().0
     }
 
+    #[allow(dead_code)] // The standalone experiment exercises this fixture.
     pub fn file_policy(parent: &AnchoredDir, name: &str) -> String {
         let file = parent
             .nt_open_relative(name, READ_FILE, FILE_SHARE_READ, OPEN_FILE)

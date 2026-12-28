@@ -36,7 +36,7 @@ $tool = "target\debug\examples\indie_first_use.exe"
   delete them. A file that a program has open for writing is refused.
 - **One spelling.** Links, junctions, hard links, short names, other letter
   case, streams, relative paths and network paths are refused.
-- **The ZIP must be unambiguous.** `archive.rs` refuses traversal, links,
+- **The ZIP must be unambiguous.** `src/zip_game_install/archive.rs` refuses traversal, links,
   duplicate names, device names, non-ASCII names, comments, encryption, ZIP64,
   hidden data and headers that disagree. Some valid ZIPs are refused too.
   GMM's own planner and extractor then run on a private copy, and the result

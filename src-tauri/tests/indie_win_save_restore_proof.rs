@@ -40,7 +40,7 @@
 
 #[path = "indie_win_save_restore_proof/launch.rs"]
 mod launch;
-#[path = "support/windows_files.rs"]
+#[path = "../src/zip_game_install/windows_files.rs"]
 mod windows_files;
 #[path = "support/windows_process.rs"]
 mod windows_process;

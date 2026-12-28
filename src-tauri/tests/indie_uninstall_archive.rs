@@ -1,16 +1,16 @@
 //! The archive experiment is intentionally reachable only from synthetic tests.
 #![cfg(windows)]
 
-#[path = "../examples/indie_first_use/archive.rs"]
+#[path = "../src/zip_game_install/archive.rs"]
 mod archive;
-#[path = "../examples/indie_first_use/private.rs"]
+#[path = "../src/zip_game_install/private.rs"]
 #[allow(dead_code)]
 mod private;
 #[path = "../examples/indie_first_use/reinstall_archive.rs"]
 mod reinstall_archive;
 #[path = "../examples/indie_first_use/uninstall_archive.rs"]
 mod uninstall_archive;
-#[path = "support/windows_files.rs"]
+#[path = "../src/zip_game_install/windows_files.rs"]
 mod windows_files;
 
 use std::collections::BTreeMap;

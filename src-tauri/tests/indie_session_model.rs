@@ -4,7 +4,7 @@
 mod session_model;
 
 #[cfg(windows)]
-#[path = "../examples/indie_first_use/archive.rs"]
+#[path = "../src/zip_game_install/archive.rs"]
 #[allow(dead_code)]
 mod archive;
 #[cfg(windows)]
@@ -15,7 +15,7 @@ mod flow;
 #[path = "indie_session_model/native.rs"]
 mod native;
 #[cfg(windows)]
-#[path = "../examples/indie_first_use/private.rs"]
+#[path = "../src/zip_game_install/private.rs"]
 #[allow(dead_code)]
 mod private;
 #[cfg(windows)]
@@ -31,7 +31,7 @@ mod uninstall_archive;
 #[allow(dead_code)]
 mod uninstall_guard;
 #[cfg(windows)]
-#[path = "support/windows_files.rs"]
+#[path = "../src/zip_game_install/windows_files.rs"]
 mod windows_files;
 #[cfg(windows)]
 #[path = "support/windows_process.rs"]
