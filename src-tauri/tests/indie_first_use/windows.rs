@@ -1639,7 +1639,12 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
         ),
     ] {
         generated_command(&child, mode, name, &choice, &gate, |phase, _| {
-            if phase == Checkpoint::BeforePersist || phase == Checkpoint::BeforeReadback {
+            if matches!(
+                phase,
+                Checkpoint::BeforePersist
+                    | Checkpoint::BeforeReadback
+                    | Checkpoint::BeforeFinalRecheck
+            ) {
                 // The guard has reopened and holds the final exact archive across
                 // durable receipt write AND readback. A competing write cannot open.
                 assert!(OpenOptions::new()
@@ -1673,6 +1678,13 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
             .collect();
         assert_eq!(records.len(), 1);
         let record = &records[0];
+        assert_eq!(record["version"], 2);
+        assert_eq!(record["completed"], false);
+        assert_eq!(record["idle_generation"], 1);
+        assert_eq!(
+            record["output"],
+            serde_json::to_value(dir.identity).unwrap()
+        );
         assert_eq!(record["archive"], serde_json::to_value(actual).unwrap());
         assert_eq!(
             record["installation"],
@@ -1680,11 +1692,55 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
         );
         assert_eq!(record["mode"], mode.replace('-', "_"));
         assert_eq!(record["original"]["sha256"], hash);
-        assert!(ulid::Ulid::from_string(record["operation"].as_str().unwrap()).is_ok());
+        let operation = record["operation"].as_str().unwrap();
+        assert!(ulid::Ulid::from_string(operation).is_ok());
+        let pending = private::open_file(&dir, &format!("prepare-{operation}.json")).unwrap();
+        let (pending_fingerprint, pending_bytes) = read_open_regular(&pending).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&pending_bytes).unwrap(),
+            *record
+        );
+        let completion: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.join(format!("complete-{operation}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            completion,
+            serde_json::json!({
+                "version": 2,
+                "completed": true,
+                "operation": operation,
+                "pending": pending_fingerprint,
+            })
+        );
+        assert!(!output
+            .join(format!("stage-complete-{operation}.json"))
+            .exists());
         match name {
             "full.zip" => assert_eq!(record["save"]["inside"]["path"], "game/saves"),
             "only.zip" => assert_eq!(record["save"]["outside"]["path"], "external"),
             _ => assert_eq!(record["save"], "confirmed_none"),
+        }
+        if name == "full.zip" {
+            // An old-format receipt with real captured evidence has no
+            // completion. Preserve it as history across subsequent prepares.
+            let legacy_operation = ulid::Ulid::new().to_string();
+            let mut legacy = record.clone();
+            legacy["operation"] = serde_json::json!(legacy_operation);
+            legacy["version"] = serde_json::json!(1);
+            let fields = legacy.as_object_mut().unwrap();
+            fields.remove("completed");
+            fields.remove("idle_generation");
+            fields.remove("output");
+            private::write_file(
+                &dir,
+                &format!("prepare-{legacy_operation}.json"),
+                &serde_json::to_vec(&legacy).unwrap(),
+            )
+            .unwrap();
+            assert!(!output
+                .join(format!("complete-{legacy_operation}.json"))
+                .exists());
         }
         evidence(&format!(
             "prepared generated archive {name}: sha256={} payload={}",
@@ -1696,6 +1752,7 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
                 .join("")
         ));
     }
+    assert_eq!(count(&output, "complete-"), 3);
     let prior = snapshot(&output);
     assert!(prepare("game-and-save", "full.zip", &["--no-save"]).is_err());
     assert_eq!(snapshot(&output), prior);
@@ -1718,7 +1775,8 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
     .unwrap_err();
     assert!(error.to_string().contains("incomplete"));
     assert!(output.join("changed.zip").is_file());
-    assert_eq!(count(&output, "prepare-"), 3);
+    assert_eq!(count(&output, "prepare-"), 4);
+    assert_eq!(count(&output, "complete-"), 3);
 
     // A real create-only receipt collision, then an actual readback mismatch.
     let mut collision = None;
@@ -1765,6 +1823,77 @@ fn prepare_archive_uses_the_ordinary_install_receipt_and_held_generated_session(
         fs::read(corrupt.unwrap()).unwrap(),
         b"changed generated receipt"
     );
+    assert_eq!(count(&output, "complete-"), 3);
+
+    // The pending record and synced completion stage exist before the final
+    // authority check. Neither an interrupted callback nor a changed idle
+    // generation may publish the stage. A collision must retain its bytes.
+    for (mode, choice) in [
+        ("game-and-save", ["--save", "content/saves"]),
+        ("save-only", ["--save", "external"]),
+    ] {
+        for failure in ["final-recheck", "interrupted", "completion-collision"] {
+            let archive_name = format!("{mode}-{failure}.zip");
+            let mut record_names = None;
+            let error = generated_command(
+                &child,
+                mode,
+                &archive_name,
+                &choice,
+                &gate,
+                |phase, name| {
+                    if phase == Checkpoint::BeforeFinalRecheck {
+                        let operation = name
+                            .strip_prefix("complete-")
+                            .unwrap()
+                            .strip_suffix(".json")
+                            .unwrap();
+                        let pending_name = format!("prepare-{operation}.json");
+                        let stage_name = format!("stage-complete-{operation}.json");
+                        let pending: serde_json::Value =
+                            serde_json::from_slice(&fs::read(output.join(&pending_name))?)?;
+                        assert_eq!(pending["completed"], false);
+                        assert_eq!(pending["archive_name"], archive_name);
+                        assert!(output.join(&stage_name).is_file());
+                        assert!(OpenOptions::new()
+                            .write(true)
+                            .open(output.join(&pending_name))
+                            .is_err());
+                        assert!(OpenOptions::new()
+                            .write(true)
+                            .open(output.join(&stage_name))
+                            .is_err());
+                        record_names = Some((pending_name, stage_name, name.to_owned()));
+                        match failure {
+                            "final-recheck" => gate.set(Session::Pending),
+                            "interrupted" => return Err("interrupted before completion".into()),
+                            "completion-collision" => {
+                                let dir = private::open_directory(&owned, "archives")?;
+                                private::write_file(&dir, name, b"prior completion-name occupant")?;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("incomplete"));
+            let (pending, stage, completion) = record_names.unwrap();
+            assert!(output.join(pending).is_file());
+            assert!(output.join(stage).is_file());
+            if failure == "completion-collision" {
+                assert_eq!(
+                    fs::read(output.join(completion)).unwrap(),
+                    b"prior completion-name occupant"
+                );
+            } else {
+                assert!(!output.join(completion).exists());
+            }
+            assert!(reinstall_archive::read(&fs::read(output.join(archive_name)).unwrap()).is_ok());
+            gate.set(Session::Idle(2));
+        }
+    }
     for name in ["changed.zip", "persist-fail.zip", "readback-fail.zip"] {
         assert!(reinstall_archive::read(&fs::read(output.join(name)).unwrap()).is_ok());
     }

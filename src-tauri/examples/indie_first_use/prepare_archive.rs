@@ -5,19 +5,82 @@
 use super::*;
 use crate::uninstall_archive::{self, Layout, Mode, Phase, SaveSelection};
 use crate::uninstall_guard::{Current, Operation, Save, Session};
+use std::fs::File;
 
+// Version 1 prepare records are historical only. Version 2 is incomplete
+// unless its exact fingerprint is bound by the create-only completion at
+// complete-<operation>.json. A staged completion is never an observation.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PreparedReceipt {
+#[serde(deny_unknown_fields)]
+struct PendingReceipt {
     version: u32,
+    completed: bool,
     operation: String,
     installation: Fingerprint,
     root: FileIdentity,
     content: FileIdentity,
     original: Fingerprint,
+    idle_generation: u64,
     mode: Mode,
     save: Save,
+    output: FileIdentity,
     archive_name: String,
     archive: Fingerprint,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionReceipt {
+    version: u32,
+    completed: bool,
+    operation: String,
+    pending: Fingerprint,
+}
+
+// This value exists only inside the operation that wrote and read back both
+// records. The pending and staged completion handles deny writes/replacement.
+struct PendingPublication {
+    _pending: File,
+    stage: File,
+    stage_identity: FileIdentity,
+    stage_name: String,
+    completion_name: String,
+}
+
+impl PendingPublication {
+    fn publish(self, output: &AnchoredDir) -> Result<()> {
+        // The anchored, no-overwrite rename is the sole commit point. No
+        // fallible evidence checks follow it. Before it, even a fully synced
+        // stage is only incomplete history. Keep the pending handle pinned.
+        drop(self.stage);
+        output
+            .rename_no_overwrite(
+                &self.stage_name,
+                self.stage_identity,
+                false,
+                &self.completion_name,
+            )
+            .map_err(|error| format!("completion publish failed: {error:?}").into())
+    }
+}
+
+fn readback<T: serde::de::DeserializeOwned + PartialEq>(
+    output: &AnchoredDir,
+    name: &str,
+    written: &Fingerprint,
+    bytes: &[u8],
+    expected: &T,
+) -> Result<File> {
+    let file = private::open_file(output, name)?;
+    let (actual, readback) = read_open_regular(&file)?;
+    if *written != actual
+        || Path::new(&normalized_handle_path(&file)?) != output.path.join(name)
+        || bytes != readback
+        || serde_json::from_slice::<T>(&readback)? != *expected
+    {
+        return Err("private preparation receipt readback differs".into());
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +138,7 @@ pub enum Checkpoint {
     Published,
     BeforePersist,
     BeforeReadback,
+    BeforeFinalRecheck,
 }
 
 /// Ordinary command path. The session gate fails before opening even a
@@ -210,6 +274,9 @@ fn prepare(
     }
     let install = Installed::open(path)?;
     let initial = current(&install, path, scope, fence)?;
+    let Session::Idle(idle_generation) = initial.session else {
+        return Err("prepare refused: session is not idle".into());
+    };
     let output = private::open_directory(&install.root.dir, "archives")?;
     let operation = Ulid::new().to_string();
     let receipt_name = format!("prepare-{operation}.json");
@@ -227,7 +294,6 @@ fn prepare(
     };
     // The receipt's original handle and the output directory stay open, as
     // does the caller's fence, through writer publish and receipt readback.
-    let mut receipt_pin = None;
     let result = (|| -> Result<()> {
         uninstall_archive::write_in(
             &install.root.dir,
@@ -246,15 +312,18 @@ fn prepare(
         guard.record_verified(
             || current(&install, path, scope, fence),
             |_, archive| {
-                let receipt = PreparedReceipt {
-                    version: 1,
-                    operation,
+                let receipt = PendingReceipt {
+                    version: 2,
+                    completed: false,
+                    operation: operation.clone(),
                     installation: install.receipt.clone(),
                     root: initial.owner,
                     content: initial.game,
                     original: initial.original.clone(),
+                    idle_generation,
                     mode,
                     save: initial.save.clone(),
+                    output: output.identity,
                     archive_name: name.to_owned(),
                     archive: archive.clone(),
                 };
@@ -265,21 +334,30 @@ fn prepare(
                 let bytes = serde_json::to_vec(&receipt)?;
                 let written = private::write_file(&output, &receipt_name, &bytes)?;
                 checkpoint(Checkpoint::BeforeReadback, &receipt_name)?;
-                let file = private::open_file(&output, &receipt_name)?;
-                let (actual, readback) = read_open_regular(&file)?;
-                if written != actual
-                    || Path::new(&normalized_handle_path(&file)?) != output.path.join(&receipt_name)
-                    || bytes != readback
-                    || serde_json::from_slice::<PreparedReceipt>(&readback)? != receipt
-                {
-                    return Err("private preparation receipt readback differs".into());
-                }
-                receipt_pin = Some(file);
-                Ok(())
+                let pending = readback(&output, &receipt_name, &written, &bytes, &receipt)?;
+                let completion_name = format!("complete-{operation}.json");
+                let stage_name = format!("stage-complete-{operation}.json");
+                let completion = CompletionReceipt {
+                    version: 2,
+                    completed: true,
+                    operation,
+                    pending: written,
+                };
+                let bytes = serde_json::to_vec(&completion)?;
+                let written = private::write_file(&output, &stage_name, &bytes)?;
+                let stage = readback(&output, &stage_name, &written, &bytes, &completion)?;
+                checkpoint(Checkpoint::BeforeFinalRecheck, &completion_name)?;
+                Ok(PendingPublication {
+                    _pending: pending,
+                    stage,
+                    stage_identity: written.identity,
+                    stage_name,
+                    completion_name,
+                })
             },
+            |pending| pending.publish(&output),
         )?;
         Ok(())
     })();
-    drop(receipt_pin);
     result.map_err(|error| format!("archive preparation incomplete: {error}").into())
 }
