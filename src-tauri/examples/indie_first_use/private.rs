@@ -294,6 +294,53 @@ pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<
 pub(crate) mod fixtures {
     use super::*;
 
+    /// Create a private, non-inherited, zero-share file in a pinned root.
+    #[allow(dead_code)] // Only the native session integration test uses it.
+    pub fn create_exclusive(parent: &AnchoredDir, name: &str) -> io::Result<File> {
+        let user = current_user()?;
+        let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
+        let file = parent
+            .nt_relative(
+                name,
+                READ_FILE | FILE_WRITE_DATA,
+                0,
+                FILE_CREATE,
+                OPEN_FILE,
+                security.0,
+            )
+            .map_err(ntstatus_to_io)?;
+        regular_identity(&file)?;
+        verify_handle(&file, false, false)?;
+        Ok(file)
+    }
+
+    /// Pin a copy of the source-built test executable, whose size need not
+    /// fit the experiment's ordinary data-file limit.
+    #[allow(dead_code)]
+    pub fn pin_executable(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<File> {
+        use std::io::Read as _;
+
+        let mut file = create_exclusive(parent, name)?;
+        let identity = regular_identity(&file)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let pinned = open_file(parent, name)?;
+        let mut readback = Vec::new();
+        (&pinned)
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut readback)?;
+        if readback != bytes || regular_identity(&pinned)? != identity {
+            return Err(io::Error::other("generated executable readback mismatch"));
+        }
+        Ok(pinned)
+    }
+
+    #[allow(dead_code)]
+    pub fn verify_private_file(file: &File) -> io::Result<()> {
+        verify_handle(file, false, false)
+    }
+
     // Supply only the owner at creation so NTFS inherits the old DACL. This
     // also works when the test worker's default owner is an administrator group.
     pub fn inherited_dir(parent: &AnchoredDir, name: &str) -> AnchoredDir {

@@ -3,6 +3,23 @@
 #[path = "../examples/indie_first_use/session_model.rs"]
 mod session_model;
 
+#[cfg(windows)]
+#[path = "indie_session_model/native.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/private.rs"]
+#[allow(dead_code)]
+mod private;
+#[cfg(windows)]
+#[path = "support/windows_files.rs"]
+mod windows_files;
+#[cfg(windows)]
+#[path = "support/windows_process.rs"]
+mod windows_process;
+#[cfg(windows)]
+#[path = "support/windows_spawn.rs"]
+mod windows_spawn;
+
 use session_model::*;
 
 fn identity(n: u64) -> Identity {
