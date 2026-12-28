@@ -239,7 +239,6 @@ fn prepare(
                 if phase == Phase::StageVerified {
                     guard.observe_stage(mode, selected, dir, stage)?;
                 }
-                receipt_pin = Some(file);
                 Ok(())
             },
         )?;
