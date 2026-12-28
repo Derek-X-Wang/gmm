@@ -20,7 +20,7 @@ mod windows_spawn;
 fn run() -> flow::Result<()> {
     use std::path::Path;
 
-    use flow::State;
+    use flow::{install_play, State};
 
     let args = std::env::args_os()
         .skip(1)
@@ -29,6 +29,14 @@ fn run() -> flow::Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["inspect", zip] => flow::inspect(Path::new(zip)),
+        ["zip-install", zip, sha256, parent] => {
+            let child = install_play::install(Path::new(zip), sha256, Path::new(parent))?;
+            println!("installation {}", child.display());
+            install_play::list(&child)
+        }
+        ["zip-candidates", child] => install_play::list(Path::new(child)),
+        ["zip-select", child, program] => install_play::select(Path::new(child), program),
+        ["zip-play", child] => install_play::play(Path::new(child)),
         ["init", state] => flow::init(Path::new(state)),
         ["import", state, zip, sha256] => {
             State::open(Path::new(state))?.import(Path::new(zip), sha256)
@@ -49,7 +57,8 @@ fn run() -> flow::Result<()> {
         _ => Err("usage: inspect ZIP | init NEW_STATE_DIR | \
                   import STATE_DIR ZIP SHA256 | launch STATE_DIR PROGRAM | \
                   backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR | \
-                  copy-backup STATE_DIR BACKUP_ID"
+                  copy-backup STATE_DIR BACKUP_ID | zip-install ZIP SHA256 PARENT | \
+                  zip-candidates CHILD | zip-select CHILD PROGRAM | zip-play CHILD"
             .into()),
     }
 }
