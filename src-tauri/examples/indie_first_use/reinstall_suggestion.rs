@@ -18,12 +18,32 @@ pub enum Destination {
     ExistingExternal(String),
 }
 
+/// Evidence quality for the independently verified candidate. The flags are
+/// path-free and can both be true. A caller may offer a flagged candidate for
+/// explicit selection, but must not preselect it as the latest save.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HistoryStatus {
+    /// A matching completed save-only receipt has a later recorded operation
+    /// time, but its archive could not be independently verified.
+    pub newer_unavailable: bool,
+    /// Relevant incomplete evidence, conflicting scope, tied recorded times,
+    /// or unreadable metadata prevent a confident default.
+    pub ordering_uncertain: bool,
+}
+
+impl HistoryStatus {
+    pub fn permits_default(&self) -> bool {
+        !self.newer_unavailable && !self.ordering_uncertain
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Suggestion {
     pub operation: String,
     pub archive_name: String,
     pub archive: Fingerprint,
     pub destination: Destination,
+    pub history: HistoryStatus,
     pending: Fingerprint,
     completion: Fingerprint,
 }
@@ -36,10 +56,24 @@ struct Completed {
     _pins: (File, File),
 }
 
-fn record<T: DeserializeOwned + Serialize>(
-    output: &AnchoredDir,
-    name: &str,
-) -> Result<(T, Fingerprint, File)> {
+// The supported version-1 writer had no completion contract. Recognize its
+// exact schema only to exclude historical records from the default decision.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyReceipt {
+    version: u32,
+    operation: String,
+    installation: Fingerprint,
+    root: FileIdentity,
+    content: FileIdentity,
+    original: Fingerprint,
+    mode: Mode,
+    save: Save,
+    archive_name: String,
+    archive: Fingerprint,
+}
+
+fn record_bytes(output: &AnchoredDir, name: &str) -> Result<(Vec<u8>, Fingerprint, File)> {
     let file = open_file(output, name)?;
     // The writer's fixed-size identities, digests and bounded relative paths
     // need much less than the archive's payload read budget.
@@ -47,34 +81,50 @@ fn record<T: DeserializeOwned + Serialize>(
         return Err("history receipt exceeds its size limit".into());
     }
     let (fingerprint, bytes) = read_open_regular(&file)?;
-    let parsed: T = serde_json::from_slice(&bytes)?;
+    Ok((bytes, fingerprint, file))
+}
+
+fn record<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+    let parsed: T = serde_json::from_slice(bytes)?;
     if serde_json::to_vec(&parsed)? != bytes {
         return Err("history differs from the writer schema".into());
     }
-    Ok((parsed, fingerprint, file))
+    Ok(parsed)
 }
 
-fn completed(output: &AnchoredDir, name: &str) -> Result<Completed> {
-    let token = name
-        .strip_prefix("complete-")
-        .and_then(|name| name.strip_suffix(".json"))
-        .ok_or("not a published completion")?;
-    let operation = Ulid::from_string(token)?;
-    if operation.to_string() != token
-        || !output.is_proven_absent(&format!("stage-complete-{token}.json"))?
+fn pending(
+    output: &AnchoredDir,
+    operation: Ulid,
+) -> Result<Option<(PendingReceipt, Fingerprint, File)>> {
+    let (bytes, fingerprint, file) = record_bytes(output, &format!("prepare-{operation}.json"))?;
+    if serde_json::from_slice::<LegacyReceipt>(&bytes)
+        .is_ok_and(|legacy| legacy.version == 1 && legacy.operation == operation.to_string())
     {
-        return Err("completion spelling or publication is uncertain".into());
+        return Ok(None);
     }
-    let (completion, completion_pin, completion_file) = record::<CompletionReceipt>(output, name)?;
-    let (pending, pending_pin, pending_file) =
-        record::<PendingReceipt>(output, &format!("prepare-{token}.json"))?;
+    let pending: PendingReceipt = record(&bytes)?;
+    if pending.version != 2 || pending.completed || pending.operation != operation.to_string() {
+        return Err("unknown pending history schema or operation".into());
+    }
+    Ok(Some((pending, fingerprint, file)))
+}
+
+fn completed(
+    output: &AnchoredDir,
+    operation: Ulid,
+    pending: &PendingReceipt,
+    pending_pin: &Fingerprint,
+) -> Result<(Fingerprint, File)> {
+    if !output.is_proven_absent(&format!("stage-complete-{operation}.json"))? {
+        return Err("completion publication is uncertain".into());
+    }
+    let (bytes, completion_pin, completion_file) =
+        record_bytes(output, &format!("complete-{operation}.json"))?;
+    let completion: CompletionReceipt = record(&bytes)?;
     if completion.version != 2
         || !completion.completed
-        || completion.operation != token
-        || completion.pending != pending_pin
-        || pending.version != 2
-        || pending.completed
-        || pending.operation != token
+        || completion.operation != operation.to_string()
+        || completion.pending != *pending_pin
     {
         return Err("completion does not bind an exact version-2 pending receipt".into());
     }
@@ -82,13 +132,17 @@ fn completed(output: &AnchoredDir, name: &str) -> Result<Completed> {
     if !pending.archive_name.ends_with(".zip") {
         return Err("completion does not name a ZIP".into());
     }
-    Ok(Completed {
-        record: pending,
-        operation,
-        pending: pending_pin,
-        completion: completion_pin,
-        _pins: (pending_file, completion_file),
-    })
+    Ok((completion_pin, completion_file))
+}
+
+fn history_operation(name: &str) -> Option<Ulid> {
+    let token = name
+        .strip_prefix("prepare-")
+        .or_else(|| name.strip_prefix("complete-"))
+        .or_else(|| name.strip_prefix("stage-complete-"))?
+        .strip_suffix(".json")?;
+    let operation = Ulid::from_string(token).ok()?;
+    (operation.to_string() == token).then_some(operation)
 }
 
 fn names(output: &AnchoredDir) -> Result<BTreeSet<String>> {
@@ -104,6 +158,18 @@ fn names(output: &AnchoredDir) -> Result<BTreeSet<String>> {
         names.insert(name);
     }
     Ok(names)
+}
+
+fn recorded_selection(save: &Save) -> bool {
+    let path = match save {
+        Save::Inside { path, .. } if path.starts_with("game/") => path,
+        Save::Outside { path, .. } if path == "external" || path.starts_with("external/") => path,
+        _ => return false,
+    };
+    archive::Budget::default().charge(path).is_ok()
+        && path
+            .split('/')
+            .all(|part| archive::check_component(part).is_ok())
 }
 
 fn verified_save(output: &AnchoredDir, item: &Completed) -> Result<(File, VerifiedArchive)> {
@@ -149,7 +215,9 @@ fn verified_save(output: &AnchoredDir, item: &Completed) -> Result<(File, Verifi
 /// mean evidence is unavailable or ambiguous; both outcomes offer explicit
 /// skip/manual selection. Ordering uses the operation's recorded ULID time,
 /// never its random suffix (nor a ZIP name or file modification time).
-/// The caller must rerun this read before using a previous suggestion. A
+/// A returned candidate is independently verified, but its history status
+/// must permit a default before the caller preselects it. The caller must
+/// rerun this read before using a previous suggestion, including its status. A
 /// cooperating owner must keep history stable during the read; this reader
 /// does not create a lock, assert idle, or grant restore authority.
 pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Suggestion>> {
@@ -177,25 +245,54 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
     let game_payload = super::super::save_only::game_payload(&game)?;
     let output = open_dir(root, "archives")?;
     let initial_names = names(&output)?;
-    let records: Vec<_> = initial_names
+    let operations: BTreeSet<_> = initial_names
         .iter()
-        .filter(|name| name.starts_with("complete-"))
-        .filter_map(|name| completed(&output, name).ok())
-        .filter(|item| {
-            let record = &item.record;
-            record.installation == install.receipt
-                && record.root == root.identity
-                && record.content == content.identity
-                && record.original == original
-                && record.output == output.identity
-        })
+        .filter_map(|name| history_operation(name))
         .collect();
+    let mut history = HistoryStatus::default();
+    let mut records = Vec::new();
+    let mut incomplete = Vec::new();
+    for operation in operations {
+        let (record, pending_pin, pending_file) = match pending(&output, operation) {
+            Ok(Some(evidence)) => evidence,
+            Ok(None) => continue, // Known legacy history.
+            Err(_) => {
+                // A receipt name alone cannot establish scope or precedence.
+                history.ordering_uncertain = true;
+                continue;
+            }
+        };
+        if record.installation != install.receipt
+            || record.root != root.identity
+            || record.content != content.identity
+            || record.original != original
+            || record.output != output.identity
+        {
+            continue;
+        }
+        match completed(&output, operation, &record, &pending_pin) {
+            Ok((completion, completion_file)) => records.push(Completed {
+                record,
+                operation,
+                pending: pending_pin,
+                completion,
+                _pins: (pending_file, completion_file),
+            }),
+            Err(_) if record.mode == Mode::SaveOnly => {
+                // The pending record establishes a matching attempt, but
+                // there is no proof of its completed publication.
+                incomplete.push((operation, record.save, pending_file));
+            }
+            Err(_) => {} // Known non-save-only history.
+        }
+    }
 
     let mut seen_names = BTreeSet::new();
     let mut seen_identities = Vec::new();
     let mut latest: Option<(&Completed, VerifiedArchive)> = None;
     let mut archive_pins = Vec::new();
     let mut tied = false;
+    let mut rejected = Vec::new();
     for item in &records {
         let record = &item.record;
         if !seen_names.insert(record.archive_name.to_ascii_lowercase())
@@ -208,6 +305,7 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
             continue;
         }
         let Ok((pin, verified)) = verified_save(&output, item) else {
+            rejected.push(item);
             continue;
         };
         archive_pins.push(pin);
@@ -231,6 +329,22 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
     let Some((item, verified)) = latest else {
         return Ok(None);
     };
+    let selected_time = item.operation.timestamp_ms();
+    for skipped in rejected {
+        let time = skipped.operation.timestamp_ms();
+        // A completed, matching save-only operation establishes recorded
+        // precedence even when its archive is missing or fails verification.
+        // Unknown save selection metadata is only uncertainty.
+        if recorded_selection(&skipped.record.save) {
+            history.newer_unavailable |= time > selected_time;
+        }
+        history.ordering_uncertain |=
+            time == selected_time || skipped.record.save != item.record.save;
+    }
+    for (operation, save, _pin) in &incomplete {
+        history.ordering_uncertain |=
+            operation.timestamp_ms() >= selected_time || *save != item.record.save;
+    }
     let destination = match &item.record.save {
         Save::Inside { path, .. } => {
             let relative = path
@@ -261,9 +375,7 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
         }
         Save::Outside { path, identity } => {
             if !uninstall_guard::external_save_matches(root, path, *identity, verified.payload())
-                .map_err(|error| {
-                    format!("current external save identity or payload is unknown: {error}")
-                })?
+                .map_err(|_| "current external save identity or payload is unknown")?
             {
                 return Err("current external save payload is unknown; no import suggested".into());
             }
@@ -280,6 +392,7 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
         archive_name: item.record.archive_name.clone(),
         archive: item.record.archive.clone(),
         destination,
+        history,
         pending: item.pending.clone(),
         completion: item.completion.clone(),
     }))

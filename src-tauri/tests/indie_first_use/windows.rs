@@ -1972,7 +1972,7 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
         install,
         prepare_archive::{
             generated_command,
-            reinstall_suggestion::{suggest, Destination},
+            reinstall_suggestion::{suggest, Destination, HistoryStatus},
             Checkpoint, GeneratedSession,
         },
     };
@@ -2067,9 +2067,28 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     .unwrap();
     assert!(read().unwrap().is_none());
 
+    // Ensure the known incomplete attempt is strictly older than the first
+    // completed candidate even on a millisecond-resolution clock.
+    let incomplete_time = ulid::Ulid::from_string(
+        pending_name
+            .strip_prefix("prepare-")
+            .unwrap()
+            .strip_suffix(".json")
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_ms();
+    for _ in 0..100 {
+        if ulid::Ulid::new().timestamp_ms() > incomplete_time {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(ulid::Ulid::new().timestamp_ms() > incomplete_time);
     prepare("save-only", "z-first.zip", "content/Outer/Saves");
     let first = read().unwrap().unwrap();
     assert_eq!(first.archive_name, "z-first.zip");
+    assert!(first.history.permits_default());
     assert_eq!(
         first.destination,
         Destination::InsideContent("Outer/Saves".into())
@@ -2092,6 +2111,7 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     prepare("save-only", "a-later.zip", "content/Outer/Saves");
     let later = read().unwrap().unwrap();
     assert_eq!(later.archive_name, "a-later.zip");
+    assert!(later.history.permits_default());
     assert_eq!(later.destination, first.destination);
     assert_eq!(
         later.archive.sha256,
@@ -2099,35 +2119,148 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     );
     assert_eq!(read().unwrap().unwrap(), later);
 
-    // Independent rereads must discard a missing or changed completion, a
-    // modified pending receipt, and a moved/changed/replaced archive. The
-    // older fully eligible backup is still safe to offer.
+    // The old candidate remains independently verified, but its default
+    // eligibility distinguishes missing publication/metadata from a bound
+    // newer completion whose archive cannot be used. Equality after clearing
+    // the diagnostic checks all original candidate fields and receipt pins.
+    let assert_fallback = |newer_unavailable, ordering_uncertain| {
+        let mut fallback = read().unwrap().unwrap();
+        assert_eq!(
+            fallback.history,
+            HistoryStatus {
+                newer_unavailable,
+                ordering_uncertain,
+            }
+        );
+        assert!(!fallback.history.permits_default());
+        fallback.history = HistoryStatus::default();
+        assert_eq!(fallback, first);
+    };
     let completion = output.join(format!("complete-{}.json", later.operation));
     let moved_completion = output.join("moved-completion.json");
     fs::rename(&completion, &moved_completion).unwrap();
-    assert_eq!(read().unwrap().unwrap(), first);
+    assert_fallback(false, true);
     fs::rename(&moved_completion, &completion).unwrap();
     let pending = output.join(format!("prepare-{}.json", later.operation));
-    for path in [&completion, &pending, &output.join("a-later.zip")] {
+    let archive = output.join("a-later.zip");
+    for (path, newer) in [(&completion, false), (&pending, false), (&archive, true)] {
         let bytes = fs::read(path).unwrap();
         fs::write(path, b"generated corrupt bytes").unwrap();
-        assert_eq!(read().unwrap().unwrap(), first);
+        assert_fallback(newer, !newer);
         fs::write(path, bytes).unwrap();
         assert_eq!(read().unwrap().unwrap(), later);
     }
-    let archive = output.join("a-later.zip");
+    // A transient sharing violation also leaves a verified older option.
+    // The generated fixture's writer is held without changing any bytes.
+    {
+        let _writer = OpenOptions::new()
+            .write(true)
+            .share_mode(7)
+            .open(&archive)
+            .unwrap();
+        assert_fallback(true, false);
+    }
+    assert_eq!(read().unwrap().unwrap(), later);
+    let stage_name = format!("stage-complete-{}.json", later.operation);
+    private::write_file(&archives, &stage_name, &fs::read(&completion).unwrap()).unwrap();
+    assert_fallback(false, true);
+    fs::rename(output.join(stage_name), output.join("moved-stage.json")).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
     let moved_archive = output.join("moved-save.zip");
     fs::rename(&archive, &moved_archive).unwrap();
-    assert_eq!(read().unwrap().unwrap(), first);
+    assert_fallback(true, false);
+    // Even equal bytes at a new identity are insufficient.
     private::write_file(&archives, "a-later.zip", &fs::read(&moved_archive).unwrap()).unwrap();
-    assert_eq!(
-        read().unwrap().unwrap(),
-        first,
-        "equal bytes at a new identity are insufficient"
-    );
+    assert_fallback(true, false);
     fs::rename(&archive, output.join("replacement-save.zip")).unwrap();
     fs::rename(&moved_archive, &archive).unwrap();
     assert_eq!(read().unwrap().unwrap(), later);
+
+    // A present but unavailable older archive does not disqualify the clean
+    // later candidate when its recorded scope and order are established.
+    let older_archive = output.join("z-first.zip");
+    let moved_older = output.join("moved-older.zip");
+    fs::rename(&older_archive, &moved_older).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+    fs::rename(&moved_older, &older_archive).unwrap();
+
+    // Same recorded millisecond with a different suffix is ambiguous. Build
+    // a generated receipt pair from the later archive's exact writer schema,
+    // keeping its identity distinct from the first archive's.
+    let tied_operation = ulid::Ulid::from_parts(first_time, 0);
+    let tied_operation = if tied_operation.to_string() == first.operation {
+        ulid::Ulid::from_parts(first_time, 1)
+    } else {
+        tied_operation
+    };
+    let tied_pending_name = format!("prepare-{tied_operation}.json");
+    let tied_completion_name = format!("complete-{tied_operation}.json");
+    let tied_bytes = fs::read_to_string(&pending)
+        .unwrap()
+        .replace(&later.operation, &tied_operation.to_string());
+    let moved_pending = output.join("moved-pending.json");
+    fs::rename(&pending, &moved_pending).unwrap();
+    fs::rename(&completion, &moved_completion).unwrap();
+    let tied_pin =
+        private::write_file(&archives, &tied_pending_name, tied_bytes.as_bytes()).unwrap();
+    private::write_file(
+        &archives,
+        &tied_completion_name,
+        format!(
+            r#"{{"version":2,"completed":true,"operation":"{tied_operation}","pending":{}}}"#,
+            serde_json::to_string(&tied_pin).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(read()
+        .unwrap_err()
+        .to_string()
+        .contains("latest operation time"));
+    fs::rename(&archive, &moved_archive).unwrap();
+    assert_fallback(false, true);
+    fs::rename(&moved_archive, &archive).unwrap();
+    fs::rename(
+        output.join(tied_pending_name),
+        output.join("tied-pending.json"),
+    )
+    .unwrap();
+    fs::rename(
+        output.join(tied_completion_name),
+        output.join("tied-completion.json"),
+    )
+    .unwrap();
+    fs::rename(&moved_pending, &pending).unwrap();
+    fs::rename(&moved_completion, &completion).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+
+    // A newer game-and-save record is outside the save-only suggestion,
+    // including when its archive is unavailable.
+    prepare("game-and-save", "newer-full.zip", "content/Outer/Saves");
+    fs::rename(output.join("newer-full.zip"), output.join("moved-full.zip")).unwrap();
+    assert_eq!(read().unwrap().unwrap(), later);
+
+    // Canonical receipt names alone do not establish relevant history or a
+    // newer recorded time. An unsupported schema with such a name is unknown.
+    let unknown = ulid::Ulid::from_parts(first_time.saturating_sub(1), 0);
+    let unknown_name = format!("prepare-{unknown}.json");
+    private::write_file(&archives, &unknown_name, br#"{"version":99}"#).unwrap();
+    let mut uncertain = read().unwrap().unwrap();
+    assert_eq!(
+        uncertain.history,
+        HistoryStatus {
+            newer_unavailable: false,
+            ordering_uncertain: true
+        }
+    );
+    assert!(!uncertain.history.permits_default());
+    uncertain.history = HistoryStatus::default();
+    assert_eq!(uncertain, later);
+    fs::rename(
+        output.join(unknown_name),
+        output.join("unknown-schema.json"),
+    )
+    .unwrap();
 
     // Same original bytes at a different source, or a changed private
     // original copy, cannot establish the installation's original evidence.
@@ -2146,15 +2279,61 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     fs::rename(&moved_save, &save).unwrap();
     assert_eq!(read().unwrap().unwrap(), later);
 
+    // Exact current-format history from a different ordinary installation
+    // must not warn about this installation, even when its archive is absent.
+    let unrelated = install(&source, &sha256_hex(&original), &parent).unwrap();
+    let unrelated_save = unrelated.join("content/Outer/Saves");
+    fs::create_dir(&unrelated_save).unwrap();
+    fs::write(unrelated_save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    generated_command(
+        &unrelated,
+        "save-only",
+        "unrelated.zip",
+        &["--save", "content/Outer/Saves"],
+        &gate,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let before = snapshot(&root);
+    let unrelated_suggestion = suggest(&unrelated, &source).unwrap().unwrap();
+    assert_eq!(snapshot(&root), before);
+    for prefix in ["prepare", "complete"] {
+        let name = format!("{prefix}-{}.json", unrelated_suggestion.operation);
+        fs::rename(unrelated.join("archives").join(&name), output.join(&name)).unwrap();
+    }
+    assert_eq!(read().unwrap().unwrap(), later);
+
     // A second confirmed save scope is ambiguous, even in the same game.
     let other_save = content.join("Other");
     fs::create_dir(&other_save).unwrap();
     fs::write(other_save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    assert!(
+        ulid::Ulid::new().timestamp_ms()
+            > ulid::Ulid::from_string(&later.operation)
+                .unwrap()
+                .timestamp_ms()
+    );
     prepare("save-only", "conflicting.zip", "content/Other");
     assert!(read()
         .unwrap_err()
         .to_string()
         .contains("conflicting save selections"));
+    fs::rename(
+        output.join("conflicting.zip"),
+        output.join("moved-conflicting.zip"),
+    )
+    .unwrap();
+    let mut uncertain = read().unwrap().unwrap();
+    assert_eq!(
+        uncertain.history,
+        HistoryStatus {
+            newer_unavailable: true,
+            ordering_uncertain: true
+        }
+    );
+    assert!(!uncertain.history.permits_default());
+    uncertain.history = HistoryStatus::default();
+    assert_eq!(uncertain, later);
 
     // Moving the whole private history to another ordinary install of the
     // same original preserves its files and output ID, but not its owner.
@@ -2169,7 +2348,7 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     assert_eq!(snapshot(&root), before);
     fs::rename(&second_output, &output).unwrap();
     fs::rename(&reserved, &second_output).unwrap();
-    evidence("reinstall suggestion: completed scope/identity/digest reopened, invalid history excluded, generated inputs unchanged");
+    evidence("reinstall suggestion: verified fallback discloses unavailable newer history and uncertainty; clean history allows default; generated inputs unchanged");
 }
 
 #[test]
@@ -2251,6 +2430,7 @@ fn reinstall_suggestion_checks_destination_and_proves_external_preservation() {
     assert!(read(&outside).unwrap().is_none());
     prepare(&outside, "outside.zip", "external/Profiles");
     let preserved = read(&outside).unwrap().unwrap();
+    assert!(preserved.history.permits_default());
     assert_eq!(
         preserved.destination,
         Destination::ExistingExternal("external/Profiles".into())
