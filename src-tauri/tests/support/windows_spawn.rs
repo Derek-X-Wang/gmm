@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_I
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST;
 use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
@@ -69,13 +69,14 @@ pub fn spawn_suspended(
         SpawnOptions {
             empty_environment,
             job: None,
-            flags: 0,
+            redirect_stderr: false,
         },
     )
 }
 
-/// The native session test needs containment at creation, including on an
-/// unwind before the caller can inspect the suspended process.
+/// The native session root needs containment at creation, including on an
+/// unwind before the caller can inspect the suspended process. Both roles use
+/// ordinary inherited-console creation, just like the existing inert fixture.
 #[cfg(test)]
 #[allow(dead_code)] // Only the native session integration test uses this path.
 pub fn spawn_session_fixture(
@@ -95,7 +96,7 @@ pub fn spawn_session_fixture(
         SpawnOptions {
             empty_environment: true,
             job,
-            flags: CREATE_NO_WINDOW,
+            redirect_stderr: true,
         },
     )
 }
@@ -103,7 +104,7 @@ pub fn spawn_session_fixture(
 struct SpawnOptions {
     empty_environment: bool,
     job: Option<HANDLE>,
-    flags: u32,
+    redirect_stderr: bool,
 }
 
 fn spawn(
@@ -183,7 +184,7 @@ fn spawn(
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = stdin;
     startup.StartupInfo.hStdOutput = stdout;
-    if options.flags == CREATE_NO_WINDOW {
+    if options.redirect_stderr {
         startup.StartupInfo.hStdError = stdout;
     }
     startup.lpAttributeList = list;
@@ -198,7 +199,7 @@ fn spawn(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | unicode | options.flags,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | unicode,
             block,
             wide(dir.as_os_str()).as_ptr(),
             std::ptr::from_ref(&startup).cast(),
