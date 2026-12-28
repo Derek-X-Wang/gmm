@@ -126,6 +126,7 @@ struct Receipt {
 #[derive(Debug)]
 struct Preparation {
     owner: Owner,
+    job: Job,
     operation: OperationId,
     capture: Live,
     mode: Mode,
@@ -136,7 +137,7 @@ enum State {
     Ready,
     Pending(Owner),
     Running(Owner, Job, RootState),
-    Idle(Owner),
+    Idle(Owner, Job),
     Archiving(Box<Preparation>),
     Unverified,
 }
@@ -212,7 +213,7 @@ impl Authority {
     fn available_to(&self, instance: u64) -> Result<()> {
         match self.state {
             State::Ready => Ok(()),
-            State::Idle(owner) if owner.instance == instance => Ok(()),
+            State::Idle(owner, _) if owner.instance == instance => Ok(()),
             _ => Err(Refused::BusyOrUnverified),
         }
     }
@@ -279,15 +280,25 @@ impl Authority {
     /// The retained process handle, creation identity and private job must
     /// match. Fresh active-member accounting includes any surviving helpers.
     pub fn account(&mut self, owner: Owner, accounting: Accounting) -> Result<()> {
-        let State::Running(current, job, previous_root) = self.state else {
-            return Err(Refused::Stale);
+        let (current, job, previous_root, already_drained) = match &self.state {
+            State::Running(current, job, root) => (*current, *job, *root, false),
+            State::Idle(current, job) => (*current, *job, RootState::ExitedCleanly, true),
+            State::Archiving(preparation) => (
+                preparation.owner,
+                preparation.job,
+                RootState::ExitedCleanly,
+                true,
+            ),
+            _ => return Err(Refused::Stale),
         };
         if current != owner {
             return Err(Refused::Stale);
         }
+        let drained = accounting.root == RootState::ExitedCleanly && accounting.active_members == 0;
         if accounting.job != job
             || !accounting.fresh
             || accounting.root == RootState::Crashed
+            || (already_drained && !drained)
             || accounting.known_live_helpers > accounting.active_members
             || (accounting.root == RootState::Running
                 && (previous_root == RootState::ExitedCleanly
@@ -296,12 +307,13 @@ impl Authority {
             self.state = State::Unverified;
             return Err(Refused::EvidenceChanged);
         }
-        self.state =
-            if accounting.root == RootState::ExitedCleanly && accounting.active_members == 0 {
-                State::Idle(owner)
+        if !already_drained {
+            self.state = if drained {
+                State::Idle(owner, job)
             } else {
                 State::Running(owner, job, accounting.root)
             };
+        }
         Ok(())
     }
 
@@ -309,7 +321,7 @@ impl Authority {
     /// in-memory history. Stale notifications are inert.
     pub fn lose(&mut self, owner: Owner, _reason: Loss) -> Result<()> {
         let current = match &self.state {
-            State::Pending(current) | State::Running(current, _, _) | State::Idle(current) => {
+            State::Pending(current) | State::Running(current, _, _) | State::Idle(current, _) => {
                 *current
             }
             State::Archiving(operation) => operation.owner,
@@ -325,7 +337,10 @@ impl Authority {
     /// Fence may lend Session::Idle(g) only to this owner. The archival
     /// reservation excludes Play and selection for the entire operation.
     pub fn begin_archive(&mut self, owner: Owner, live: Live, mode: Mode) -> Result<OperationId> {
-        if !matches!(self.state, State::Idle(current) if current == owner) {
+        let State::Idle(current, job) = self.state else {
+            return Err(Refused::BusyOrUnverified);
+        };
+        if current != owner {
             return Err(Refused::BusyOrUnverified);
         }
         if live.installation != self.installation || !live.cooperating_writers {
@@ -344,6 +359,7 @@ impl Authority {
         let operation = OperationId(self.next_operation);
         self.state = State::Archiving(Box::new(Preparation {
             owner,
+            job,
             operation,
             capture: live,
             mode,
@@ -408,8 +424,10 @@ impl Authority {
         readback: &Pending,
         live: &Live,
         held_archive: Fingerprint,
+        final_accounting: Accounting,
     ) -> Result<()> {
         let preparation = self.preparation(owner, operation)?;
+        let job = preparation.job;
         let valid = self.receipts.get(&operation).is_some_and(|receipt| {
             receipt.completion.is_none()
                 && receipt.pending == *readback
@@ -423,9 +441,10 @@ impl Authority {
             self.state = State::Unverified;
             return Err(Refused::EvidenceChanged);
         }
+        self.account(owner, final_accounting)?;
         let receipt = self.receipts.get_mut(&operation).expect("checked pending");
         receipt.completion = Some(readback.clone());
-        self.state = State::Idle(owner);
+        self.state = State::Idle(owner, job);
         Ok(())
     }
 

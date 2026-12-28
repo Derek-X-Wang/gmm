@@ -68,7 +68,7 @@ fn accounting(job: Job, root: RootState, active_members: u32, helpers: u32) -> A
     }
 }
 
-fn drain(authority: &mut Authority, live: &Live) -> Owner {
+fn drain(authority: &mut Authority, live: &Live) -> (Owner, Job) {
     let (owner, job) = reserve(authority, live);
     authority.started(owner, job).unwrap();
     authority
@@ -77,7 +77,7 @@ fn drain(authority: &mut Authority, live: &Live) -> Owner {
     authority
         .account(owner, accounting(job, RootState::ExitedCleanly, 0, 0))
         .unwrap();
-    owner
+    (owner, job)
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn pinned_play_clean_drain_and_completion_exactly_once() {
         Err(Refused::BusyOrUnverified)
     );
     let authority = model.authority(live.installation.root).unwrap();
-    let owner = drain(authority, &live);
+    let (owner, job) = drain(authority, &live);
     let operation = authority
         .begin_archive(owner, live.clone(), Mode::GameAndSave)
         .unwrap();
@@ -103,11 +103,25 @@ fn pinned_play_clean_drain_and_completion_exactly_once() {
         Err(Refused::Stale)
     );
     authority
-        .finish_archive(owner, operation, &pending, &live, archive)
+        .finish_archive(
+            owner,
+            operation,
+            &pending,
+            &live,
+            archive,
+            accounting(job, RootState::ExitedCleanly, 0, 0),
+        )
         .unwrap();
     assert_eq!(authority.history(operation), Some((&pending, true)));
     assert_eq!(
-        authority.finish_archive(owner, operation, &pending, &live, archive),
+        authority.finish_archive(
+            owner,
+            operation,
+            &pending,
+            &live,
+            archive,
+            accounting(job, RootState::ExitedCleanly, 0, 0)
+        ),
         Err(Refused::Stale)
     );
     let (next, _) = reserve(authority, &live);
@@ -199,7 +213,7 @@ fn main_exit_with_helper_and_uncertain_tracking_refuse() {
 
     let (mut model, live) = fixture();
     let authority = model.authority(live.installation.root).unwrap();
-    let owner = drain(authority, &live);
+    let (owner, job) = drain(authority, &live);
     let operation = authority
         .begin_archive(owner, live.clone(), Mode::GameAndSave)
         .unwrap();
@@ -209,7 +223,14 @@ fn main_exit_with_helper_and_uncertain_tracking_refuse() {
         .unwrap();
     authority.lose(owner, Loss::OwnerLost).unwrap();
     assert_eq!(
-        authority.finish_archive(owner, operation, &pending, &live, archive),
+        authority.finish_archive(
+            owner,
+            operation,
+            &pending,
+            &live,
+            archive,
+            accounting(job, RootState::ExitedCleanly, 0, 0)
+        ),
         Err(Refused::Stale)
     );
     assert_eq!(authority.history(operation), Some((&pending, false)));
@@ -247,7 +268,14 @@ fn archival_excludes_play_and_stale_selection_or_process_callbacks() {
         Err(Refused::BusyOrUnverified)
     );
     authority
-        .finish_archive(old, operation, &pending, &live, archive)
+        .finish_archive(
+            old,
+            operation,
+            &pending,
+            &live,
+            archive,
+            accounting(old_job, RootState::ExitedCleanly, 0, 0),
+        )
         .unwrap();
 
     let original = live.installation.clone();
@@ -295,30 +323,60 @@ fn archival_excludes_play_and_stale_selection_or_process_callbacks() {
 
 #[test]
 fn mutation_after_pending_readback_never_completes() {
-    let (mut model, mut live) = fixture();
-    let root = live.installation.root;
-    let authority = model.authority(root).unwrap();
-    let owner = drain(authority, &live);
-    let operation = authority
-        .begin_archive(owner, live.clone(), Mode::GameAndSave)
-        .unwrap();
-    let archive = fingerprint(13);
-    let pending = authority
-        .record_pending(owner, operation, &live, archive, archive)
-        .unwrap();
-    let readback = authority.history(operation).unwrap().0.clone();
-    assert_eq!(readback, pending);
-    live.inventory = [99; 32]; // event between pending readback and final check
-    assert_eq!(
-        authority.finish_archive(owner, operation, &readback, &live, archive),
-        Err(Refused::EvidenceChanged)
-    );
-    let reopened = model.authority(root).unwrap();
-    assert_eq!(reopened.history(operation), Some((&pending, false)));
-    live.inventory = [8; 32];
-    assert_eq!(
-        reopened.finish_archive(owner, operation, &readback, &live, archive),
-        Err(Refused::Stale)
-    );
-    assert_eq!(reopened.history(operation), Some((&pending, false)));
+    // Each tuple injects one independent fault after successful pending
+    // readback: changed inventory, contradictory job accounting, or no
+    // fresh job query. Even matching evidence on a retry cannot complete it.
+    for (mutate_inventory, active_helpers, fresh) in
+        [(true, 0, true), (false, 1, true), (false, 0, false)]
+    {
+        let (mut model, mut live) = fixture();
+        let root = live.installation.root;
+        let authority = model.authority(root).unwrap();
+        let (owner, job) = drain(authority, &live);
+        let operation = authority
+            .begin_archive(owner, live.clone(), Mode::GameAndSave)
+            .unwrap();
+        let archive = fingerprint(13);
+        let pending = authority
+            .record_pending(owner, operation, &live, archive, archive)
+            .unwrap();
+        let readback = authority.history(operation).unwrap().0.clone();
+        assert_eq!(readback, pending);
+        if mutate_inventory {
+            live.inventory = [99; 32];
+        }
+        let mut final_accounting = accounting(
+            job,
+            RootState::ExitedCleanly,
+            active_helpers,
+            active_helpers,
+        );
+        final_accounting.fresh = fresh;
+        assert_eq!(
+            authority.finish_archive(
+                owner,
+                operation,
+                &readback,
+                &live,
+                archive,
+                final_accounting
+            ),
+            Err(Refused::EvidenceChanged)
+        );
+        let reopened = model.authority(root).unwrap();
+        assert_eq!(reopened.history(operation), Some((&pending, false)));
+        live.inventory = [8; 32];
+        assert_eq!(
+            reopened.finish_archive(
+                owner,
+                operation,
+                &readback,
+                &live,
+                archive,
+                accounting(job, RootState::ExitedCleanly, 0, 0)
+            ),
+            Err(Refused::Stale)
+        );
+        assert_eq!(reopened.history(operation), Some((&pending, false)));
+    }
 }
