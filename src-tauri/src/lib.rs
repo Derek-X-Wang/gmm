@@ -6,6 +6,8 @@ pub mod menu;
 pub mod runtime;
 #[cfg(windows)]
 pub mod zip_game_install;
+#[cfg(windows)]
+pub mod zip_game_install_dialogs;
 
 #[cfg(any(test, windows))]
 extern crate self as gmm_lib;
