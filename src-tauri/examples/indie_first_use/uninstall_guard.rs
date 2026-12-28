@@ -1,5 +1,5 @@
 //! Read-only, operation-local experiment. The integration adapter must hold
-//! the current installation/session authority through the recording callback
+//! the current installation/session authority through pending recording and completion
 //! and supply the writer's successful stage observation from this operation.
 //! The normal install adapter can run only under a truthful session fence.
 
@@ -434,7 +434,7 @@ impl<'a> Operation<'a> {
     }
 
     /// Reopen the final name under the captured output directory. Keep it and
-    /// the live snapshots held through the recording callback. The authority
+    /// the live snapshots held through pending recording and completion. The authority
     /// adapter must report fresh state under the same session fence each time.
     #[allow(dead_code)] // Standalone observation-only regression tests.
     pub fn record(
@@ -442,16 +442,24 @@ impl<'a> Operation<'a> {
         current: impl FnMut() -> Result<Current>,
         record: impl FnOnce(Observation),
     ) -> Result<()> {
-        self.record_verified(current, |observation, _| {
-            record(observation);
-            Ok(())
-        })
+        self.record_verified(
+            current,
+            |observation, _| Ok(observation),
+            |observation| {
+                record(observation);
+                Ok(())
+            },
+        )
     }
 
-    pub fn record_verified(
+    /// Prepare only incomplete evidence in `pending`. Publish completion in
+    /// `complete`, which is called once, after all final checks, while the
+    /// same archive and live handles and the caller's fence are still held.
+    pub fn record_verified<T>(
         self,
         mut current: impl FnMut() -> Result<Current>,
-        record: impl FnOnce(Observation, &Fingerprint) -> Result<()>,
+        pending: impl FnOnce(Observation, &Fingerprint) -> Result<T>,
+        complete: impl FnOnce(T) -> Result<()>,
     ) -> Result<()> {
         let stage = self
             .stage
@@ -487,7 +495,7 @@ impl<'a> Operation<'a> {
             Save::Outside { .. } => SaveScope::OutsideGamePreserved,
             Save::Unknown => return Err("save selection is unknown".into()),
         };
-        record(
+        let pending = pending(
             match self.mode {
                 Mode::GameAndSave => Observation::GameAndSaveArchive(scope),
                 Mode::SaveOnly => Observation::SavesOnlyArchive(scope),
@@ -508,6 +516,6 @@ impl<'a> Operation<'a> {
         {
             return Err("archive changed during recording".into());
         }
-        Ok(())
+        complete(pending)
     }
 }

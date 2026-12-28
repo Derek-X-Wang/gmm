@@ -652,6 +652,9 @@ pub fn play(path: &Path) -> Result<()> {
 #[cfg(test)]
 #[allow(dead_code)] // Called by the Windows integration test, not the example.
 pub fn play_generated_fixture(path: &Path) -> Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::sync::mpsc::RecvTimeoutError;
+
     let install = Installed::open(path)?;
     let selected = install.prepare_play()?;
     let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/examples/indie_cli.exe");
@@ -679,7 +682,18 @@ pub fn play_generated_fixture(path: &Path) -> Result<()> {
         child.stdout.recv_timeout(timeout)?,
         "synthetic fixture finished"
     );
-    assert_eq!(child.exit_code(timeout), 0);
-    assert_eq!(job.total_processes(), 1);
+    let code = child.exit_code(timeout);
+    assert_eq!(code, 0);
+    assert_eq!(
+        child.stdout.recv_timeout(timeout),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    let processes = job.total_processes();
+    assert_eq!(processes, 1);
+    crate::windows_process::evidence(&format!(
+        "fixture-play-exited pid={} handle=0x{:x} code={code} processes={processes}",
+        child.pid,
+        child.process.as_raw_handle() as usize
+    ));
     Ok(())
 }
