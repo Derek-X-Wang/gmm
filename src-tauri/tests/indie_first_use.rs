@@ -13,6 +13,14 @@ mod flow;
 #[allow(dead_code)]
 mod private;
 #[cfg(windows)]
+#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+#[allow(dead_code)] // The save-only reader is covered by its own tests.
+mod reinstall_archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/uninstall_archive.rs"]
+#[allow(dead_code)] // The archive writer remains available only to synthetic tests.
+mod uninstall_archive;
+#[cfg(windows)]
 #[path = "indie_first_use/windows.rs"]
 mod windows;
 #[cfg(windows)]

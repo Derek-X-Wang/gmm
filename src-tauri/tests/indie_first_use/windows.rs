@@ -679,3 +679,860 @@ fn unsafe_or_ambiguous_inputs_are_refused_without_changing_them() {
     assert!(refused("list", &[&state], &[]).contains("not private"));
     assert!(refused("backup", &[&state, &save], &["main"]).contains("not private"));
 }
+
+#[test]
+fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
+    use super::flow::install_play;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let tmp = TempDir::new().expect("owned directory");
+    let root = exact(tmp.path());
+    let inputs = root.join("inputs");
+    let parent = root.join("chosen parent");
+    fs::create_dir(&inputs).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let unrelated = parent.join("existing.txt");
+    fs::write(&unrelated, NOTE).unwrap();
+    let program = fs::read(built("indie_cli.exe")).expect("built inert fixture");
+    let zip = inputs.join("generated.zip");
+    fs::write(&zip, game_zip(&program)).unwrap();
+    let hash = sha256_hex(&fs::read(&zip).unwrap());
+    let pristine = snapshot(&inputs);
+    let install_args = |digest: &str| {
+        run(
+            &[
+                OsStr::new("zip-install"),
+                zip.as_os_str(),
+                OsStr::new(digest),
+                parent.as_os_str(),
+            ],
+            false,
+        )
+    };
+    let refused_import = install_args("wrong digest");
+    assert_eq!(refused_import.code, 1);
+    assert_eq!(names(&parent), ["existing.txt"]);
+    let cut = run(
+        &[
+            OsStr::new("zip-install"),
+            zip.as_os_str(),
+            OsStr::new(&hash),
+            parent.as_os_str(),
+        ],
+        true,
+    );
+    assert_eq!(cut.code, INTERRUPTED);
+    assert_eq!(count(&parent, "zip-install-"), 0);
+    assert_eq!(count(&parent, "stage-zip-install-"), 1);
+    let stage = parent.join(
+        names(&parent)
+            .into_iter()
+            .find(|name| name.starts_with("stage-"))
+            .unwrap(),
+    );
+    assert!(refused("zip-play", &[&stage], &[]).contains("published installation"));
+    assert_eq!(snapshot(&inputs), pristine);
+
+    let done = install_args(&hash);
+    assert_eq!(done.code, 0, "{:?}", done.stderr);
+    let child = PathBuf::from(done.stdout[0].strip_prefix("installation ").unwrap());
+    assert_eq!(child.parent(), Some(parent.as_path()));
+    assert!(done.stdout.contains(&format!("source {}", zip.display())));
+    assert!(done.stdout.contains(&format!("candidate {PROGRAM}")));
+    assert!(done.stdout.contains(&format!("selected {PROGRAM}")));
+    assert_eq!(snapshot(&inputs), pristine);
+    assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
+    assert_eq!(
+        fs::read(child.join("content").join(PROGRAM)).unwrap(),
+        program
+    );
+    let listed = accepted("zip-candidates", &[&child], &[]);
+    assert_eq!(listed, done.stdout[1..]);
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    assert!(
+        refused("zip-select", &[&child], &["bin/INDIE_CLI.EXE"]).contains("exact installed EXE")
+    );
+
+    // Neither the original ZIP nor any unrelated installed file is needed at
+    // Play. The fixture ZIP contains only the known inert EXE and text files.
+    fs::remove_file(&zip).unwrap();
+    fs::remove_file(child.join("archive.zip")).unwrap();
+    fs::write(
+        child.join("content/data/level.txt"),
+        b"changed since install",
+    )
+    .unwrap();
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    install_play::play_generated_fixture(&child).expect("deliberate fixture Play");
+    let selected = child.join("content").join(PROGRAM);
+    fs::write(&selected, b"changed generated fixture").unwrap();
+    assert!(refused("zip-play", &[&child], &[]).contains("identity or bytes changed"));
+    assert!(install_play::play_generated_fixture(&child).is_err());
+    assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
+}
+
+#[test]
+fn local_zip_install_lists_exact_candidates_and_persists_only_deliberate_selection() {
+    use super::flow::install_play;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let tmp = TempDir::new().expect("owned directory");
+    let root = exact(tmp.path());
+    let zip = root.join("generated.zip");
+    let parent = root.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let bytes = generated_zip(&[
+        ("bin/One.EXE", b"inert text"),
+        ("Two.exe", b"inert text"),
+        ("other.exe/readme.txt", NOTE),
+    ]);
+    fs::write(&zip, &bytes).unwrap();
+    let hash = sha256_hex(&bytes);
+    let child = install_play::install(&zip, &hash, &parent).unwrap();
+    let listed = accepted("zip-candidates", &[&child], &[]);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|line| line.starts_with("candidate "))
+            .collect::<Vec<_>>(),
+        ["candidate Two.exe", "candidate bin/One.EXE"]
+    );
+    assert!(listed.iter().all(|line| !line.starts_with("selected ")));
+    assert!(refused("zip-play", &[&child], &[]).contains("select an exact EXE"));
+    assert!(refused("zip-select", &[&child], &["bin/one.exe"]).contains("exact installed EXE"));
+    accepted("zip-select", &[&child], &["bin/One.EXE"]);
+    assert!(accepted("zip-candidates", &[&child], &[]).contains(&"selected bin/One.EXE".to_owned()));
+    assert!(refused("zip-select", &[&child], &["Two.exe"]).contains("already has a selection"));
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    assert!(install_play::play_generated_fixture(&child).is_err());
+    // Reinstall is deliberately absent; another fresh install has a distinct
+    // child and no inherited selection. Moving the original invalidates it.
+    let second = install_play::install(&zip, &hash, &parent).unwrap();
+    assert_ne!(child, second);
+    assert!(refused("zip-play", &[&second], &[]).contains("select an exact EXE"));
+    let name = child.file_name().unwrap();
+    let other_parent = root.join("other parent");
+    fs::create_dir(&other_parent).unwrap();
+    let moved = other_parent.join(name);
+    fs::rename(&child, &moved).unwrap();
+    assert!(refused("zip-play", &[&moved], &[]).contains("ownership changed"));
+    assert_eq!(fs::read(&zip).unwrap(), bytes);
+
+    let parent_before = snapshot(&parent);
+    let invalid = generated_zip(&[("../escape.exe", b"inert text")]);
+    fs::write(&zip, &invalid).unwrap();
+    assert!(install_play::install(&zip, &sha256_hex(&invalid), &parent).is_err());
+    assert_eq!(snapshot(&parent), parent_before);
+    assert!(!root.join("escape.exe").exists());
+
+    let none = generated_zip(&[("readme.txt", NOTE)]);
+    fs::write(&zip, &none).unwrap();
+    let child = install_play::install(&zip, &sha256_hex(&none), &parent).unwrap();
+    assert!(accepted("zip-candidates", &[&child], &[])
+        .iter()
+        .all(|line| !line.starts_with("candidate ")));
+    assert!(refused("zip-play", &[&child], &[]).contains("select an exact EXE"));
+}
+
+#[test]
+fn full_gmm_archive_reinstall_preserves_inventory_and_requires_confirmation() {
+    use super::private;
+    use super::uninstall_archive::{self, Mode, SaveSelection};
+    use super::windows_files::AnchoredDir;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = TempDir::new().unwrap();
+    let root = exact(temporary.path());
+    let owned = private::create(&AnchoredDir::open(&root).unwrap(), "owned").unwrap();
+    let game = private::create(&owned, "game").unwrap();
+    let outer = private::create(&game, "Outer").unwrap();
+    let bin = private::create(&outer, "bin").unwrap();
+    let saves = private::create(&outer, "saves").unwrap();
+    private::create(&saves, "empty").unwrap();
+    private::create(&outer, "EmptyDirectory").unwrap();
+    private::write_file(&bin, "One.EXE", b"inert generated text").unwrap();
+    private::write_file(&bin, "Two.exe", b"more inert generated text").unwrap();
+    private::write_file(&saves, "Slot.dat", FIRST_SAVE).unwrap();
+    private::write_file(&outer, "Thumbs.db", NOTE).unwrap();
+    private::write_file(&outer, "zero.dat", b"").unwrap();
+    let external = private::create(&owned, "external").unwrap();
+    private::write_file(&external, "Save.dat", SECOND_SAVE).unwrap();
+    private::create(&owned, "archives").unwrap();
+    drop((bin, saves, outer, game, external));
+    for (name, mode, selection) in [
+        (
+            "inside.zip",
+            Mode::GameAndSave,
+            SaveSelection::Selected("game/Outer/saves"),
+        ),
+        ("no-save.zip", Mode::GameAndSave, SaveSelection::NoSave),
+        (
+            "external.zip",
+            Mode::GameAndSave,
+            SaveSelection::Selected("external"),
+        ),
+        (
+            "save-only.zip",
+            Mode::SaveOnly,
+            SaveSelection::Selected("game/Outer/saves"),
+        ),
+    ] {
+        uninstall_archive::write(&owned, mode, selection, name, |_, _, _| Ok(())).unwrap();
+    }
+    drop(owned);
+    let owned = root.join("owned");
+    let game = owned.join("game");
+    let archives = owned.join("archives");
+    let archive = archives.join("inside.zip");
+    let no_save = archives.join("no-save.zip");
+    // Commands require the native spelling of the held NTFS entry. Keep the
+    // previously supplied forward-slash spelling as a negative fixture.
+    let alias = owned.join("archives/inside.zip");
+    assert_eq!(archive.as_os_str(), exact(&archive).as_os_str());
+    assert_eq!(no_save.as_os_str(), exact(&no_save).as_os_str());
+    assert_ne!(alias.as_os_str(), archive.as_os_str());
+    assert_eq!(
+        regular_identity(&fs::File::open(&alias).unwrap()).unwrap(),
+        regular_identity(&fs::File::open(&archive).unwrap()).unwrap()
+    );
+    let parent = root.join("installations");
+    fs::create_dir(&parent).unwrap();
+    let original_zip = root.join("original.zip");
+    fs::write(
+        &original_zip,
+        generated_zip(&[("old.exe", NOTE), ("saves/Slot.dat", FIRST_SAVE)]),
+    )
+    .unwrap();
+    let original_hash = sha256_hex(&fs::read(&original_zip).unwrap());
+    let installed = run(
+        &[
+            OsStr::new("zip-install"),
+            original_zip.as_os_str(),
+            OsStr::new(&original_hash),
+            parent.as_os_str(),
+        ],
+        false,
+    );
+    assert_eq!(installed.code, 0, "{:?}", installed.stderr);
+    let previous = PathBuf::from(installed.stdout[0].strip_prefix("installation ").unwrap());
+    // The prior installation and the source game may contain newer data.
+    fs::write(previous.join("content/saves/Slot.dat"), SECOND_SAVE).unwrap();
+    let archived_game: BTreeMap<_, _> = snapshot(&game)
+        .into_iter()
+        .map(|(path, file)| {
+            (
+                path.strip_prefix(&game).unwrap().to_path_buf(),
+                file.map(|(_, _, bytes)| bytes),
+            )
+        })
+        .collect();
+    fs::write(game.join("Outer/saves/Slot.dat"), SECOND_SAVE).unwrap();
+    let pristine = snapshot(&owned);
+    let old_install = snapshot(&previous);
+    let original = fs::read(&original_zip).unwrap();
+    let original_identity = regular_identity(&fs::File::open(&original_zip).unwrap()).unwrap();
+    let before = snapshot(&parent);
+    let destination = parent.join(format!("zip-install-{}", ulid::Ulid::new()));
+    assert!(refused("archive-inspect", &[&alias], &[])
+        .contains("expected the full path of one file or directory"));
+    let inspect = accepted("archive-inspect", &[&archive], &[]);
+    let digest = inspect[0].strip_prefix("sha256 ").unwrap();
+    assert_eq!(digest, sha256_hex(&fs::read(&archive).unwrap()));
+    assert!(inspect.contains(&"archive includes in-game save Outer/saves".into()));
+    assert!(inspect.contains(&"file game/Outer/Thumbs.db".into()));
+    assert!(inspect.contains(&"directory game/Outer/EmptyDirectory".into()));
+    assert_eq!(snapshot(&parent), before);
+    let invoke = |package: &Path, digest: &str, target: &Path, interrupt| {
+        run(
+            &[
+                OsStr::new("archive-reinstall"),
+                package.as_os_str(),
+                OsStr::new(digest),
+                target.as_os_str(),
+            ],
+            interrupt,
+        )
+    };
+    let refused_install = |package: &Path, digest: &str, target: &Path| {
+        let output = invoke(package, digest, target, false);
+        assert_eq!(output.code, 1, "{:?}", output.stderr);
+        assert!(output.stdout.is_empty());
+        output.stderr.join("\n")
+    };
+    assert!(refused("archive-reinstall", &[&archive, &destination], &[]).contains("usage"));
+    assert!(refused_install(&alias, digest, &destination)
+        .contains("expected the full path of one file or directory"));
+    assert!(refused_install(&archive, "", &destination).contains("differs from selected"));
+    assert!(refused_install(&no_save, digest, &destination).contains("differs from selected"));
+    let changed = root.join("changed.zip");
+    fs::write(&changed, fs::read(&archive).unwrap()).unwrap();
+    let changed_inspect = accepted("archive-inspect", &[&changed], &[]);
+    let changed_digest = changed_inspect[0].strip_prefix("sha256 ").unwrap();
+    let replacement = fs::read(&no_save).unwrap();
+    fs::write(&changed, &replacement).unwrap();
+    assert!(
+        refused_install(&changed, changed_digest, &destination).contains("differs from selected")
+    );
+    assert_eq!(fs::read(&changed).unwrap(), replacement);
+    let bad = root.join("bad.zip");
+    let bad_bytes = generated_zip(&[
+        ("manifest.json", b"{}"),
+        ("game/", b""),
+        ("game/data.bin", NOTE),
+    ]);
+    fs::write(&bad, &bad_bytes).unwrap();
+    refused("archive-inspect", &[&bad], &[]);
+    refused_install(&bad, &sha256_hex(&bad_bytes), &destination);
+    assert!(refused("inspect", &[&archive], &[]).contains("GMM package envelope"));
+    let plain = run(
+        &[
+            OsStr::new("zip-install"),
+            archive.as_os_str(),
+            OsStr::new(digest),
+            parent.as_os_str(),
+        ],
+        false,
+    );
+    assert_eq!(plain.code, 1);
+    assert!(plain.stderr.join("\n").contains("GMM package envelope"));
+    for (name, error) in [
+        ("external.zip", "separate save restoration"),
+        ("save-only.zip", "save-only archive"),
+    ] {
+        let unsupported = owned.join("archives").join(name);
+        assert!(refused("archive-inspect", &[&unsupported], &[]).contains(error));
+        assert!(refused_install(
+            &unsupported,
+            &sha256_hex(&fs::read(&unsupported).unwrap()),
+            &destination
+        )
+        .contains(error));
+    }
+    assert!(refused_install(&archive, digest, &previous).contains("already exists"));
+    assert_eq!(snapshot(&parent), before);
+    assert_eq!(snapshot(&owned), pristine);
+    assert_eq!(fs::read(&bad).unwrap(), bad_bytes);
+
+    let cut = invoke(&archive, digest, &destination, true);
+    assert_eq!(cut.code, INTERRUPTED, "{:?}", cut.stderr);
+    assert!(!destination.try_exists().unwrap());
+    assert_eq!(count(&parent, "stage-zip-install-"), 1);
+    assert_eq!(count(&parent, "zip-install-"), 1);
+    let stage = parent.join(
+        names(&parent)
+            .into_iter()
+            .find(|name| name.starts_with("stage-zip-install-"))
+            .unwrap(),
+    );
+    assert!(refused("zip-candidates", &[&stage], &[]).contains("published installation"));
+    let stage_before = snapshot(&stage);
+    let done = invoke(&archive, digest, &destination, false);
+    assert_eq!(done.code, 0, "{:?}", done.stderr);
+    assert_eq!(
+        done.stdout[0],
+        format!("installation {}", destination.display())
+    );
+    assert!(done.stdout.contains(&"source format GMM archive v1".into()));
+    assert!(done.stdout.contains(&format!("archive sha256 {digest}")));
+    assert!(done
+        .stdout
+        .contains(&"archive includes in-game save Outer/saves".into()));
+    assert!(done
+        .stdout
+        .iter()
+        .all(|line| !line.starts_with("selected ")));
+    assert_eq!(count(&parent, "zip-install-"), 2);
+    assert_eq!(snapshot(&stage), stage_before);
+    let inventory = |path: &Path| -> BTreeMap<_, _> {
+        snapshot(path)
+            .into_iter()
+            .map(|(entry, file)| {
+                (
+                    entry.strip_prefix(path).unwrap().to_path_buf(),
+                    file.map(|(_, _, bytes)| bytes),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(inventory(&destination.join("content")), archived_game);
+    assert_eq!(
+        fs::read(destination.join("archive.zip")).unwrap(),
+        fs::read(&archive).unwrap()
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination.join("zip-install-v1.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt["archive_sha256"], digest);
+    assert_eq!(receipt["source_path"], archive.to_str().unwrap());
+    assert_eq!(receipt["gmm_archive_v1"]["included_in_game"], "Outer/saves");
+    assert_eq!(
+        accepted("zip-candidates", &[&destination], &[]),
+        done.stdout[1..]
+    );
+    assert!(refused("zip-play", &[&destination], &[]).contains("select an exact EXE"));
+    accepted("zip-select", &[&destination], &["Outer/bin/One.EXE"]);
+    assert!(refused("zip-play", &[&destination], &[]).contains("no trusted execution"));
+    let after = snapshot(&destination);
+    assert!(refused_install(&archive, digest, &destination).contains("already exists"));
+    assert_eq!(snapshot(&destination), after);
+
+    // An explicit no-save manifest also supplies the entire recorded game tree.
+    let no_save_destination = parent.join(format!("zip-install-{}", ulid::Ulid::new()));
+    let inspect_no_save = accepted("archive-inspect", &[&no_save], &[]);
+    let no_save_digest = inspect_no_save[0].strip_prefix("sha256 ").unwrap();
+    assert!(inspect_no_save.contains(&"archive declares no save".into()));
+    let done = invoke(&no_save, no_save_digest, &no_save_destination, false);
+    assert_eq!(done.code, 0, "{:?}", done.stderr);
+    assert!(done.stdout.contains(&"archive declares no save".into()));
+    assert!(done
+        .stdout
+        .iter()
+        .all(|line| !line.starts_with("selected ")));
+    assert_eq!(
+        inventory(&no_save_destination.join("content")),
+        archived_game
+    );
+    assert_eq!(count(&parent, "zip-install-"), 3);
+    assert_eq!(snapshot(&owned), pristine);
+    assert_eq!(snapshot(&previous), old_install);
+    assert_eq!(fs::read(&original_zip).unwrap(), original);
+    assert_eq!(
+        regular_identity(&fs::File::open(&original_zip).unwrap()).unwrap(),
+        original_identity
+    );
+}
+
+#[test]
+fn original_game_and_save_only_reinstall_requires_an_exact_confirmed_plan() {
+    use super::private;
+    use super::uninstall_archive::{self, Mode, SaveSelection};
+    use super::windows_files::AnchoredDir;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = TempDir::new().unwrap();
+    let root = exact(temporary.path());
+    let owned = private::create(&AnchoredDir::open(&root).unwrap(), "owned").unwrap();
+    let game = private::create(&owned, "game").unwrap();
+    let saves = private::create(&game, "Saved").unwrap();
+    private::create(&saves, "Empty").unwrap();
+    private::write_file(&saves, "Slot.dat", FIRST_SAVE).unwrap();
+    private::write_file(&saves, "zero.dat", b"").unwrap();
+    private::write_file(&saves, "Thumbs.db", NOTE).unwrap();
+    private::write_file(&saves, "not-a-candidate.exe", NOTE).unwrap();
+    private::create(&owned, "archives").unwrap();
+    drop((saves, game));
+    uninstall_archive::write(
+        &owned,
+        Mode::SaveOnly,
+        SaveSelection::Selected("game/Saved"),
+        "arbitrary-name.zip",
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    fs::write(root.join("owned/game/Saved/Slot.dat"), SECOND_SAVE).unwrap();
+    uninstall_archive::write(
+        &owned,
+        Mode::SaveOnly,
+        SaveSelection::Selected("game/Saved"),
+        "changed.zip",
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    uninstall_archive::write(
+        &owned,
+        Mode::GameAndSave,
+        SaveSelection::NoSave,
+        "full.zip",
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    drop(owned);
+
+    let owned = root.join("owned");
+    let inputs = root.join("inputs");
+    fs::create_dir(&inputs).unwrap();
+    let parent = root.join("installations");
+    fs::create_dir(&parent).unwrap();
+    let game = inputs.join("original.zip");
+    let original = generated_zip(&[
+        ("Outer/bin/One.exe", NOTE),
+        ("Outer/data/level.txt", LEVEL),
+        ("Outer/empty/", b""),
+        ("Outer/Thumbs.db", NOTE),
+    ]);
+    fs::write(&game, &original).unwrap();
+    let different_game = inputs.join("different.zip");
+    fs::write(
+        &different_game,
+        generated_zip(&[("Outer/bin/One.exe", LEVEL)]),
+    )
+    .unwrap();
+    let archive = owned.join("archives").join("arbitrary-name.zip");
+    let changed_archive = owned.join("archives").join("changed.zip");
+    let full = owned.join("archives").join("full.zip");
+    assert_eq!(game.as_os_str(), exact(&game).as_os_str());
+    assert_eq!(archive.as_os_str(), exact(&archive).as_os_str());
+
+    let save_location = "Outer/Profile/Slot";
+    let choice = ["--save", archive.to_str().unwrap(), save_location];
+    let new_child = || parent.join(format!("zip-install-{}", ulid::Ulid::new()));
+    let confirmation = |output: &[String]| {
+        output
+            .last()
+            .unwrap()
+            .strip_prefix("confirmation sha256 ")
+            .unwrap()
+            .to_owned()
+    };
+    let plan = |game: &Path, target: &Path, choice: &[&str]| {
+        accepted("zip-reinstall-plan", &[game, target], choice)
+    };
+    let invoke = |game: &Path, target: &Path, digest: &str, choice: &[&str], interrupt| {
+        let mut extra = vec![digest];
+        extra.extend_from_slice(choice);
+        run(&words("zip-reinstall", &[game, target], &extra), interrupt)
+    };
+    let refusal = |game: &Path, target: &Path, digest: &str, choice: &[&str]| {
+        let output = invoke(game, target, digest, choice, false);
+        assert_eq!(output.code, 1, "{:?}", output.stderr);
+        assert!(output.stdout.is_empty());
+        output.stderr.join("\n")
+    };
+
+    let first = new_child();
+    let before = snapshot(&parent);
+    let source_before = snapshot(&owned);
+    let input_before = snapshot(&inputs);
+    assert!(refused("zip-reinstall-plan", &[&game, &first], &[]).contains("explicitly choose"));
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&game, &first],
+        &["--save", full.to_str().unwrap(), save_location]
+    )
+    .contains("save-only"));
+    assert!(
+        refused("zip-reinstall-plan", &[&full, &first], &["--without-save"])
+            .contains("GMM package envelope")
+    );
+    for path in [
+        "",
+        "../Saved",
+        "C:/Saved",
+        "/Saved",
+        "Outer\\Saved",
+        "Outer/NUL",
+        "Outer/Slot.",
+    ] {
+        refused(
+            "zip-reinstall-plan",
+            &[&game, &first],
+            &["--save", archive.to_str().unwrap(), path],
+        );
+    }
+    let preview = plan(&game, &first, &choice);
+    assert!(preview.contains(&format!("game sha256 {}", sha256_hex(&original))));
+    assert!(preview.contains(&format!(
+        "save archive sha256 {}",
+        sha256_hex(&fs::read(&archive).unwrap())
+    )));
+    assert!(preview.contains(&format!("save destination content/{save_location}")));
+    assert!(preview.contains(&"save destination chosen by explicit selection".into()));
+    assert!(preview.contains(&format!("file {save_location}/Slot.dat")));
+    let digest = confirmation(&preview);
+    assert_eq!(digest.len(), 64);
+    assert!(refusal(&game, &first, "", &choice).contains("plan changed"));
+    assert!(refusal(&game, &first, &digest, &["--without-save"]).contains("plan changed"));
+    assert!(refusal(
+        &game,
+        &first,
+        &digest,
+        &["--save", archive.to_str().unwrap(), "Other"]
+    )
+    .contains("plan changed"));
+    assert!(refusal(&different_game, &first, &digest, &choice).contains("plan changed"));
+    assert!(refusal(&game, &new_child(), &digest, &choice).contains("plan changed"));
+    assert_eq!(snapshot(&parent), before);
+
+    let replaceable = inputs.join("selected-save.zip");
+    fs::write(&replaceable, fs::read(&archive).unwrap()).unwrap();
+    let replaceable_choice = ["--save", replaceable.to_str().unwrap(), save_location];
+    let changed_target = new_child();
+    let selected_digest = confirmation(&plan(&game, &changed_target, &replaceable_choice));
+    let replacement = fs::read(&changed_archive).unwrap();
+    fs::write(&replaceable, &replacement).unwrap();
+    assert!(refusal(
+        &game,
+        &changed_target,
+        &selected_digest,
+        &replaceable_choice
+    )
+    .contains("plan changed"));
+    assert_eq!(fs::read(&replaceable).unwrap(), replacement);
+    let replaceable_before = snapshot(&inputs);
+    for (path, data) in &input_before {
+        assert_eq!(replaceable_before.get(path), Some(data));
+    }
+
+    // Interruption leaves the complete owned stage, but publishes nothing.
+    let cut = invoke(&game, &first, &digest, &choice, true);
+    assert_eq!(cut.code, INTERRUPTED, "{:?}", cut.stderr);
+    assert!(!first.try_exists().unwrap());
+    assert_eq!(count(&parent, "zip-install-"), 0);
+    assert_eq!(count(&parent, "stage-zip-install-"), 1);
+    let stage = parent.join(names(&parent).into_iter().next().unwrap());
+    let staged = snapshot(&stage);
+    assert!(refused("zip-candidates", &[&stage], &[]).contains("published installation"));
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&game, &new_child()],
+        &[
+            "--history",
+            archive.to_str().unwrap(),
+            stage.to_str().unwrap()
+        ]
+    )
+    .contains("published installation"));
+    let installed = invoke(&game, &first, &digest, &choice, false);
+    assert_eq!(installed.code, 0, "{:?}", installed.stderr);
+    assert!(installed
+        .stdout
+        .contains(&format!("imported save content/{save_location}")));
+    assert!(installed
+        .stdout
+        .contains(&"selected Outer/bin/One.exe".into()));
+    assert!(!installed
+        .stdout
+        .iter()
+        .any(|line| line.contains("not-a-candidate.exe")));
+    assert!(refused("zip-play", &[&first], &[]).contains("no trusted execution"));
+    assert_eq!(count(&parent, "zip-install-"), 1);
+    assert_eq!(snapshot(&stage), staged);
+
+    let inventory = |path: &Path| -> BTreeMap<_, _> {
+        snapshot(path)
+            .into_iter()
+            .map(|(entry, file)| {
+                (
+                    entry.strip_prefix(path).unwrap().to_path_buf(),
+                    file.map(|(_, _, bytes)| bytes),
+                )
+            })
+            .collect()
+    };
+    let expected_game = BTreeMap::from([
+        (PathBuf::from("Outer"), None),
+        (PathBuf::from("Outer/bin"), None),
+        (PathBuf::from("Outer/bin/One.exe"), Some(NOTE.to_vec())),
+        (PathBuf::from("Outer/data"), None),
+        (PathBuf::from("Outer/data/level.txt"), Some(LEVEL.to_vec())),
+        (PathBuf::from("Outer/empty"), None),
+        (PathBuf::from("Outer/Thumbs.db"), Some(NOTE.to_vec())),
+    ]);
+    let mut expected = expected_game.clone();
+    expected.extend([
+        (PathBuf::from("Outer/Profile"), None),
+        (PathBuf::from(save_location), None),
+        (PathBuf::from(format!("{save_location}/Empty")), None),
+        (
+            PathBuf::from(format!("{save_location}/Slot.dat")),
+            Some(FIRST_SAVE.to_vec()),
+        ),
+        (
+            PathBuf::from(format!("{save_location}/zero.dat")),
+            Some(Vec::new()),
+        ),
+        (
+            PathBuf::from(format!("{save_location}/Thumbs.db")),
+            Some(NOTE.to_vec()),
+        ),
+        (
+            PathBuf::from(format!("{save_location}/not-a-candidate.exe")),
+            Some(NOTE.to_vec()),
+        ),
+    ]);
+    assert_eq!(inventory(&first.join("content")), expected);
+    assert_eq!(fs::read(first.join("archive.zip")).unwrap(), original);
+    assert_eq!(
+        fs::read(first.join("save-archive.zip")).unwrap(),
+        fs::read(&archive).unwrap()
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(first.join("zip-install-v1.json")).unwrap()).unwrap();
+    assert_eq!(receipt["archive_sha256"], sha256_hex(&original));
+    assert_eq!(
+        receipt["save_import"]["imported"]["archive_sha256"],
+        sha256_hex(&fs::read(&archive).unwrap())
+    );
+    assert_eq!(
+        receipt["save_import"]["imported"]["destination"],
+        save_location
+    );
+
+    // A genuine completed receipt binds both exact archive digests and the
+    // destination. Newer live save bytes in the old installation stay there.
+    fs::write(
+        first.join("content").join(save_location).join("Slot.dat"),
+        SECOND_SAVE,
+    )
+    .unwrap();
+    let old_before = snapshot(&first);
+    let nested = first.join(format!("zip-install-{}", ulid::Ulid::new()));
+    assert!(refused("zip-reinstall-plan", &[&game, &nested], &choice)
+        .contains("outside previous installations"));
+    let matching = new_child();
+    let history = [
+        "--history",
+        archive.to_str().unwrap(),
+        first.to_str().unwrap(),
+    ];
+    let preview = plan(&game, &matching, &history);
+    assert!(preview.contains(&format!("save destination content/{save_location}")));
+    assert!(preview.contains(&"save destination chosen by checked local history".into()));
+    let matching_digest = confirmation(&preview);
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&different_game, &matching],
+        &history
+    )
+    .contains("does not match both"));
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&game, &matching],
+        &[
+            "--history",
+            changed_archive.to_str().unwrap(),
+            first.to_str().unwrap()
+        ]
+    )
+    .contains("does not match both"));
+    assert!(refusal(&game, &matching, &matching_digest, &choice).contains("plan changed"));
+    let installed = invoke(&game, &matching, &matching_digest, &history, false);
+    assert_eq!(installed.code, 0, "{:?}", installed.stderr);
+    assert_eq!(inventory(&matching.join("content")), expected);
+    let restored = fs::read(
+        matching
+            .join("content")
+            .join(save_location)
+            .join("Slot.dat"),
+    )
+    .unwrap();
+    assert_eq!(restored, FIRST_SAVE);
+    evidence(&format!(
+        "save-only readback bytes={} hex={} sha256={}",
+        restored.len(),
+        restored
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(""),
+        sha256_hex(&restored)
+    ));
+    assert!(refusal(&game, &first, &digest, &choice).contains("already exists"));
+    assert_eq!(snapshot(&first), old_before);
+
+    // Existing paths (including empty directories, implicit parents, case
+    // aliases and normally filtered files) refuse without starting a stage.
+    let conflict = inputs.join("conflict.zip");
+    fs::write(
+        &conflict,
+        generated_zip(&[
+            ("Outer/bin/One.exe", NOTE),
+            ("Outer/Profile/Slot/Slot.dat", SECOND_SAVE),
+            ("Outer/Empty/", b""),
+            ("Outer/Thumbs.db", NOTE),
+        ]),
+    )
+    .unwrap();
+    let conflict_target = new_child();
+    let before_collision = snapshot(&parent);
+    for path in [
+        save_location,
+        "outer/profile/slot",
+        "Outer/Profile",
+        "Outer/Empty",
+        "Outer/Thumbs.db",
+    ] {
+        assert!(refused(
+            "zip-reinstall-plan",
+            &[&conflict, &conflict_target],
+            &["--save", archive.to_str().unwrap(), path]
+        )
+        .contains("already supplies"));
+    }
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&conflict, &conflict_target],
+        &[
+            "--save",
+            archive.to_str().unwrap(),
+            "Outer/bin/One.exe/child"
+        ]
+    )
+    .contains("file above"));
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&conflict, &conflict_target],
+        &["--save", archive.to_str().unwrap(), "outer/Other"]
+    )
+    .contains("case-insensitive collision"));
+    assert!(
+        refusal(&conflict, &conflict_target, &matching_digest, &choice)
+            .contains("already supplies")
+    );
+    assert_eq!(snapshot(&parent), before_collision);
+    let conflict_before = snapshot(&inputs);
+    let skip = ["--without-save"];
+    let preview = plan(&conflict, &conflict_target, &skip);
+    assert!(preview.contains(&"install without importing a save".into()));
+    let skipped = invoke(
+        &conflict,
+        &conflict_target,
+        &confirmation(&preview),
+        &skip,
+        false,
+    );
+    assert_eq!(skipped.code, 0, "{:?}", skipped.stderr);
+    assert!(skipped
+        .stdout
+        .contains(&"installed without importing a save".into()));
+    assert_eq!(
+        fs::read(
+            conflict_target
+                .join("content")
+                .join(save_location)
+                .join("Slot.dat")
+        )
+        .unwrap(),
+        SECOND_SAVE
+    );
+    assert!(!conflict_target
+        .join("save-archive.zip")
+        .try_exists()
+        .unwrap());
+    assert!(refused(
+        "zip-reinstall-plan",
+        &[&game, &new_child()],
+        &[
+            "--history",
+            archive.to_str().unwrap(),
+            conflict_target.to_str().unwrap()
+        ]
+    )
+    .contains("no completed save import"));
+    let no_save = new_child();
+    let skipped = invoke(
+        &game,
+        &no_save,
+        &confirmation(&plan(&game, &no_save, &skip)),
+        &skip,
+        false,
+    );
+    assert_eq!(skipped.code, 0, "{:?}", skipped.stderr);
+    assert_eq!(inventory(&no_save.join("content")), expected_game);
+    assert_eq!(count(&parent, "zip-install-"), 4);
+    assert_eq!(count(&parent, "stage-zip-install-"), 1);
+    assert_eq!(snapshot(&stage), staged);
+    assert_eq!(snapshot(&first), old_before);
+    assert_eq!(snapshot(&owned), source_before);
+    assert_eq!(snapshot(&inputs), conflict_before);
+}
