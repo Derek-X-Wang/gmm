@@ -50,6 +50,7 @@ const ARCHIVE: &str = "archive.zip";
 const RECEIPT: &str = "receipt.json";
 const SAVE_PREFIX: &str = "save-";
 const COPY_PREFIX: &str = "copy-";
+const FOLDER_SAVE_REQUIRED: &str = "folder-save-required-v1";
 /// Test switch: end the process after a stage is complete, before its publish.
 const INTERRUPT: &str = "GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH";
 const INTERRUPTED: i32 = 77;
@@ -527,6 +528,11 @@ impl State {
     /// The backup ID printed by `backup` is the input to a later handoff.
     pub fn prepare_folder(&self, save: &Path) -> Result<()> {
         let _game = self.game()?;
+        // Once a save was selected, a failed backup must not make the
+        // no-save choice available. Keep the marker even when backup fails.
+        if self.root().is_proven_absent(FOLDER_SAVE_REQUIRED)? {
+            private::write_file(self.root(), FOLDER_SAVE_REQUIRED, b"save required\n")?;
+        }
         self.backup(save, "folder").map_err(|error| {
             format!(
                 "selected save could not be backed up (one file outside state required): {error}"
@@ -543,8 +549,12 @@ impl State {
         selection: FolderSave<'_>,
         open: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
+        let save_required = !self.root().is_proven_absent(FOLDER_SAVE_REQUIRED)?;
         let protected = match selection {
             FolderSave::Backup(id) => {
+                if !save_required {
+                    return Err("select and prepare a save before opening the folder".into());
+                }
                 backup_id(id)?;
                 let backup = self.save_at(id, id)?;
                 let source = Source::open(Path::new(&backup.record.source_path))?;
@@ -560,7 +570,15 @@ impl State {
                 }
                 Some((backup, source))
             }
-            FolderSave::NoSaveYet => None,
+            FolderSave::NoSaveYet => {
+                if save_required {
+                    return Err(
+                        "a save was selected; prepare a verified backup before opening the folder"
+                            .into(),
+                    );
+                }
+                None
+            }
         };
 
         let game_dir = self.root().open_child_dir(GAME)?;

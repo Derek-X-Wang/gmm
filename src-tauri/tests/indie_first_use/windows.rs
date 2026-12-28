@@ -289,11 +289,34 @@ fn folder_handoff_checks_the_import_and_explicit_save_choice() {
     ));
     opened.clear();
 
+    let extra = content.join("new.txt");
+    fs::write(&extra, b"added after import").unwrap();
+    assert!(handoff(FolderSave::NoSaveYet, &mut opened)
+        .unwrap_err()
+        .to_string()
+        .contains("imported game changed"));
+    assert!(opened.is_empty());
+    fs::remove_file(extra).unwrap();
+    assert_eq!(snapshot(&state), imported);
+
     // A selected save which does not exist cannot create a backup or handoff.
     assert!(refused("prepare-folder", &[&state, &save], &[]).contains("selected save"));
     assert!(handoff(FolderSave::Backup("save-folder-invalid"), &mut opened).is_err());
+    assert!(handoff(FolderSave::NoSaveYet, &mut opened)
+        .unwrap_err()
+        .to_string()
+        .contains("a save was selected"));
     assert!(opened.is_empty());
-    assert_eq!(snapshot(&state), imported);
+    let marked = snapshot(&state);
+    assert_eq!(marked.len(), imported.len() + 1);
+    for (path, entry) in &imported {
+        assert_eq!(marked.get(path), Some(entry), "preserved {path:?}");
+    }
+    assert_eq!(
+        fs::read(state.join("folder-save-required-v1")).unwrap(),
+        b"save required\n"
+    );
+    assert_eq!(snapshot(&inputs), inspected);
     fs::write(&save, b"").unwrap();
     assert!(refused("prepare-folder", &[&state, &save], &[]).contains("empty"));
     fs::write(&save, FIRST_SAVE).unwrap();
@@ -368,7 +391,10 @@ fn folder_handoff_checks_the_import_and_explicit_save_choice() {
     fs::write(&level, b"changed level").unwrap();
     let changed = snapshot(&state);
     assert!(refused("prepare-folder", &[&state, &save], &[]).contains("imported game changed"));
-    assert!(handoff(FolderSave::Backup(&backup), &mut opened).is_err());
+    assert!(handoff(FolderSave::Backup(&backup), &mut opened)
+        .unwrap_err()
+        .to_string()
+        .contains("imported game changed"));
     assert!(handoff(FolderSave::NoSaveYet, &mut opened).is_err());
     assert!(opened.is_empty());
     assert_eq!(snapshot(&state), changed);
