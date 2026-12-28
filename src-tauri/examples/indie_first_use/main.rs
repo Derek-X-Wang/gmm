@@ -7,6 +7,12 @@ mod flow;
 #[cfg(windows)]
 mod private;
 #[cfg(windows)]
+#[allow(dead_code)] // The save-only reader is covered by its own tests.
+mod reinstall_archive;
+#[cfg(windows)]
+#[allow(dead_code)] // The archive writer remains available only to synthetic tests.
+mod uninstall_archive;
+#[cfg(windows)]
 #[path = "../../tests/support/windows_files.rs"]
 mod windows_files;
 #[cfg(windows)]
@@ -34,6 +40,12 @@ fn run() -> flow::Result<()> {
             println!("installation {}", child.display());
             install_play::list(&child)
         }
+        ["archive-inspect", zip] => install_play::inspect_archive(Path::new(zip)),
+        ["archive-reinstall", zip, sha256, destination] => {
+            let child = install_play::reinstall(Path::new(zip), sha256, Path::new(destination))?;
+            println!("installation {}", child.display());
+            install_play::list(&child)
+        }
         ["zip-candidates", child] => install_play::list(Path::new(child)),
         ["zip-select", child, program] => install_play::select(Path::new(child), program),
         ["zip-play", child] => install_play::play(Path::new(child)),
@@ -58,7 +70,8 @@ fn run() -> flow::Result<()> {
                   import STATE_DIR ZIP SHA256 | launch STATE_DIR PROGRAM | \
                   backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR | \
                   copy-backup STATE_DIR BACKUP_ID | zip-install ZIP SHA256 PARENT | \
-                  zip-candidates CHILD | zip-select CHILD PROGRAM | zip-play CHILD"
+                  zip-candidates CHILD | zip-select CHILD PROGRAM | zip-play CHILD | \
+                  archive-inspect ARCHIVE | archive-reinstall ARCHIVE SHA256 NEW_CHILD"
             .into()),
     }
 }

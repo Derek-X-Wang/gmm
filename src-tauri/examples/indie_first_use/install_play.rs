@@ -2,7 +2,10 @@
 //! The command path validates the selected image, but cannot execute it.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use crate::reinstall_archive::{self, ExternalDestination, Payload, SaveNeed, VerifiedArchive};
 
 const INSTALL_RECEIPT: &str = "zip-install-v1.json";
 const SELECTION: &str = "zip-selection-v1.json";
@@ -27,6 +30,15 @@ struct Installation {
     content: FileIdentity,
     candidates: Vec<Candidate>,
     preselected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gmm_archive_v1: Option<ArchiveSave>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ArchiveSave {
+    NoSave,
+    IncludedInGame(String),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,12 +95,12 @@ fn candidates(content: &AnchoredDir, tree: &Tree) -> Result<Vec<Candidate>> {
 /// selected parent. This is the reusable ZIP install entry point. No archive
 /// format or save location is inferred here.
 pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathBuf> {
-    let mut source = Source::open(zip)?;
+    let source = Source::open(zip)?;
     let archive_sha256 = sha256_hex(&source.bytes);
     if archive_sha256 != expected_sha256 {
         return Err("this is not the inspected ZIP".into());
     }
-    archive::check(&source.bytes)?;
+    check_plain_zip(&source.bytes)?;
     let planned = plan(zip)?;
     let parent = Held::open(parent)?;
     let token = Ulid::new();
@@ -106,16 +118,181 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
     if tree.directories != planned.0 || !tree.files.iter().map(|f| &f.path).eq(&planned.1) {
         return Err("the extracted files are not the planned ones".into());
     }
+    publish(
+        source,
+        parent,
+        &stage_name,
+        &final_name,
+        StagedInstall {
+            stage,
+            content,
+            pin,
+            tree,
+        },
+        None,
+    )
+}
+
+/// Inspect the held bytes using the archive reader. This command only prints
+/// a confirmable digest for the supported full-package modes.
+pub fn inspect_archive(zip: &Path) -> Result<()> {
+    let source = Source::open(zip)?;
+    let (verified, save) = full_archive(&source, &sha256_hex(&source.bytes))?;
+    println!("sha256 {}", sha256_hex(&source.bytes));
+    print_save(&save);
+    for (path, payload) in verified.payload() {
+        let kind = match payload {
+            Payload::Directory => "directory",
+            Payload::File(_) => "file",
+        };
+        println!("{kind} {path}");
+    }
+    Ok(())
+}
+
+fn full_archive(source: &Source, expected_sha256: &str) -> Result<(VerifiedArchive, ArchiveSave)> {
+    let (verified, needs) = reinstall_archive::read_saved(
+        Some(expected_sha256),
+        Some(&source.bytes),
+        None,
+        ExternalDestination::Unchosen,
+    )?;
+    if !needs.new_game {
+        return Err("save-only archive is unsupported; nothing restored".into());
+    }
+    let save = match needs.save {
+        SaveNeed::NoSave => ArchiveSave::NoSave,
+        SaveNeed::IncludedInGame(path) => ArchiveSave::IncludedInGame(path),
+        _ => return Err("separate save restoration is unsupported; nothing restored".into()),
+    };
+    Ok((verified, save))
+}
+
+fn print_save(save: &ArchiveSave) {
+    match save {
+        ArchiveSave::NoSave => println!("archive declares no save"),
+        ArchiveSave::IncludedInGame(path) => println!("archive includes in-game save {path}"),
+    }
+}
+
+/// The output is explicitly chosen, absent, and uses the same receipt and
+/// published-child naming contract as an ordinary fresh ZIP installation.
+pub fn reinstall(zip: &Path, expected_sha256: &str, destination: &Path) -> Result<PathBuf> {
+    let source = Source::open(zip)?;
+    let (verified, save) = full_archive(&source, expected_sha256)?;
+    let (parent, final_name) = split(destination)?;
+    installation_name(final_name)?;
+    let parent = Held::open(parent)?;
+    if !parent.dir.is_proven_absent(final_name)? {
+        return Err("installation child already exists".into());
+    }
+    let stage_name = format!("stage-zip-install-{}", Ulid::new());
+    let stage = private::create(&parent.dir, &stage_name)?;
+    let content = private::create(&stage, CONTENT)?;
+    let (pin, _) = write_archive_file(&stage, ARCHIVE, &source.bytes)?;
+    let tree = stage_archive_game(&content, &verified)?;
+    publish(
+        source,
+        parent,
+        &stage_name,
+        final_name,
+        StagedInstall {
+            stage,
+            content,
+            pin,
+            tree,
+        },
+        Some(save),
+    )
+}
+
+/// The portable payload may contain saves. Use the existing explicit private
+/// file policy, then hold and recheck the exact created file until staging is
+/// verified. A new name or changed content cannot stand in for that write.
+fn write_archive_file(dir: &AnchoredDir, name: &str, bytes: &[u8]) -> Result<(File, Fingerprint)> {
+    let written = private::write_file(dir, name, bytes)?;
+    let pin = private::open_file(dir, name)?;
+    let (actual, readback) = read_open_regular(&pin)?;
+    if actual != written || readback != bytes {
+        return Err("staged archive file differs from its verified write".into());
+    }
+    Ok((pin, actual))
+}
+
+/// The reader already verified every entry, including explicit parents.
+/// Strip exactly the game root and create every entry once, using those bytes.
+fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Result<Tree> {
+    let mut directories = BTreeMap::new();
+    let mut files = Vec::new();
+    let mut pins = Vec::new();
+    for (path, payload) in verified.payload() {
+        if path == "game" && *payload == Payload::Directory {
+            continue;
+        }
+        let relative = path
+            .strip_prefix("game/")
+            .ok_or("unexpected non-game payload")?;
+        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        let parent = if parent.is_empty() {
+            content
+        } else {
+            directories
+                .get(parent)
+                .ok_or("verified parent directory is missing")?
+        };
+        match payload {
+            Payload::Directory => {
+                let dir = private::create(parent, name)?;
+                directories.insert(relative.to_owned(), dir);
+            }
+            Payload::File(bytes) => {
+                let (pin, file) = write_archive_file(parent, name, bytes)?;
+                pins.push(pin);
+                files.push(GameFile {
+                    path: relative.to_owned(),
+                    file,
+                });
+            }
+        }
+    }
+    let tree = Tree::hold(content)?;
+    if !tree.directories.iter().eq(directories.keys()) || tree.files != files {
+        return Err("staged game differs from verified archive inventory or bytes".into());
+    }
+    Ok(tree)
+}
+
+struct StagedInstall {
+    stage: AnchoredDir,
+    content: AnchoredDir,
+    pin: File,
+    tree: Tree,
+}
+
+fn publish(
+    mut source: Source,
+    parent: Held,
+    stage_name: &str,
+    final_name: &str,
+    staged: StagedInstall,
+    gmm_archive_v1: Option<ArchiveSave>,
+) -> Result<PathBuf> {
+    let StagedInstall {
+        stage,
+        content,
+        pin,
+        tree,
+    } = staged;
     let candidates = candidates(&content, &tree)?;
     let preselected = match candidates.as_slice() {
         [sole] => Some(sole.path.clone()),
         _ => None,
     };
-    let root_path = parent.dir.path.join(&final_name);
+    let root_path = parent.dir.path.join(final_name);
     let installation = Installation {
         source_path: source.path.clone(),
         source: source.identity,
-        archive_sha256,
+        archive_sha256: sha256_hex(&source.bytes),
         parent_path: parent.dir.canonical.clone(),
         parent: parent.dir.identity,
         root_path: root_path.to_str().ok_or("non-Unicode install path")?.into(),
@@ -123,10 +300,15 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
         content: content.identity,
         candidates,
         preselected,
+        gmm_archive_v1,
     };
     source.check_unchanged()?;
     let bytes = serde_json::to_vec(&installation)?;
     let receipt = private::write_file(&stage, INSTALL_RECEIPT, &bytes)?;
+    let expected_tree = installation
+        .gmm_archive_v1
+        .as_ref()
+        .map(|_| (tree.directories.clone(), tree.files.clone()));
     drop((tree, pin, content, stage));
 
     if std::env::var_os(INTERRUPT).is_some() {
@@ -139,7 +321,7 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
     for attempt in 1.. {
         match parent
             .dir
-            .rename_no_overwrite(&stage_name, installation.root, true, &final_name)
+            .rename_no_overwrite(stage_name, installation.root, true, final_name)
         {
             Ok(()) => break,
             Err(RenameError::Collision { .. }) => {
@@ -164,7 +346,32 @@ pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathB
     if opened.record != installation || opened.receipt != receipt {
         return Err("the published installation changed".into());
     }
+    if let Some((directories, files)) = expected_tree {
+        let archive_copy = private::open_file(&opened.root.dir, ARCHIVE)?;
+        let (_, archive_bytes) = read_open_regular(&archive_copy)?;
+        if archive_bytes != source.bytes {
+            return Err("published archive copy differs from verified source".into());
+        }
+        let content = private::open_directory(&opened.root.dir, CONTENT)?;
+        let tree = Tree::hold(&content)?;
+        if content.identity != installation.content
+            || tree.directories != directories
+            || tree.files != files
+        {
+            return Err("published game differs from verified archive inventory or bytes".into());
+        }
+    }
     Ok(path)
+}
+
+fn installation_name(name: &str) -> Result<()> {
+    let token = name
+        .strip_prefix("zip-install-")
+        .ok_or("expected a published installation child")?;
+    if !Ulid::from_string(token).is_ok_and(|parsed| parsed.to_string() == token) {
+        return Err("expected a published installation child".into());
+    }
+    Ok(())
 }
 
 struct Installed {
@@ -177,12 +384,7 @@ struct Installed {
 impl Installed {
     fn open(path: &Path) -> Result<Self> {
         let (parent_path, name) = split(path)?;
-        let token = name
-            .strip_prefix("zip-install-")
-            .ok_or("expected a published installation child")?;
-        if !Ulid::from_string(token).is_ok_and(|parsed| parsed.to_string() == token) {
-            return Err("expected a published installation child".into());
-        }
+        installation_name(name)?;
         let root = Held::open(path)?;
         private::verify(&root.dir)?;
         let receipt_handle = private::open_file(&root.dir, INSTALL_RECEIPT)?;
@@ -317,6 +519,11 @@ struct Pinned {
 pub fn list(path: &Path) -> Result<()> {
     let install = Installed::open(path)?;
     println!("source {}", install.record.source_path);
+    if let Some(save) = &install.record.gmm_archive_v1 {
+        println!("source format GMM archive v1");
+        println!("archive sha256 {}", install.record.archive_sha256);
+        print_save(save);
+    }
     println!("parent {}", install.record.parent_path);
     println!(
         "installed {}",

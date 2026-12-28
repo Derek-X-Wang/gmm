@@ -110,5 +110,27 @@ ancestor directories and installation ownership. It always refuses actual
 execution in this experimental command build. Only the integration test can
 exercise the known inert generated fixture using an owned process handle.
 There is no save, backup or full-installed-tree prerequisite for this action.
-A later fresh install gets a fresh child and selection. Reinstall and changing
-an already recorded selection are deferred.
+A later fresh install gets a fresh child and selection. Changing an already
+recorded selection is deferred.
+
+## Full GMM archive experiment
+
+`archive-inspect ARCHIVE` verifies the version-1 package and prints its digest,
+relative entries, and declared save mode. Confirm that digest explicitly with
+`archive-reinstall ARCHIVE SHA256 NEW_CHILD`, where `NEW_CHILD` is an absent
+full path below an existing local NTFS directory, named `zip-install-<ULID>`
+with a fresh canonical ULID. The digest is checked against the held input bytes.
+Only a full game archive with an in-game save or an explicit no-save declaration
+is supported. Separate saves and save-only archives are refused before staging.
+
+The full package uses its verified inventory directly. Every entry under `game/`
+is created under `content/`, including empty directories and files and names
+that the ordinary ZIP importer would filter. A private copy of the package and
+a receipt naming the package's source identity, digest and declared save mode
+accompany the new installation. Old installations and the original archive are
+preserved. An occupied destination is refused. If readback fails after
+publication, the new child remains for inspection and the command reports
+failure. Listing and selection use the same fresh installation receipt as
+`zip-install`; the experimental Play command still always refuses execution.
+The ordinary ZIP commands reserve `manifest.json` with an explicit `game/` or
+`save/` root for the archive reader.
