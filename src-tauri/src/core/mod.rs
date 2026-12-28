@@ -46,6 +46,8 @@ pub mod window_state;
 #[cfg(windows)]
 mod windows_directory_delete;
 pub mod zip_import;
+#[cfg(windows)]
+pub mod zip_locations;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
