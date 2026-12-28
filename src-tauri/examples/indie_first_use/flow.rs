@@ -34,6 +34,9 @@ use crate::windows_files::{
 use crate::windows_process::{Fixture, Job};
 use crate::{archive, private};
 
+#[path = "install_play.rs"]
+pub mod install_play;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const STATE: &str = "first-use-state-v1.json";
@@ -301,6 +304,21 @@ impl Tree {
     }
 }
 
+/// The portable GMM package envelope is reserved for the verified reader.
+/// Refuse it before the ordinary importer can normalize or filter its entries.
+fn check_plain_zip(bytes: &[u8]) -> Result<()> {
+    archive::check(bytes)?;
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let has_manifest = zip.file_names().any(|name| name == "manifest.json");
+    let has_root = zip
+        .file_names()
+        .any(|name| name == "game/" || name == "save/");
+    if has_manifest && has_root {
+        return Err("GMM package envelope requires archive-inspect and archive-reinstall".into());
+    }
+    Ok(())
+}
+
 /// What an archive will create: directories, then files, sorted. Its caller has
 /// run `archive::check`, so the entries read here are few and short.
 fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -336,7 +354,7 @@ fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
 /// Read and check a ZIP. Writes nothing.
 pub fn inspect(zip: &Path) -> Result<()> {
     let source = Source::open(zip)?;
-    archive::check(&source.bytes)?;
+    check_plain_zip(&source.bytes)?;
     // The source cannot change while it is held, so opening it again is safe.
     let (_, files) = plan(zip)?;
     println!("sha256 {}", sha256_hex(&source.bytes));
@@ -465,7 +483,7 @@ impl State {
         if archive_sha256 != expected_sha256 {
             return Err(format!("this is not the inspected ZIP: sha256 {archive_sha256}").into());
         }
-        archive::check(&source.bytes)?;
+        check_plain_zip(&source.bytes)?;
         plan(zip)?;
 
         let (stage_name, stage, content) = self.stage()?;
