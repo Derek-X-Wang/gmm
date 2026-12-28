@@ -97,6 +97,15 @@ pub fn owned_handle(handle: HANDLE, what: &str) -> OwnedHandle {
 
 pub struct Job(OwnedHandle);
 
+#[repr(C)]
+struct BasicAccounting {
+    times: [i64; 4],
+    page_faults: u32,
+    total: u32,
+    active: u32,
+    terminated: u32,
+}
+
 impl Job {
     pub fn create_owned() -> Self {
         // SAFETY: null attributes create an unnamed, non-inheritable job.
@@ -128,34 +137,54 @@ impl Job {
         // SAFETY: both handles are live and owned by this process.
         let ok = unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) };
         assert_ne!(ok, 0, "assign child to job: {}", io::Error::last_os_error());
-        let mut inside = 0;
-        // SAFETY: both handles are live and `inside` is valid output storage.
-        let checked = unsafe { IsProcessInJob(process, self.0.as_raw_handle(), &mut inside) };
-        assert_ne!(
-            checked,
-            0,
-            "verify job membership: {}",
-            io::Error::last_os_error()
-        );
-        assert_ne!(inside, 0, "child must be verified inside isolated job");
+        assert!(self.contains(process).expect("verify job membership"));
     }
 
-    /// Every process that was ever in this job, including exited ones.
-    pub fn total_processes(&self) -> u32 {
-        // Four 64-bit times, then page faults, total, active and terminated.
-        let mut accounting = [0u64; 6];
+    pub fn handle(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+
+    pub fn contains(&self, process: HANDLE) -> io::Result<bool> {
+        let mut inside = 0;
+        // SAFETY: both handles are live and `inside` is writable.
+        if unsafe { IsProcessInJob(process, self.handle(), &mut inside) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(inside != 0)
+    }
+
+    fn accounting(&self) -> io::Result<BasicAccounting> {
+        // SAFETY: every field is an integer.
+        let mut accounting: BasicAccounting = unsafe { std::mem::zeroed() };
         // SAFETY: the buffer has the size and alignment of this class.
         let ok = unsafe {
             QueryInformationJobObject(
-                self.0.as_raw_handle(),
+                self.handle(),
                 BASIC_ACCOUNTING_INFORMATION,
-                accounting.as_mut_ptr().cast(),
+                ptr::from_mut(&mut accounting).cast(),
                 size_of_val(&accounting) as u32,
                 ptr::null_mut(),
             )
         };
-        assert_ne!(ok, 0, "job accounting: {}", io::Error::last_os_error());
-        (accounting[4] >> 32) as u32
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting)
+    }
+
+    /// Every process that was ever in this job, including exited ones.
+    pub fn total_processes(&self) -> u32 {
+        self.accounting().expect("job accounting").total
+    }
+
+    /// A fresh count of processes still active in this job.
+    pub fn active_processes(&self) -> io::Result<u32> {
+        Ok(self.accounting()?.active)
+    }
+
+    pub fn process_counts(&self) -> io::Result<(u32, u32)> {
+        let accounting = self.accounting()?;
+        Ok((accounting.total, accounting.active))
     }
 }
 

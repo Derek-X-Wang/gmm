@@ -8,6 +8,7 @@ use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST;
 use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
@@ -59,6 +60,61 @@ pub fn spawn_suspended(
     capability: HANDLE,
     empty_environment: bool,
 ) -> Suspended {
+    spawn(
+        exe,
+        args,
+        dir,
+        [stdin, stdout],
+        capability,
+        SpawnOptions {
+            empty_environment,
+            job: None,
+            redirect_stderr: false,
+        },
+    )
+}
+
+/// The native session root needs containment at creation, including on an
+/// unwind before the caller can inspect the suspended process. Both roles use
+/// ordinary inherited-console creation, just like the existing inert fixture.
+#[cfg(test)]
+#[allow(dead_code)] // Only the native session integration test uses this path.
+pub fn spawn_session_fixture(
+    exe: &Path,
+    args: &[OsString],
+    dir: &Path,
+    streams: [HANDLE; 2],
+    capability: HANDLE,
+    job: Option<HANDLE>,
+) -> Suspended {
+    spawn(
+        exe,
+        args,
+        dir,
+        streams,
+        capability,
+        SpawnOptions {
+            empty_environment: true,
+            job,
+            redirect_stderr: true,
+        },
+    )
+}
+
+struct SpawnOptions {
+    empty_environment: bool,
+    job: Option<HANDLE>,
+    redirect_stderr: bool,
+}
+
+fn spawn(
+    exe: &Path,
+    args: &[OsString],
+    dir: &Path,
+    [stdin, stdout]: [HANDLE; 2],
+    capability: HANDLE,
+    options: SpawnOptions,
+) -> Suspended {
     let listed: [HANDLE; 3] = [stdin, stdout, capability];
     for handle in listed {
         mark_inheritable(handle);
@@ -74,12 +130,33 @@ pub fn spawn_suspended(
 
     let mut size = 0;
     // SAFETY: a null list only asks for the size; this call reports failure.
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let count = if options.job.is_some() { 2 } else { 1 };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
     let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
     let list = buffer.as_mut_ptr().cast();
     // SAFETY: `buffer` has the requested size and pointer alignment.
-    let ok = unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) };
+    let ok = unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) };
     assert_ne!(ok, 0, "handle list: {}", io::Error::last_os_error());
+    if let Some(job) = options.job.as_ref() {
+        // SAFETY: the one-element job handle array lives through CreateProcessW.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                std::ptr::from_ref(job).cast(),
+                std::mem::size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: the initialized list is no longer used.
+            unsafe { DeleteProcThreadAttributeList(list) };
+            panic!("job list unavailable: {error}");
+        }
+    }
     // SAFETY: `list` is initialized and `listed` outlives its use below.
     let ok = unsafe {
         UpdateProcThreadAttribute(
@@ -96,7 +173,7 @@ pub fn spawn_suspended(
 
     // An empty UTF-16 environment block is two terminators.
     let empty = [0u16; 2];
-    let (block, unicode) = if empty_environment {
+    let (block, unicode) = if options.empty_environment {
         (empty.as_ptr().cast(), CREATE_UNICODE_ENVIRONMENT)
     } else {
         (std::ptr::null(), 0)
@@ -107,6 +184,9 @@ pub fn spawn_suspended(
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = stdin;
     startup.StartupInfo.hStdOutput = stdout;
+    if options.redirect_stderr {
+        startup.StartupInfo.hStdError = stdout;
+    }
     startup.lpAttributeList = list;
     // SAFETY: as above.
     let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
