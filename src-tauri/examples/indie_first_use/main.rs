@@ -5,6 +5,8 @@ mod archive;
 #[cfg(windows)]
 mod flow;
 #[cfg(windows)]
+mod folder;
+#[cfg(windows)]
 mod private;
 #[cfg(windows)]
 #[path = "../../tests/support/windows_files.rs"]
@@ -20,7 +22,7 @@ mod windows_spawn;
 fn run() -> flow::Result<()> {
     use std::path::Path;
 
-    use flow::State;
+    use flow::{FolderSave, State};
 
     let args = std::env::args_os()
         .skip(1)
@@ -32,6 +34,15 @@ fn run() -> flow::Result<()> {
         ["init", state] => flow::init(Path::new(state)),
         ["import", state, zip, sha256] => {
             State::open(Path::new(state))?.import(Path::new(zip), sha256)
+        }
+        ["prepare-folder", state, save] => {
+            State::open(Path::new(state))?.prepare_folder(Path::new(save))
+        }
+        ["open-folder", state, "--backup", id] => {
+            State::open(Path::new(state))?.open_folder(FolderSave::Backup(id), folder::explore)
+        }
+        ["open-folder", state, "--no-save-yet"] => {
+            State::open(Path::new(state))?.open_folder(FolderSave::NoSaveYet, folder::explore)
         }
         ["launch", state, program] => {
             // No trusted files exist here, so this can only refuse.
@@ -49,7 +60,8 @@ fn run() -> flow::Result<()> {
         _ => Err("usage: inspect ZIP | init NEW_STATE_DIR | \
                   import STATE_DIR ZIP SHA256 | launch STATE_DIR PROGRAM | \
                   backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR | \
-                  copy-backup STATE_DIR BACKUP_ID"
+                  copy-backup STATE_DIR BACKUP_ID | prepare-folder STATE_DIR SAVE_FILE | \
+                  open-folder STATE_DIR --backup BACKUP_ID | open-folder STATE_DIR --no-save-yet"
             .into()),
     }
 }

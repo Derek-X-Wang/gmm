@@ -36,6 +36,12 @@ use crate::{archive, private};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// The explicit save choice for a folder handoff.
+pub enum FolderSave<'a> {
+    Backup(&'a str),
+    NoSaveYet,
+}
+
 const STATE: &str = "first-use-state-v1.json";
 const FENCE: &str = "running.lock";
 const GAME: &str = "game";
@@ -515,6 +521,71 @@ impl State {
             return Err("the imported game changed; it will not be used".into());
         }
         Ok((game, content, tree))
+    }
+
+    /// Verify the import before backing up the user's one selected save.
+    /// The backup ID printed by `backup` is the input to a later handoff.
+    pub fn prepare_folder(&self, save: &Path) -> Result<()> {
+        let _game = self.game()?;
+        self.backup(save, "folder").map_err(|error| {
+            format!(
+                "selected save could not be backed up (one file outside state required): {error}"
+            )
+            .into()
+        })
+    }
+
+    /// Recheck the selected save and imported game immediately before sending
+    /// the exact content directory to the folder opener. Keep their handles
+    /// alive through the call. The opener never receives a ZIP entry name.
+    pub fn open_folder(
+        &self,
+        selection: FolderSave<'_>,
+        open: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let protected = match selection {
+            FolderSave::Backup(id) => {
+                backup_id(id)?;
+                let backup = self.save_at(id, id)?;
+                let source = Source::open(Path::new(&backup.record.source_path))?;
+                if source.held.is_or_is_below(self.root().identity)
+                    || self.held.is_or_is_below(source.held.dir.identity)
+                    || source.identity != backup.record.source
+                    || source.bytes != backup.bytes
+                {
+                    return Err(
+                        "selected save does not match its verified backup; prepare a new backup"
+                            .into(),
+                    );
+                }
+                Some((backup, source))
+            }
+            FolderSave::NoSaveYet => None,
+        };
+
+        let game_dir = self.root().open_child_dir(GAME)?;
+        let (game, content, _tree) = self.game()?;
+        if game_dir.identity != game.directory {
+            return Err("the imported game directory changed".into());
+        }
+        let folder = content
+            .canonical
+            .strip_prefix(r"\\?\")
+            .ok_or("expected a local game folder")?;
+        // Explorer takes an ordinary DOS path. Confirm that spelling opens
+        // the very same directory before handing it to the native API.
+        let folder = Path::new(folder);
+        let exact = Held::open(folder)?;
+        if exact.dir.identity != content.identity {
+            return Err("the Explorer path does not identify the verified game folder".into());
+        }
+        open(folder)?;
+        if protected.is_some() {
+            println!("selected save backed up and verified");
+        } else {
+            println!("no save yet; no save protection for this handoff");
+        }
+        Ok(())
     }
 
     /// Start `program` only if the caller trusts this exact set of files. The
