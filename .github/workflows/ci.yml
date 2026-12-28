@@ -96,12 +96,25 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: ${{ !(github.event_name == 'pull_request' && github.event.action == 'opened' && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'brain/gmm-zip-native-capability-pilot' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == '72a63256af9f3d0f02993d9859f3f5a9c97fd1e4' && github.run_attempt == 1 && matrix.os == 'windows-latest') }}
+
+      # A single opened-draft capability observation, before installs or builds.
+      - name: Observe ZIP native desktop capability (NOT-RUN only)
+        id: zip-native-capability
+        if: ${{ github.event_name == 'pull_request' && github.event.action == 'opened' && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'brain/gmm-zip-native-capability-pilot' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == '72a63256af9f3d0f02993d9859f3f5a9c97fd1e4' && github.run_attempt == 1 && matrix.os == 'windows-latest' }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: .github/scripts/probe-zip-native-desktop.ps1
 
       - uses: pnpm/action-setup@v4
 
@@ -234,7 +247,7 @@ jobs:
         run: cargo xtask test-loader
 
       - name: Upload GMM logs on failure
-        if: failure() && runner.os == 'Windows'
+        if: failure() && runner.os == 'Windows' && steps.zip-native-capability.outcome != 'failure' && steps.zip-native-capability.outcome != 'cancelled'
         uses: actions/upload-artifact@v4
         with:
           name: gmm-logs-${{ matrix.os }}
