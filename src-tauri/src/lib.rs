@@ -4,8 +4,10 @@ pub mod commands;
 pub mod core;
 pub mod menu;
 pub mod runtime;
+#[cfg(windows)]
+pub mod zip_game_install;
 
-#[cfg(test)]
+#[cfg(any(test, windows))]
 extern crate self as gmm_lib;
 
 use std::path::PathBuf;

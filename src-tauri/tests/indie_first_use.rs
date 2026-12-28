@@ -1,7 +1,7 @@
 //! First use of a ZIP game with the `indie_first_use` example, on generated
 //! files only. The archive check runs everywhere, the flow only on Windows.
 
-#[path = "../examples/indie_first_use/archive.rs"]
+#[path = "../src/zip_game_install/archive.rs"]
 mod archive;
 #[cfg(windows)]
 #[path = "../examples/indie_first_use/flow.rs"]
@@ -9,7 +9,7 @@ mod archive;
 #[allow(dead_code)]
 mod flow;
 #[cfg(windows)]
-#[path = "../examples/indie_first_use/private.rs"]
+#[path = "../src/zip_game_install/private.rs"]
 #[allow(dead_code)]
 mod private;
 #[cfg(windows)]
@@ -27,7 +27,7 @@ mod uninstall_guard;
 #[path = "indie_first_use/windows.rs"]
 mod windows;
 #[cfg(windows)]
-#[path = "support/windows_files.rs"]
+#[path = "../src/zip_game_install/windows_files.rs"]
 mod windows_files;
 #[cfg(windows)]
 #[path = "support/windows_process.rs"]
