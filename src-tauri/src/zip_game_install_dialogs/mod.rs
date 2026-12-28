@@ -8,8 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, MutexGuard};
 
 use tauri::{Manager, Runtime, WebviewWindow};
-use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogResult};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use ulid::Ulid;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetWindowThreadProcessId, IsWindow, MessageBoxW, GA_ROOT, IDCANCEL, IDOK,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MESSAGEBOX_STYLE,
+};
 
 use crate::command_error::{CommandError, CommandResult};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
@@ -19,18 +25,31 @@ static ACTIVE: Mutex<()> = Mutex::new(());
 
 /// Start a fresh native install from the actual calling main window, on a
 /// worker thread. Cancellation before installation returns None.
-pub fn install<R: Runtime>(window: &WebviewWindow<R>) -> CommandResult<Option<InstallationView>> {
-    Flow::begin(NativeDialogs(window), &ACTIVE)?.install()
+pub async fn install<R: Runtime>(
+    window: &WebviewWindow<R>,
+) -> CommandResult<Option<InstallationView>> {
+    let window = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Flow::begin(NativeDialogs(&window), &ACTIVE)?.install()
+    })
+    .await
+    .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
 }
 
 /// Choose an EXE on a worker thread using a receipt held by Rust from an
-/// earlier install/reopen. Cancellation returns the reopened view unchanged,
+/// earlier install/reopen. Cancellation refreshes the same receipt,
 /// so the caller can retry the choice independently of installation.
-pub fn choose_executable<R: Runtime>(
+pub async fn choose_executable<R: Runtime>(
     window: &WebviewWindow<R>,
     installation: &InstallationView,
 ) -> CommandResult<InstallationView> {
-    Flow::begin(NativeDialogs(window), &ACTIVE)?.choose_executable(installation)
+    let window = window.clone();
+    let installation = installation.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Flow::begin(NativeDialogs(&window), &ACTIVE)?.choose_executable(&installation)
+    })
+    .await
+    .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +58,11 @@ struct Ticket {
     prompt: Ulid,
 }
 
-enum Prompt<'a> {
+enum Prompt {
     Source,
     Parent,
-    Confirm(&'a str),
-    Executable(&'a Path),
+    Confirm(String),
+    Executable(PathBuf),
 }
 
 enum Answer {
@@ -58,7 +77,7 @@ struct Reply {
 
 trait Dialogs {
     fn window_id(&self) -> CommandResult<usize>;
-    fn ask(&mut self, ticket: Ticket, prompt: Prompt<'_>) -> CommandResult<Reply>;
+    fn ask(&mut self, ticket: Ticket, prompt: Prompt) -> CommandResult<Reply>;
 }
 
 struct Flow<'a, D> {
@@ -87,7 +106,7 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         Ok(())
     }
 
-    fn ask(&mut self, prompt: Prompt<'_>) -> CommandResult<Answer> {
+    fn ask(&mut self, prompt: Prompt) -> CommandResult<Answer> {
         self.check_window()?;
         let ticket = Ticket {
             window: self.window,
@@ -101,7 +120,7 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         Ok(reply.answer)
     }
 
-    fn pick(&mut self, prompt: Prompt<'_>) -> CommandResult<Option<PathBuf>> {
+    fn pick(&mut self, prompt: Prompt) -> CommandResult<Option<PathBuf>> {
         match self.ask(prompt)? {
             Answer::Path(path) => Ok(path),
             Answer::Confirmed(_) => Err(CommandError::other("unexpected ZIP dialog response")),
@@ -129,14 +148,14 @@ impl<'a, D: Dialogs> Flow<'a, D> {
                 .ok_or_else(|| CommandError::other("invalid ZIP inspection inventory"))
         };
         let message = format!(
-            "Install this ZIP into a new folder?\n\nSource:\n{}\n\nDestination:\n{}\n\n{} files, {} directories, {} EXE candidates.",
+            "Install this ZIP into a new folder?\nChoose OK to install, or Cancel to stop.\n\nSource:\n{}\n\nDestination:\n{}\n\n{} files, {} directories, {} EXE candidates.",
             display_path(&source)?,
             display_path(plan.destination())?,
             count("files")?,
             count("directories")?,
             count("candidates")?,
         );
-        match self.ask(Prompt::Confirm(&message))? {
+        match self.ask(Prompt::Confirm(message))? {
             Answer::Confirmed(true) => zip_game_install::install(plan, true).map(Some),
             Answer::Confirmed(false) => Ok(None),
             Answer::Path(_) => Err(CommandError::other("unexpected ZIP dialog response")),
@@ -147,13 +166,16 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         mut self,
         installation: &InstallationView,
     ) -> CommandResult<InstallationView> {
-        let view = zip_game_install::reopen(installation.installation())?;
+        let view = zip_game_install::reopen_same(installation)?;
+        self.check_window()?;
         if view.selected().is_some() || view.candidates().is_empty() {
             return Ok(view);
         }
         let content = view.installation().join("content");
-        let Some(path) = self.pick(Prompt::Executable(&content))? else {
-            return Ok(view);
+        let Some(path) = self.pick(Prompt::Executable(content.clone()))? else {
+            let current = zip_game_install::reopen_same(&view)?;
+            self.check_window()?;
+            return Ok(current);
         };
         // Map the native pick to an exact candidate from this reopened receipt.
         // No arbitrary path or case-folded alias becomes a selection.
@@ -167,6 +189,7 @@ impl<'a, D: Dialogs> Flow<'a, D> {
                 expected.as_os_str() == path.as_os_str()
             })
             .ok_or_else(|| CommandError::other("choose an exact EXE from this installation"))?;
+        self.check_window()?;
         zip_game_install::select(&view, candidate)
     }
 }
@@ -178,67 +201,129 @@ fn display_path(path: &Path) -> CommandResult<&str> {
 
 struct NativeDialogs<'a, R: Runtime>(&'a WebviewWindow<R>);
 
+/// Resolve the original Tauri window and the live main-window registration.
+/// The native HWND must still be a top-level window belonging to this process.
+fn checked_owner<R: Runtime>(window: &WebviewWindow<R>) -> CommandResult<HWND> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Err(CommandError::other(
+            "only the main window can open ZIP dialogs",
+        ));
+    }
+    let handle = window
+        .hwnd()
+        .map_err(|error| CommandError::other(error.to_string()))?;
+    let current = window
+        .app_handle()
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| CommandError::other("the ZIP dialog window closed"))?
+        .hwnd()
+        .map_err(|error| CommandError::other(error.to_string()))?;
+    let owner = handle.0 as HWND;
+    let mut process = 0;
+    // SAFETY: these APIs inspect an HWND and write to a valid process ID slot.
+    let valid = unsafe {
+        !owner.is_null()
+            && IsWindow(owner) != 0
+            && GetWindowThreadProcessId(owner, &mut process) != 0
+            && process == std::process::id()
+            && GetAncestor(owner, GA_ROOT) == owner
+    };
+    if handle != current || !valid {
+        return Err(CommandError::other("the ZIP dialog window changed"));
+    }
+    Ok(owner)
+}
+
+fn prompt_owner<R: Runtime>(window: &WebviewWindow<R>, ticket: Ticket) -> CommandResult<HWND> {
+    let owner = checked_owner(window)?;
+    // SAFETY: the HWND is checked above; the null out-pointer is optional.
+    let on_owner_thread =
+        unsafe { GetWindowThreadProcessId(owner, std::ptr::null_mut()) == GetCurrentThreadId() };
+    if owner as usize != ticket.window || !on_owner_thread {
+        return Err(CommandError::other("the ZIP dialog owner changed"));
+    }
+    Ok(owner)
+}
+
+const CONFIRM_STYLE: MESSAGEBOX_STYLE = MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING;
+
+fn confirmation_answer(result: i32) -> CommandResult<Answer> {
+    match result {
+        IDOK => Ok(Answer::Confirmed(true)),
+        IDCANCEL => Ok(Answer::Confirmed(false)),
+        _ => Err(CommandError::other("the native ZIP confirmation failed")),
+    }
+}
+
+fn confirm_install<R: Runtime>(
+    window: &WebviewWindow<R>,
+    ticket: Ticket,
+    message: &str,
+) -> CommandResult<Answer> {
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = "Confirm ZIP installation"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let owner = prompt_owner(window, ticket)?;
+    // SAFETY: the validated, non-null HWND belongs to this UI thread.
+    // Both NUL-terminated buffers remain alive throughout the modal call.
+    // Cancel is button 2 (default); only an explicit OK authorizes installation.
+    let result = unsafe { MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), CONFIRM_STYLE) };
+    prompt_owner(window, ticket)?;
+    confirmation_answer(result)
+}
+
 impl<R: Runtime> Dialogs for NativeDialogs<'_, R> {
     fn window_id(&self) -> CommandResult<usize> {
-        let window = self.0;
-        if window.label() != MAIN_WINDOW_LABEL {
-            return Err(CommandError::other(
-                "only the main window can open ZIP dialogs",
-            ));
-        }
-        let handle = window
-            .hwnd()
-            .map_err(|error| CommandError::other(error.to_string()))?;
-        let current = window
-            .app_handle()
-            .get_webview_window(MAIN_WINDOW_LABEL)
-            .ok_or_else(|| CommandError::other("the ZIP dialog window closed"))?
-            .hwnd()
-            .map_err(|error| CommandError::other(error.to_string()))?;
-        if handle != current {
-            return Err(CommandError::other("the ZIP dialog window changed"));
-        }
-        Ok(handle.0 as usize)
+        Ok(checked_owner(self.0)? as usize)
     }
 
-    fn ask(&mut self, ticket: Ticket, prompt: Prompt<'_>) -> CommandResult<Reply> {
-        let dialog = self.0.dialog();
-        // One private channel and FnOnce callback per native prompt. Capture
-        // the ticket at dispatch; even a late reply cannot enter another
-        // prompt's channel. Dropping the callback on window shutdown fails
-        // closed instead of panicking through the plugin's blocking wrappers.
+    fn ask(&mut self, ticket: Ticket, prompt: Prompt) -> CommandResult<Reply> {
+        // One private channel and FnOnce callback per native prompt. Only the
+        // worker waits. Dispatch and parent resolution happen on the UI thread.
+        let window = self.0.clone();
         let (sender, receiver) = mpsc::channel();
         let deliver = move |answer: CommandResult<Answer>| {
             let _ = sender.send(answer.map(|answer| Reply { ticket, answer }));
         };
-        match prompt {
-            Prompt::Source => dialog
-                .file()
-                .set_parent(self.0)
-                .set_title("Choose a local ZIP")
-                .add_filter("ZIP archive", &["zip"])
-                .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
-            Prompt::Parent => dialog
-                .file()
-                .set_parent(self.0)
-                .set_title("Choose the parent of the new installation folder")
-                .pick_folder(move |path| deliver(local_path(path).map(Answer::Path))),
-            Prompt::Confirm(message) => dialog
-                .message(message)
-                .parent(self.0)
-                .title("Confirm ZIP installation")
-                .buttons(MessageDialogButtons::YesNo)
-                .show_with_result(move |result| {
-                    deliver(Ok(Answer::Confirmed(result == MessageDialogResult::Yes)));
-                }),
-            Prompt::Executable(content) => dialog
-                .file()
-                .set_parent(self.0)
-                .set_title("Choose an installed EXE")
-                .set_directory(content)
-                .add_filter("Executable", &["exe"])
-                .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
-        }
+        self.0
+            .run_on_main_thread(move || {
+                if let Err(error) = prompt_owner(&window, ticket) {
+                    deliver(Err(error));
+                    return;
+                }
+                if let Prompt::Confirm(ref message) = prompt {
+                    deliver(confirm_install(&window, ticket, message));
+                    return;
+                }
+                // The locked Windows plugin obtains the same raw window handle
+                // as hwnd(); resolve it on the owner thread and recheck after
+                // set_parent. The picker callback is checked again by Flow.
+                let file = window.dialog().file().set_parent(&window);
+                if let Err(error) = prompt_owner(&window, ticket) {
+                    deliver(Err(error));
+                    return;
+                }
+                match prompt {
+                    Prompt::Source => file
+                        .set_title("Choose a local ZIP")
+                        .add_filter("ZIP archive", &["zip"])
+                        .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
+                    Prompt::Parent => file
+                        .set_title("Choose the parent of the new installation folder")
+                        .pick_folder(move |path| deliver(local_path(path).map(Answer::Path))),
+                    Prompt::Executable(content) => file
+                        .set_title("Choose an installed EXE")
+                        .set_directory(content)
+                        .add_filter("Executable", &["exe"])
+                        .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
+                    Prompt::Confirm(_) => {
+                        deliver(Err(CommandError::other("unexpected ZIP dialog prompt")))
+                    }
+                }
+            })
+            .map_err(|error| CommandError::other(error.to_string()))?;
         receiver
             .recv()
             .map_err(|_| CommandError::other("the native ZIP dialog closed without a response"))?

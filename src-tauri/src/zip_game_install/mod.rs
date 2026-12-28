@@ -171,7 +171,7 @@ pub fn install(accepted: InstallPlan, confirmed: bool) -> CommandResult<Installa
 }
 
 /// Read-only receipt view with a private witness for a subsequent selection.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallationView {
     installation: PathBuf,
@@ -244,6 +244,18 @@ impl InstallationView {
 
 pub fn reopen(installation: &Path) -> CommandResult<InstallationView> {
     surface(Installed::open(installation).and_then(|installed| InstallationView::read(&installed)))
+}
+
+/// Refresh the view only if it still describes the same receipt. Selection
+/// lives separately, so an already-persisted selection is visible on retry.
+pub(super) fn reopen_same(view: &InstallationView) -> CommandResult<InstallationView> {
+    let current = reopen(&view.installation)?;
+    if current.receipt != view.receipt {
+        return Err(CommandError::other(
+            "the installation changed; reopen its candidates",
+        ));
+    }
+    Ok(current)
 }
 
 /// Persist an exact candidate from the reviewed installation. The same receipt
