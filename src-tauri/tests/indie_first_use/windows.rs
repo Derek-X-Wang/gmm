@@ -690,14 +690,31 @@ fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
     let inputs = root.join("inputs");
     let parent = root.join("chosen parent");
     fs::create_dir(&inputs).unwrap();
+    let program = fs::read(built("indie_cli.exe")).expect("built inert fixture");
+    let zip = inputs.join("generated.zip");
+    let bytes = game_zip(&program);
+    fs::write(&zip, &bytes).unwrap();
+    let pristine = snapshot(&inputs);
+    let inspected = accepted("inspect", &[&zip], &[]);
+    assert_eq!(
+        inspected,
+        [
+            &format!("sha256 {}", sha256_hex(&bytes)),
+            "file bin/indie_cli.exe",
+            "file data/level.txt",
+            "file read-me.txt",
+            "nothing was written or started",
+        ]
+    );
+    let hash = inspected[0].strip_prefix("sha256 ").unwrap();
+    assert_eq!(snapshot(&inputs), pristine);
+    assert_eq!(names(&root), ["inputs"]);
+    evidence(&format!("zip-play inspected sha256={hash}"));
+
+    // Explicitly choose a new parent only after inspection.
     fs::create_dir(&parent).unwrap();
     let unrelated = parent.join("existing.txt");
     fs::write(&unrelated, NOTE).unwrap();
-    let program = fs::read(built("indie_cli.exe")).expect("built inert fixture");
-    let zip = inputs.join("generated.zip");
-    fs::write(&zip, game_zip(&program)).unwrap();
-    let hash = sha256_hex(&fs::read(&zip).unwrap());
-    let pristine = snapshot(&inputs);
     let install_args = |digest: &str| {
         run(
             &[
@@ -716,7 +733,7 @@ fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
         &[
             OsStr::new("zip-install"),
             zip.as_os_str(),
-            OsStr::new(&hash),
+            OsStr::new(hash),
             parent.as_os_str(),
         ],
         true,
@@ -733,13 +750,12 @@ fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
     assert!(refused("zip-play", &[&stage], &[]).contains("published installation"));
     assert_eq!(snapshot(&inputs), pristine);
 
-    let done = install_args(&hash);
+    let done = install_args(hash);
     assert_eq!(done.code, 0, "{:?}", done.stderr);
     let child = PathBuf::from(done.stdout[0].strip_prefix("installation ").unwrap());
     assert_eq!(child.parent(), Some(parent.as_path()));
     assert!(done.stdout.contains(&format!("source {}", zip.display())));
-    assert!(done.stdout.contains(&format!("candidate {PROGRAM}")));
-    assert!(done.stdout.contains(&format!("selected {PROGRAM}")));
+    assert_eq!(count(&parent, "zip-install-"), 1);
     assert_eq!(snapshot(&inputs), pristine);
     assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
     assert_eq!(
@@ -748,26 +764,62 @@ fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
     );
     let listed = accepted("zip-candidates", &[&child], &[]);
     assert_eq!(listed, done.stdout[1..]);
+    let choices: Vec<_> = listed
+        .iter()
+        .filter(|line| line.starts_with("candidate ") || line.starts_with("selected "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        choices,
+        ["candidate bin/indie_cli.exe", "selected bin/indie_cli.exe"]
+    );
+    evidence(&format!(
+        "zip-play installed under chosen parent; {choices:?}"
+    ));
     assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
     assert!(
         refused("zip-select", &[&child], &["bin/INDIE_CLI.EXE"]).contains("exact installed EXE")
     );
 
-    // Neither the original ZIP nor any unrelated installed file is needed at
-    // Play. The fixture ZIP contains only the known inert EXE and text files.
-    fs::remove_file(&zip).unwrap();
-    fs::remove_file(child.join("archive.zip")).unwrap();
+    // This separate confirmation is the only successful execution. The normal
+    // command refused; the test-only boundary uses its same verified choice.
+    let installed = snapshot(&child);
+    assert_eq!(fs::read(child.join("archive.zip")).unwrap(), bytes);
+    evidence(&format!("zip-play confirmed selected={PROGRAM}"));
+    install_play::play_generated_fixture(&child).expect("deliberate fixture Play");
+    assert_eq!(
+        snapshot(&inputs),
+        pristine,
+        "original ZIP preserved through Play"
+    );
+    assert_eq!(
+        snapshot(&child),
+        installed,
+        "Play changed no installed files"
+    );
+    evidence(&format!("zip-play original ZIP preserved sha256={hash}"));
+
+    // The ordinary Play validation still does not depend on either ZIP or
+    // unrelated installed files. Temporarily move the generated ZIPs aside.
+    let archived = child.join("archive.zip");
+    let held_zip = root.join("held-original.zip");
+    let held_copy = root.join("held-copy.zip");
+    fs::rename(&zip, &held_zip).unwrap();
+    fs::rename(&archived, &held_copy).unwrap();
     fs::write(
         child.join("content/data/level.txt"),
         b"changed since install",
     )
     .unwrap();
     assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
-    install_play::play_generated_fixture(&child).expect("deliberate fixture Play");
+    fs::rename(&held_zip, &zip).unwrap();
+    fs::rename(&held_copy, &archived).unwrap();
     let selected = child.join("content").join(PROGRAM);
     fs::write(&selected, b"changed generated fixture").unwrap();
     assert!(refused("zip-play", &[&child], &[]).contains("identity or bytes changed"));
     assert!(install_play::play_generated_fixture(&child).is_err());
+    assert_eq!(snapshot(&inputs), pristine);
+    assert_eq!(fs::read(&archived).unwrap(), bytes);
     assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
 }
 
