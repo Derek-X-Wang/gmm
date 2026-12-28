@@ -92,18 +92,26 @@ enum Scope<'a> {
 // This seam deliberately has no normal idle constructor. The separate State
 // experiment's running.lock belongs to a different receipt and launch path.
 // Neither it nor the GMM data-directory lock establishes this install's state.
+#[cfg(test)]
+type HeldObservation<'a> = dyn FnMut(&Path) -> Result<u64> + 'a;
+
 enum Fence<'a> {
     Unavailable(std::marker::PhantomData<&'a ()>),
     #[cfg(test)]
     #[allow(dead_code)] // The test-target example itself does not invoke the gate.
     Generated(&'a GeneratedSession),
+    #[cfg(test)]
+    #[allow(dead_code)] // The native integration test supplies fresh held observations.
+    Observed(std::cell::RefCell<&'a mut HeldObservation<'a>>),
 }
 
 impl Fence<'_> {
-    fn session(&self) -> Result<Session> {
+    fn session(&self, _path: &Path) -> Result<Session> {
         match self {
             #[cfg(test)]
             Self::Generated(gate) => Ok(gate.state.borrow().clone()),
+            #[cfg(test)]
+            Self::Observed(observe) => observe.borrow_mut()(_path).map(Session::Idle),
             Self::Unavailable(_) => {
                 Err("prepare refused: no trusted ZIP installation session fence".into())
             }
@@ -165,6 +173,28 @@ pub fn generated_command(
     checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
 ) -> Result<()> {
     dispatch(path, mode, name, choice, Fence::Generated(gate), checkpoint)
+}
+
+/// The test controller lends its continuously held owner, reobserved on
+/// every authority check. Only the closed generated fixture uses this seam.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn observed_command(
+    path: &Path,
+    mode: &str,
+    name: &str,
+    choice: &[&str],
+    mut observe: impl FnMut(&Path) -> Result<u64>,
+    checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
+) -> Result<()> {
+    dispatch(
+        path,
+        mode,
+        name,
+        choice,
+        Fence::Observed(std::cell::RefCell::new(&mut observe)),
+        checkpoint,
+    )
 }
 
 fn dispatch(
@@ -232,7 +262,7 @@ fn current(
     scope: Scope<'_>,
     fence: &Fence<'_>,
 ) -> Result<Current> {
-    let session = fence.session()?;
+    let session = fence.session(path)?;
     if !matches!(session, Session::Idle(_)) {
         return Err("prepare refused: session is pending, running or unverified".into());
     }
@@ -269,7 +299,7 @@ fn prepare(
     fence: &Fence<'_>,
     mut checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
 ) -> Result<()> {
-    if !matches!(fence.session()?, Session::Idle(_)) {
+    if !matches!(fence.session(path)?, Session::Idle(_)) {
         return Err("prepare refused: session is pending, running or unverified".into());
     }
     let install = Installed::open(path)?;

@@ -646,6 +646,65 @@ pub fn play(path: &Path) -> Result<()> {
     .into())
 }
 
+/// Holds the ordinary install receipt and selected image from deliberate
+/// fixture Play through subsequent archive preparation. Execution remains
+/// in the native test's fixed root/helper protocol.
+#[cfg(test)]
+#[allow(dead_code)]
+pub struct GeneratedPlay {
+    install: Installed,
+    selected: Pinned,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl GeneratedPlay {
+    pub fn open(path: &Path) -> Result<Self> {
+        let install = Installed::open(path)?;
+        let selected = install.prepare_play()?;
+        std::io::Seek::rewind(&mut &selected._file)?;
+        let (actual, bytes) = read_open_regular(&selected._file)?;
+        if selected.candidate.path != "session-fixture.exe"
+            || actual != selected.candidate.file
+            || bytes != fs::read(std::env::current_exe()?)?
+        {
+            return Err("not the source-built session fixture".into());
+        }
+        Ok(Self { install, selected })
+    }
+
+    pub fn root(&self) -> &AnchoredDir {
+        &self.install.root.dir
+    }
+
+    pub fn content(&self) -> &AnchoredDir {
+        &self.selected._dirs[0]
+    }
+
+    pub fn parent_identity(&self) -> FileIdentity {
+        self.install.record.parent
+    }
+
+    pub fn receipt(&self) -> &Fingerprint {
+        &self.install.receipt
+    }
+
+    pub fn image(&self) -> &Fingerprint {
+        &self.selected.candidate.file
+    }
+
+    pub fn recheck(&self, path: &Path) -> Result<()> {
+        let current = Installed::open(path)?;
+        if current.record != self.install.record
+            || current.receipt != self.install.receipt
+            || current.prepare_play()?.candidate != self.selected.candidate
+        {
+            return Err("held Play installation or selection changed".into());
+        }
+        Ok(())
+    }
+}
+
 // The integration test constructs the entire fixture ZIP in its own TempDir.
 // This boundary is absent from a normal example build, and accepts only the
 // exact built inert example bytes and its fixed fixture argument.

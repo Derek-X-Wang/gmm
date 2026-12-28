@@ -202,6 +202,17 @@ impl Authority {
         }
     }
 
+    /// Only the matching, continuously owned drain may lend its generation.
+    /// The native test refreshes accounting before each call and holds the
+    /// authority exclusively throughout the checked archive operation.
+    #[cfg(windows)]
+    pub fn idle_generation(&self, owner: Owner) -> Result<u64> {
+        match self.state {
+            State::Idle(current, _) if current == owner => Ok(current.revision.generation),
+            _ => Err(Refused::BusyOrUnverified),
+        }
+    }
+
     fn advance(&mut self) -> Result<Revision> {
         self.generation = self.generation.checked_add(1).ok_or_else(|| {
             self.state = State::Unverified;

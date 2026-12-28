@@ -4,12 +4,32 @@
 mod session_model;
 
 #[cfg(windows)]
+#[path = "../examples/indie_first_use/archive.rs"]
+#[allow(dead_code)]
+mod archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/flow.rs"]
+#[allow(dead_code)]
+mod flow;
+#[cfg(windows)]
 #[path = "indie_session_model/native.rs"]
 mod native;
 #[cfg(windows)]
 #[path = "../examples/indie_first_use/private.rs"]
 #[allow(dead_code)]
 mod private;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+#[allow(dead_code)]
+mod reinstall_archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/uninstall_archive.rs"]
+#[allow(dead_code)]
+mod uninstall_archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/uninstall_guard.rs"]
+#[allow(dead_code)]
+mod uninstall_guard;
 #[cfg(windows)]
 #[path = "support/windows_files.rs"]
 mod windows_files;
