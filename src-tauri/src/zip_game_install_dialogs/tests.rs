@@ -64,7 +64,7 @@ impl Fixture {
             Fake::new(|ticket, prompt| match prompt {
                 Prompt::Source => path_reply(ticket, Some(self.source.clone())),
                 Prompt::Parent => path_reply(ticket, Some(self.parent.clone())),
-                Prompt::Confirm(message) => confirm(ticket, message),
+                Prompt::Confirm(message) => confirm(ticket, &message),
                 Prompt::Executable(_) => panic!("unexpected EXE picker"),
             }),
             &self.gate,
@@ -83,7 +83,7 @@ struct Fake<F>(F);
 
 impl<F> Fake<F>
 where
-    F: for<'a> FnMut(Ticket, Prompt<'a>) -> Reply,
+    F: FnMut(Ticket, Prompt) -> Reply,
 {
     fn new(ask: F) -> Self {
         Self(ask)
@@ -92,13 +92,13 @@ where
 
 impl<F> Dialogs for Fake<F>
 where
-    F: for<'a> FnMut(Ticket, Prompt<'a>) -> Reply,
+    F: FnMut(Ticket, Prompt) -> Reply,
 {
     fn window_id(&self) -> CommandResult<usize> {
         Ok(42)
     }
 
-    fn ask(&mut self, ticket: Ticket, prompt: Prompt<'_>) -> CommandResult<Reply> {
+    fn ask(&mut self, ticket: Ticket, prompt: Prompt) -> CommandResult<Reply> {
         Ok((self.0)(ticket, prompt))
     }
 }
@@ -261,7 +261,7 @@ fn overlapping_requests_and_changed_window_are_refused() {
         fn window_id(&self) -> CommandResult<usize> {
             Ok(self.window)
         }
-        fn ask(&mut self, ticket: Ticket, prompt: Prompt<'_>) -> CommandResult<Reply> {
+        fn ask(&mut self, ticket: Ticket, prompt: Prompt) -> CommandResult<Reply> {
             Ok(match prompt {
                 Prompt::Source => path_reply(ticket, Some(self.fixture.source.clone())),
                 Prompt::Parent => path_reply(ticket, Some(self.fixture.parent.clone())),
@@ -413,4 +413,111 @@ fn no_executable_or_a_sole_preselection_needs_no_picker() {
             .exists());
         fixture.assert_preserved(1);
     }
+}
+
+#[test]
+fn native_confirmation_defaults_to_cancel_and_only_ok_accepts() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+
+    assert_eq!(CONFIRM_STYLE, MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING);
+    assert!(matches!(
+        confirmation_answer(IDOK),
+        Ok(Answer::Confirmed(true))
+    ));
+    assert!(matches!(
+        confirmation_answer(IDCANCEL),
+        Ok(Answer::Confirmed(false))
+    ));
+    for unexpected in [0, IDNO, IDYES] {
+        assert!(confirmation_answer(unexpected).is_err());
+    }
+}
+
+#[test]
+fn changed_receipt_before_reopening_is_refused_even_without_a_picker() {
+    for entries in [
+        vec![("note.txt", b"inert".as_slice())],
+        vec![("only.exe", b"inert".as_slice())],
+        vec![
+            ("one.exe", b"inert".as_slice()),
+            ("two.exe", b"inert".as_slice()),
+        ],
+    ] {
+        let fixture = Fixture::new(&entries);
+        let installed = fixture.install();
+        let receipt = installed.installation().join("zip-install-v1.json");
+        let mut bytes = fs::read(&receipt).unwrap();
+        bytes.push(b' ');
+        fs::write(&receipt, bytes).unwrap();
+        // The replacement is still valid JSON and can be opened independently,
+        // but it no longer matches the saved view's receipt fingerprint.
+        assert!(zip_game_install::reopen(installed.installation()).is_ok());
+        let result = Flow::begin(
+            Fake::new(|_, _| panic!("a changed receipt must not open a picker")),
+            &fixture.gate,
+        )
+        .unwrap()
+        .choose_executable(&installed);
+        assert!(result.is_err());
+        assert!(!installed
+            .installation()
+            .join("zip-selection-v1.json")
+            .exists());
+        fixture.assert_preserved(1);
+    }
+}
+
+#[test]
+fn cancel_does_not_return_an_installation_whose_receipt_changed_during_picker() {
+    let fixture = Fixture::new(&[("one.exe", b"one"), ("two.exe", b"two")]);
+    let installed = fixture.install();
+    let receipt = installed.installation().join("zip-install-v1.json");
+    let result = Flow::begin(
+        Fake::new(|ticket, prompt| match prompt {
+            Prompt::Executable(_) => {
+                let mut bytes = fs::read(&receipt).unwrap();
+                bytes.push(b' ');
+                fs::write(&receipt, bytes).unwrap();
+                path_reply(ticket, None)
+            }
+            _ => panic!("unexpected prompt"),
+        }),
+        &fixture.gate,
+    )
+    .unwrap()
+    .choose_executable(&installed);
+    assert!(result.is_err());
+    assert!(!installed
+        .installation()
+        .join("zip-selection-v1.json")
+        .exists());
+    fixture.assert_preserved(1);
+}
+
+#[test]
+fn identical_receipt_bytes_in_a_different_file_are_refused_on_retry() {
+    let fixture = Fixture::new(&[("one.exe", b"one"), ("two.exe", b"two")]);
+    let installed = fixture.install();
+    let receipt = installed.installation().join("zip-install-v1.json");
+    let bytes = fs::read(&receipt).unwrap();
+    // Keep the original file alive so its filesystem identity cannot be reused.
+    fs::rename(
+        &receipt,
+        installed.installation().join("original-receipt.json"),
+    )
+    .unwrap();
+    fs::write(&receipt, &bytes).unwrap();
+    assert!(zip_game_install::reopen(installed.installation()).is_ok());
+    let result = Flow::begin(
+        Fake::new(|_, _| panic!("a replaced receipt must not open a picker")),
+        &fixture.gate,
+    )
+    .unwrap()
+    .choose_executable(&installed);
+    assert!(result.is_err());
+    assert!(!installed
+        .installation()
+        .join("zip-selection-v1.json")
+        .exists());
+    fixture.assert_preserved(1);
 }
