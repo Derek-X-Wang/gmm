@@ -13,6 +13,17 @@ mod flow;
 #[allow(dead_code)]
 mod private;
 #[cfg(windows)]
+#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+#[allow(dead_code)] // The save-only reader is covered by its own tests.
+mod reinstall_archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/uninstall_archive.rs"]
+#[allow(dead_code)] // The standalone writer has additional negative cases.
+mod uninstall_archive;
+#[cfg(windows)]
+#[path = "../examples/indie_first_use/uninstall_guard.rs"]
+mod uninstall_guard;
+#[cfg(windows)]
 #[path = "indie_first_use/windows.rs"]
 mod windows;
 #[cfg(windows)]
