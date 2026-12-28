@@ -39,6 +39,10 @@ use crate::windows_spawn::spawn_session_fixture;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE: &str = "session-fixture.exe";
 const TEST: &str = "native::owned_windows_tree_blocks_archive_until_observed_drain";
+// Keep the generated controller traces distinct and avoid concurrent large
+// executable/archive copies. Each copied subprocess enters the role above
+// its controller's acquisition of this mutex.
+static NATIVE_CONTROLLER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn args() -> Vec<OsString> {
     ["--exact", TEST, "--nocapture"]
@@ -100,11 +104,18 @@ fn resume(thread: &OwnedHandle) {
 /// This is an actual descendant of the test's root process. The root keeps
 /// its creation handles until the controller has duplicated and checked the
 /// helper's exact process handle and explicitly allowed it to run.
-fn fixture_root() {
+fn fixture_root(installed: bool) {
     let exe = std::env::current_exe().unwrap();
     assert_eq!(exe.file_name().unwrap(), IMAGE);
     let dir = AnchoredDir::open(exe.parent().unwrap()).unwrap();
-    let image = private::open_file(&dir, IMAGE).unwrap();
+    let image = if installed {
+        // The ordinary extractor can inherit the owner's ACL. Use its
+        // existing anchored source check; the controller still pins the
+        // exact selected image and receipt before creating this process.
+        crate::uninstall_archive::source_file(&dir, IMAGE, false).unwrap()
+    } else {
+        private::open_file(&dir, IMAGE).unwrap()
+    };
     let (reader, writer) = io::pipe().unwrap();
     let nul = File::open("NUL").unwrap();
     let drive = PathBuf::from(dir.canonical.strip_prefix(r"\\?\").unwrap());
@@ -369,6 +380,95 @@ fn wait_active(job: &Job, expected: u32) {
     }
 }
 
+struct OwnedTree {
+    job: Job,
+    root: ExactProcess,
+    helper: ExactProcess,
+    identity: model::Job,
+    root_control: io::PipeWriter,
+    helper_control: File,
+    lines: Receiver<String>,
+}
+
+fn start_tree(
+    directory: &AnchoredDir,
+    image: FileIdentity,
+    image_fingerprint: model::Fingerprint,
+    authority: &mut Authority,
+    owner: Owner,
+    installed: bool,
+) -> OwnedTree {
+    let job = Job::create_owned();
+    non_inherited(job.handle()).unwrap();
+    let (stdin, mut root_control) = io::pipe().unwrap();
+    let (stdout, writer) = io::pipe().unwrap();
+    let nul = File::open("NUL").unwrap();
+    let dir = Path::new(directory.canonical.strip_prefix(r"\\?\").unwrap());
+    let child = spawn_session_fixture(
+        &dir.join(IMAGE),
+        &args(),
+        dir,
+        [stdin.as_raw_handle(), writer.as_raw_handle()],
+        nul.as_raw_handle(),
+        Some(job.handle()),
+    );
+    drop((stdin, writer, nul));
+    let lines = spawn_line_reader(stdout);
+    let root = ExactProcess::pin(child.process, child.pid, image, &job);
+    let identity = model::Job {
+        root: model::Process {
+            handle: root.handle.as_raw_handle() as usize as u64,
+            created_at: root.created,
+            image: image_fingerprint,
+        },
+        handle: job.handle() as usize as u64,
+        private_from_creation: true,
+    };
+    authority.started(owner, identity).unwrap();
+    resume(&child.thread);
+    let role = if installed {
+        "fixture-root-installed"
+    } else {
+        "fixture-root"
+    };
+    writeln!(root_control, "{role}").unwrap();
+    let handoff = receive(&lines, "helper-handoff ");
+    let fields: Vec<u64> = handoff
+        .split_whitespace()
+        .skip(1)
+        .map(|field| field.parse().unwrap())
+        .collect();
+    let [pid, created, handle, control] = fields.as_slice() else {
+        panic!("invalid fixture handoff");
+    };
+    let helper = ExactProcess::pin(
+        duplicate(&root.handle, *handle as usize),
+        *pid as u32,
+        image,
+        &job,
+    );
+    assert_eq!(helper.created, *created);
+    evidence(&format!(
+        "session-owned controller_pid={} root_pid={} helper_pid={}",
+        std::process::id(),
+        root.pid,
+        helper.pid
+    ));
+    let mut helper_control = File::from(duplicate(&root.handle, *control as usize));
+    writeln!(root_control, "resume-helper").unwrap();
+    writeln!(helper_control, "fixture-helper").unwrap();
+    assert_eq!(receive(&lines, "helper-ready"), "helper-ready");
+    OwnedTree {
+        job,
+        root,
+        helper,
+        identity,
+        root_control,
+        helper_control,
+        lines,
+    }
+}
+
 #[test]
 fn owned_windows_tree_blocks_archive_until_observed_drain() {
     let exe = std::env::current_exe().unwrap();
@@ -377,12 +477,16 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     if exe.file_name().unwrap() == IMAGE {
         assert!(std::env::args_os().skip(1).eq(args()));
         match command().as_str() {
-            "fixture-root" => fixture_root(),
+            "fixture-root" => fixture_root(false),
+            "fixture-root-installed" => fixture_root(true),
             "fixture-helper" => fixture_helper(),
             _ => panic!("invalid fixture role"),
         }
         return;
     }
+    let _one = NATIVE_CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempfile::tempdir().unwrap();
     let parent = AnchoredDir::open(temp.path()).unwrap();
     let install = private::create(&parent, "generated-install").unwrap();
@@ -425,61 +529,22 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
         )
         .unwrap();
 
-    let job = Job::create_owned();
-    non_inherited(job.handle()).unwrap();
-    let (stdin, mut root_control) = io::pipe().unwrap();
-    let (stdout, writer) = io::pipe().unwrap();
-    let nul = File::open("NUL").unwrap();
-    let dir = Path::new(content.canonical.strip_prefix(r"\\?\").unwrap());
-    let child = spawn_session_fixture(
-        &dir.join(IMAGE),
-        &args(),
-        dir,
-        [stdin.as_raw_handle(), writer.as_raw_handle()],
-        nul.as_raw_handle(),
-        Some(job.handle()),
-    );
-    drop((stdin, writer, nul));
-    let lines = spawn_line_reader(stdout);
-    let root = ExactProcess::pin(child.process, child.pid, image, &job);
-    let identity = model::Job {
-        root: model::Process {
-            handle: root.handle.as_raw_handle() as usize as u64,
-            created_at: root.created,
-            image: live.installation.selection.image,
-        },
-        handle: job.handle() as usize as u64,
-        private_from_creation: true,
-    };
-    authority.started(owner, identity).unwrap();
-    resume(&child.thread);
-    writeln!(root_control, "fixture-root").unwrap();
-    let handoff = receive(&lines, "helper-handoff ");
-    let fields: Vec<u64> = handoff
-        .split_whitespace()
-        .skip(1)
-        .map(|field| field.parse().unwrap())
-        .collect();
-    let [pid, created, handle, control] = fields.as_slice() else {
-        panic!("invalid fixture handoff");
-    };
-    let helper = ExactProcess::pin(
-        duplicate(&root.handle, *handle as usize),
-        *pid as u32,
+    let OwnedTree {
+        job,
+        root,
+        helper,
+        identity,
+        mut root_control,
+        mut helper_control,
+        lines,
+    } = start_tree(
+        &content,
         image,
-        &job,
+        live.installation.selection.image,
+        authority,
+        owner,
+        false,
     );
-    assert_eq!(helper.created, *created);
-    evidence(&format!(
-        "session-owned controller_pid={} root_pid={} helper_pid={}",
-        std::process::id(),
-        root.pid,
-        helper.pid
-    ));
-    let mut helper_control = File::from(duplicate(&root.handle, *control as usize));
-    writeln!(root_control, "resume-helper").unwrap();
-    writeln!(helper_control, "fixture-helper").unwrap();
-    assert_eq!(receive(&lines, "helper-ready"), "helper-ready");
     let observations = Observations {
         job: &job,
         root: &root,
@@ -558,3 +623,6 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     );
     evidence("session-archive-refused lock released");
 }
+
+#[path = "held_archive.rs"]
+mod held_archive;
