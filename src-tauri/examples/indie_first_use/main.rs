@@ -42,12 +42,14 @@ fn run() -> flow::Result<()> {
             State::open(Path::new(state))?.backup(Path::new(save), label)
         }
         ["list", state] => State::open(Path::new(state))?.list(),
+        ["copy-backup", state, id] => State::open(Path::new(state))?.copy_backup(id),
         ["restore", ..] => {
             Err("restore is not supported on Windows; nothing was read or changed".into())
         }
         _ => Err("usage: inspect ZIP | init NEW_STATE_DIR | \
                   import STATE_DIR ZIP SHA256 | launch STATE_DIR PROGRAM | \
-                  backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR"
+                  backup STATE_DIR SAVE_FILE LABEL | list STATE_DIR | \
+                  copy-backup STATE_DIR BACKUP_ID"
             .into()),
     }
 }

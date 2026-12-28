@@ -250,15 +250,16 @@ pub fn open_directory(parent: &AnchoredDir, name: &str) -> io::Result<AnchoredDi
     Ok(dir)
 }
 
-/// Verify the owner and DACL before reading any bytes through this handle.
-pub fn read_file(parent: &AnchoredDir, name: &str) -> io::Result<(Fingerprint, Vec<u8>)> {
+/// Hold a regular file against writing and deletion. Verify its owner and
+/// DACL before the caller reads any bytes through this handle.
+pub fn open_file(parent: &AnchoredDir, name: &str) -> io::Result<File> {
     require_simple_name(name)?;
     let file = parent
         .nt_open_relative(name, READ_FILE, FILE_SHARE_READ, OPEN_FILE)
         .map_err(ntstatus_to_io)?;
     regular_identity(&file)?;
     verify_handle(&file, false, true)?;
-    read_open_regular(&file)
+    Ok(file)
 }
 
 /// New backups have an explicit owner and owner-only DACL from creation.
