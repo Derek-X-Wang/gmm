@@ -92,3 +92,23 @@ loss, and files that a virus scanner blocks for more than two seconds.
 
 `GMM_FIRST_USE_TEST_INTERRUPT_BEFORE_PUBLISH` ends the process between staging
 and publishing. It exists for the test.
+
+## Separate local ZIP installation and Play candidate
+
+The new source experiment has its own installation and selection receipts.
+Use `inspect ZIP` to obtain the digest, then `zip-install ZIP SHA256 PARENT`
+with an existing, explicitly chosen local NTFS parent. It returns the full
+path of a new private `zip-install-…` child. The installed game files are in
+that child's `content` directory. The original ZIP stays where it was. An
+interrupted installation leaves a private stage that cannot be used for Play.
+
+`zip-candidates CHILD` displays the exact installed `.exe` paths relative to
+`content`. One candidate is preselected; with several, `zip-select CHILD
+EXACT_PATH` records the deliberate choice once. With none, Play refuses.
+`zip-play CHILD` is a separate action that checks only the selected EXE, its
+ancestor directories and installation ownership. It always refuses actual
+execution in this experimental command build. Only the integration test can
+exercise the known inert generated fixture using an owned process handle.
+There is no save, backup or full-installed-tree prerequisite for this action.
+A later fresh install gets a fresh child and selection. Reinstall and changing
+an already recorded selection are deferred.

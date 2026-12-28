@@ -679,3 +679,157 @@ fn unsafe_or_ambiguous_inputs_are_refused_without_changing_them() {
     assert!(refused("list", &[&state], &[]).contains("not private"));
     assert!(refused("backup", &[&state, &save], &["main"]).contains("not private"));
 }
+
+#[test]
+fn local_zip_install_and_deliberate_play_use_only_the_selected_image() {
+    use super::flow::install_play;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let tmp = TempDir::new().expect("owned directory");
+    let root = exact(tmp.path());
+    let inputs = root.join("inputs");
+    let parent = root.join("chosen parent");
+    fs::create_dir(&inputs).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let unrelated = parent.join("existing.txt");
+    fs::write(&unrelated, NOTE).unwrap();
+    let program = fs::read(built("indie_cli.exe")).expect("built inert fixture");
+    let zip = inputs.join("generated.zip");
+    fs::write(&zip, game_zip(&program)).unwrap();
+    let hash = sha256_hex(&fs::read(&zip).unwrap());
+    let pristine = snapshot(&inputs);
+    let install_args = |digest: &str| {
+        run(
+            &[
+                OsStr::new("zip-install"),
+                zip.as_os_str(),
+                OsStr::new(digest),
+                parent.as_os_str(),
+            ],
+            false,
+        )
+    };
+    let refused_import = install_args("wrong digest");
+    assert_eq!(refused_import.code, 1);
+    assert_eq!(names(&parent), ["existing.txt"]);
+    let cut = run(
+        &[
+            OsStr::new("zip-install"),
+            zip.as_os_str(),
+            OsStr::new(&hash),
+            parent.as_os_str(),
+        ],
+        true,
+    );
+    assert_eq!(cut.code, INTERRUPTED);
+    assert_eq!(count(&parent, "zip-install-"), 0);
+    assert_eq!(count(&parent, "stage-zip-install-"), 1);
+    let stage = parent.join(
+        names(&parent)
+            .into_iter()
+            .find(|name| name.starts_with("stage-"))
+            .unwrap(),
+    );
+    assert!(refused("zip-play", &[&stage], &[]).contains("published installation"));
+    assert_eq!(snapshot(&inputs), pristine);
+
+    let done = install_args(&hash);
+    assert_eq!(done.code, 0, "{:?}", done.stderr);
+    let child = PathBuf::from(done.stdout[0].strip_prefix("installation ").unwrap());
+    assert_eq!(child.parent(), Some(parent.as_path()));
+    assert!(done.stdout.contains(&format!("source {}", zip.display())));
+    assert!(done.stdout.contains(&format!("candidate {PROGRAM}")));
+    assert!(done.stdout.contains(&format!("selected {PROGRAM}")));
+    assert_eq!(snapshot(&inputs), pristine);
+    assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
+    assert_eq!(
+        fs::read(child.join("content").join(PROGRAM)).unwrap(),
+        program
+    );
+    let listed = accepted("zip-candidates", &[&child], &[]);
+    assert_eq!(listed, done.stdout[1..]);
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    assert!(
+        refused("zip-select", &[&child], &["bin/INDIE_CLI.EXE"]).contains("exact installed EXE")
+    );
+
+    // Neither the original ZIP nor any unrelated installed file is needed at
+    // Play. The fixture ZIP contains only the known inert EXE and text files.
+    fs::remove_file(&zip).unwrap();
+    fs::remove_file(child.join("archive.zip")).unwrap();
+    fs::write(
+        child.join("content/data/level.txt"),
+        b"changed since install",
+    )
+    .unwrap();
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    install_play::play_generated_fixture(&child).expect("deliberate fixture Play");
+    let selected = child.join("content").join(PROGRAM);
+    fs::write(&selected, b"changed generated fixture").unwrap();
+    assert!(refused("zip-play", &[&child], &[]).contains("identity or bytes changed"));
+    assert!(install_play::play_generated_fixture(&child).is_err());
+    assert_eq!(fs::read(&unrelated).unwrap(), NOTE);
+}
+
+#[test]
+fn local_zip_install_lists_exact_candidates_and_persists_only_deliberate_selection() {
+    use super::flow::install_play;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let tmp = TempDir::new().expect("owned directory");
+    let root = exact(tmp.path());
+    let zip = root.join("generated.zip");
+    let parent = root.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let bytes = generated_zip(&[
+        ("bin/One.EXE", b"inert text"),
+        ("Two.exe", b"inert text"),
+        ("other.exe/readme.txt", NOTE),
+    ]);
+    fs::write(&zip, &bytes).unwrap();
+    let hash = sha256_hex(&bytes);
+    let child = install_play::install(&zip, &hash, &parent).unwrap();
+    let listed = accepted("zip-candidates", &[&child], &[]);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|line| line.starts_with("candidate "))
+            .collect::<Vec<_>>(),
+        ["candidate Two.exe", "candidate bin/One.EXE"]
+    );
+    assert!(listed.iter().all(|line| !line.starts_with("selected ")));
+    assert!(refused("zip-play", &[&child], &[]).contains("select an exact EXE"));
+    assert!(refused("zip-select", &[&child], &["bin/one.exe"]).contains("exact installed EXE"));
+    accepted("zip-select", &[&child], &["bin/One.EXE"]);
+    assert!(accepted("zip-candidates", &[&child], &[]).contains(&"selected bin/One.EXE".to_owned()));
+    assert!(refused("zip-select", &[&child], &["Two.exe"]).contains("already has a selection"));
+    assert!(refused("zip-play", &[&child], &[]).contains("no trusted execution"));
+    assert!(install_play::play_generated_fixture(&child).is_err());
+    // Reinstall is deliberately absent; another fresh install has a distinct
+    // child and no inherited selection. Moving the original invalidates it.
+    let second = install_play::install(&zip, &hash, &parent).unwrap();
+    assert_ne!(child, second);
+    assert!(refused("zip-play", &[&second], &[]).contains("select an exact EXE"));
+    let name = child.file_name().unwrap();
+    let other_parent = root.join("other parent");
+    fs::create_dir(&other_parent).unwrap();
+    let moved = other_parent.join(name);
+    fs::rename(&child, &moved).unwrap();
+    assert!(refused("zip-play", &[&moved], &[]).contains("ownership changed"));
+    assert_eq!(fs::read(&zip).unwrap(), bytes);
+
+    let parent_before = snapshot(&parent);
+    let invalid = generated_zip(&[("../escape.exe", b"inert text")]);
+    fs::write(&zip, &invalid).unwrap();
+    assert!(install_play::install(&zip, &sha256_hex(&invalid), &parent).is_err());
+    assert_eq!(snapshot(&parent), parent_before);
+    assert!(!root.join("escape.exe").exists());
+
+    let none = generated_zip(&[("readme.txt", NOTE)]);
+    fs::write(&zip, &none).unwrap();
+    let child = install_play::install(&zip, &sha256_hex(&none), &parent).unwrap();
+    assert!(accepted("zip-candidates", &[&child], &[])
+        .iter()
+        .all(|line| !line.starts_with("candidate ")));
+    assert!(refused("zip-play", &[&child], &[]).contains("select an exact EXE"));
+}

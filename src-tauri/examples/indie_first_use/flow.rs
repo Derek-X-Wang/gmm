@@ -34,6 +34,9 @@ use crate::windows_files::{
 use crate::windows_process::{Fixture, Job};
 use crate::{archive, private};
 
+#[path = "install_play.rs"]
+pub mod install_play;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const STATE: &str = "first-use-state-v1.json";
