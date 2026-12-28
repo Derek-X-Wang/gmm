@@ -1986,7 +1986,10 @@ fn reinstall_suggestion_reopens_completed_save_history_without_writes() {
     let parent = root.join("installs");
     fs::create_dir(&parent).unwrap();
     let source = root.join("original.zip");
-    let original = generated_zip(&[("Outer/bin/game.exe", b"inert generated game")]);
+    let original = generated_zip(&[
+        ("Outer/bin/game.exe", b"inert generated game"),
+        ("readme.txt", NOTE),
+    ]);
     fs::write(&source, &original).unwrap();
     let child = install(&source, &sha256_hex(&original), &parent).unwrap();
     let content = child.join("content");
@@ -2220,6 +2223,24 @@ fn reinstall_suggestion_checks_destination_and_proves_external_preservation() {
         .unwrap_err()
         .to_string()
         .contains("already supplies"));
+
+    // Ordinary installation flattens a sole wrapper. The existing original
+    // ZIP reinstall instead preserves literal names. There is no recorded
+    // correspondence from the captured save path to that other layout.
+    let wrapped_source = root.join("wrapped.zip");
+    let wrapped = generated_zip(&[("Wrapper/bin/game.exe", b"inert wrapped game")]);
+    fs::write(&wrapped_source, &wrapped).unwrap();
+    let flattened = install(&wrapped_source, &sha256_hex(&wrapped), &parent).unwrap();
+    let flattened_save = flattened.join("content").join("Saves");
+    fs::create_dir(&flattened_save).unwrap();
+    fs::write(flattened_save.join("Slot.dat"), FIRST_SAVE).unwrap();
+    prepare(&flattened, "flattened.zip", "content/Saves");
+    let before = snapshot(&root);
+    assert!(suggest(&flattened, &wrapped_source)
+        .unwrap_err()
+        .to_string()
+        .contains("no durable save path mapping"));
+    assert_eq!(snapshot(&root), before);
 
     let outside = setup();
     let owned = AnchoredDir::open(&outside).unwrap();

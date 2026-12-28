@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::reinstall_archive::{
-    self, ExternalDestination, LocalHistory, LocalSaveOrigin, SaveNeed, VerifiedArchive,
+    self, ExternalDestination, LocalHistory, LocalSaveOrigin, Payload, SaveNeed, VerifiedArchive,
 };
 use crate::uninstall_guard::{self, open_dir, open_file};
 use serde::de::DeserializeOwned;
@@ -240,6 +240,20 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
                 != item.record.save
             {
                 return Err("selected in-game directory identity changed".into());
+            }
+            // The ordinary importer can flatten a wrapper directory and drop
+            // files. Reinstall preserves literal ZIP paths. A captured path
+            // below extracted content is only transferable when those layouts
+            // agree; the durable receipt does not map between them.
+            let (directories, files) = plan(original_game)?;
+            if !directories.iter().eq(game_payload
+                .iter()
+                .filter_map(|(path, entry)| matches!(entry, Payload::Directory).then_some(path)))
+                || !files.iter().eq(game_payload
+                    .iter()
+                    .filter_map(|(path, entry)| matches!(entry, Payload::File(_)).then_some(path)))
+            {
+                return Err("original extraction and literal reinstall layouts differ; no durable save path mapping".into());
             }
             // Apply exactly the existing reinstall plan's collision and budget checks.
             super::super::save_only::combined_payload(&game_payload, Some((relative, &verified)))?;
