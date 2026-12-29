@@ -210,7 +210,25 @@ struct Live {
     output: AnchoredDir,
 }
 
-fn live(root: &AnchoredDir, layout: Layout, current: &Current) -> Result<Live> {
+fn open_output(root: &AnchoredDir, selected: Option<&AnchoredDir>) -> Result<AnchoredDir> {
+    let Some(selected) = selected else {
+        return open_dir(root, "archives");
+    };
+    let reopened = AnchoredDir::open(&selected.path)?;
+    if reopened.identity != selected.identity || reopened.canonical != selected.canonical {
+        return Err("selected archive directory changed".into());
+    }
+    private::verify(&reopened)?;
+    online(&reopened.handle)?;
+    Ok(reopened)
+}
+
+fn live(
+    root: &AnchoredDir,
+    layout: Layout,
+    current: &Current,
+    selected_output: Option<&AnchoredDir>,
+) -> Result<Live> {
     if !matches!(current.session, Session::Idle(_))
         || current.owner != root.identity
         || directory_identity(&root.handle)? != root.identity
@@ -249,7 +267,7 @@ fn live(root: &AnchoredDir, layout: Layout, current: &Current) -> Result<Live> {
         original,
         _original_file: original_file,
         snapshot,
-        output: open_dir(root, "archives")?,
+        output: open_output(root, selected_output)?,
     })
 }
 
@@ -276,6 +294,7 @@ pub struct Operation<'a> {
     name: String,
     capture: Capture,
     stage: Option<Stage>,
+    selected_output: Option<&'a AnchoredDir>,
 }
 
 impl<'a> Operation<'a> {
@@ -296,6 +315,17 @@ impl<'a> Operation<'a> {
         mode: Option<Mode>,
         name: &str,
     ) -> Result<Self> {
+        Self::begin_at(root, layout, current, mode, name, None)
+    }
+
+    pub(crate) fn begin_at(
+        root: &'a AnchoredDir,
+        layout: Layout,
+        current: Current,
+        mode: Option<Mode>,
+        name: &str,
+        selected_output: Option<&'a AnchoredDir>,
+    ) -> Result<Self> {
         let mode = mode.ok_or("archive mode is unconfirmed")?;
         if mode == Mode::SaveOnly && current.save == Save::ConfirmedNone {
             return Err("save-only requires a confirmed selected save".into());
@@ -304,7 +334,7 @@ impl<'a> Operation<'a> {
         if !name.ends_with(".zip") {
             return Err("expected an explicit new ZIP name".into());
         }
-        let live = live(root, layout, &current)?;
+        let live = live(root, layout, &current, selected_output)?;
         if !live.output.is_proven_absent(name)? {
             return Err("archive destination occupied".into());
         }
@@ -334,6 +364,7 @@ impl<'a> Operation<'a> {
             name: name.to_owned(),
             capture,
             stage: None,
+            selected_output,
         })
     }
 
@@ -366,7 +397,7 @@ impl<'a> Operation<'a> {
         if !ulid::Ulid::from_string(stage_id).is_ok_and(|id| id.to_string() == stage_id) {
             return Err("invalid writer stage name".into());
         }
-        let current_output = open_dir(self.root, "archives")?;
+        let current_output = open_output(self.root, self.selected_output)?;
         if self.stage.is_some()
             || output.identity != self.capture.output
             || current_output.identity != output.identity
@@ -382,7 +413,12 @@ impl<'a> Operation<'a> {
         let file = open_file(output, name)?;
         let (fingerprint, bytes) = read_open_regular(&file)?;
         self.verify_archive(&bytes)?;
-        self.compare_live(&live(self.root, self.layout, &self.current)?)?;
+        self.compare_live(&live(
+            self.root,
+            self.layout,
+            &self.current,
+            self.selected_output,
+        )?)?;
         self.stage = Some(Stage { fingerprint, bytes });
         Ok(())
     }
@@ -447,6 +483,40 @@ impl<'a> Operation<'a> {
         Ok(())
     }
 
+    /// Reobserve the exact live capture under the caller's retained fence.
+    #[cfg(test)]
+    #[allow(dead_code)] // The sealed generated composition consumes this.
+    pub(crate) fn recheck(&self, current: Current) -> Result<()> {
+        if current != self.current {
+            return Err("current authority changed".into());
+        }
+        self.compare_live(&live(
+            self.root,
+            self.layout,
+            &current,
+            self.selected_output,
+        )?)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // The sealed generated composition consumes this.
+    pub(crate) fn recheck_completed(
+        &self,
+        current: Current,
+        fingerprint: &Fingerprint,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let stage = self
+            .stage
+            .as_ref()
+            .ok_or("missing operation stage evidence")?;
+        if *fingerprint != stage.fingerprint || bytes != stage.bytes {
+            return Err("completed archive differs from captured stage".into());
+        }
+        self.verify_archive(bytes)?;
+        self.recheck(current)
+    }
+
     /// Reopen the final name under the captured output directory. Keep it and
     /// the live snapshots held through pending recording and completion. The authority
     /// adapter must report fresh state under the same session fence each time.
@@ -459,7 +529,7 @@ impl<'a> Operation<'a> {
         self.record_verified(
             current,
             |observation, _| Ok(observation),
-            |observation| {
+            |observation, _| {
                 record(observation);
                 Ok(())
             },
@@ -473,7 +543,7 @@ impl<'a> Operation<'a> {
         self,
         mut current: impl FnMut() -> Result<Current>,
         pending: impl FnOnce(Observation, &Fingerprint) -> Result<T>,
-        complete: impl FnOnce(T) -> Result<()>,
+        complete: impl FnOnce(T, &Self) -> Result<()>,
     ) -> Result<()> {
         let stage = self
             .stage
@@ -482,7 +552,7 @@ impl<'a> Operation<'a> {
         if current()? != self.current {
             return Err("current authority changed".into());
         }
-        let first = live(self.root, self.layout, &self.current)?;
+        let first = live(self.root, self.layout, &self.current, self.selected_output)?;
         self.compare_live(&first)?;
         let mut file = open_file(&first.output, &self.name)?;
         let (fingerprint, bytes) = read_open_regular(&file)?;
@@ -493,7 +563,7 @@ impl<'a> Operation<'a> {
         if current()? != self.current {
             return Err("current authority changed before recording".into());
         }
-        let last = live(self.root, self.layout, &self.current)?;
+        let last = live(self.root, self.layout, &self.current, self.selected_output)?;
         self.compare_live(&last)?;
         file.rewind()?;
         let (fingerprint, bytes) = read_open_regular(&file)?;
@@ -519,7 +589,12 @@ impl<'a> Operation<'a> {
         if current()? != self.current {
             return Err("current authority changed during recording".into());
         }
-        self.compare_live(&live(self.root, self.layout, &self.current)?)?;
+        self.compare_live(&live(
+            self.root,
+            self.layout,
+            &self.current,
+            self.selected_output,
+        )?)?;
         // The exact archive remains held against writes and replacement until
         // recording and its readback complete. Verify it again on that handle.
         file.rewind()?;
@@ -530,6 +605,6 @@ impl<'a> Operation<'a> {
         {
             return Err("archive changed during recording".into());
         }
-        complete(pending)
+        complete(pending, &self)
     }
 }

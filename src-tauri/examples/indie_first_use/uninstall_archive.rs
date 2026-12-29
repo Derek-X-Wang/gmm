@@ -333,6 +333,21 @@ pub fn write_in(
     mode: Mode,
     save: SaveSelection<'_>,
     name: &str,
+    checkpoint: impl FnMut(Phase, &AnchoredDir, &str) -> Result<()>,
+) -> Result<Manifest> {
+    let output = private::open_directory(root, "archives")?;
+    write_to(root, layout, mode, save, &output, name, checkpoint)
+}
+
+/// The generated composition supplies an explicitly selected, held private
+/// destination. The ordinary writer continues to select its archives child.
+pub(crate) fn write_to(
+    root: &AnchoredDir,
+    layout: Layout,
+    mode: Mode,
+    save: SaveSelection<'_>,
+    output: &AnchoredDir,
+    name: &str,
     mut checkpoint: impl FnMut(Phase, &AnchoredDir, &str) -> Result<()>,
 ) -> Result<Manifest> {
     archive::check_component(name)?;
@@ -340,7 +355,6 @@ pub fn write_in(
         return Err("expected a new ZIP name".into());
     }
     private::verify(root)?;
-    let output = private::open_directory(root, "archives")?;
     if !output.is_proven_absent(name)? {
         return Err("archive destination already exists".into());
     }
@@ -348,15 +362,15 @@ pub fn write_in(
     let bytes = encode(&snapshot, &manifest)?;
     archive::check(&bytes)?;
     let stage = format!("stage-{}", Ulid::new());
-    let identity = private::write_file(&output, &stage, &bytes)?.identity;
-    checkpoint(Phase::StageWritten, &output, &stage)?;
-    let file = private::open_file(&output, &stage)?;
+    let identity = private::write_file(output, &stage, &bytes)?.identity;
+    checkpoint(Phase::StageWritten, output, &stage)?;
+    let file = private::open_file(output, &stage)?;
     let (fingerprint, actual) = read_open_regular(&file)?;
     if fingerprint.identity != identity {
         return Err("staged archive identity changed".into());
     }
     verify(&actual, &snapshot, &manifest)?;
-    checkpoint(Phase::StageVerified, &output, &stage)?;
+    checkpoint(Phase::StageVerified, output, &stage)?;
     // Re-enumerate the source, including newly created files, before publish.
     let (current, current_manifest) = capture(root, layout, mode, save)?;
     if current.entries != snapshot.entries || current_manifest != manifest {
@@ -366,7 +380,7 @@ pub fn write_in(
     output
         .rename_no_overwrite(&stage, identity, false, name)
         .map_err(|error| format!("archive publish failed: {error:?}"))?;
-    let published = private::open_file(&output, name)?;
+    let published = private::open_file(output, name)?;
     let (fingerprint, actual) = read_open_regular(&published)?;
     if fingerprint.identity != identity {
         return Err("published archive identity changed".into());
