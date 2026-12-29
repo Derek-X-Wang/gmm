@@ -920,3 +920,54 @@ fn identical_receipt_bytes_in_a_different_file_are_refused_on_retry() {
         .exists());
     fixture.assert_preserved(2);
 }
+
+#[test]
+fn play_reservation_is_separate_from_install_and_choose_and_opens_no_prompt() {
+    let fixture = Fixture::new(&[("one.exe", b"one"), ("two.exe", b"two")]);
+    let installed = fixture.install();
+    let claim = installed.installation().join("zip-play-pending-v1.json");
+    assert!(!claim.try_exists().unwrap());
+    let sessions = PlaySessions::default();
+    assert!(Flow::begin(
+        Fake::new(|_, _| panic!("Play must not open a picker")),
+        &fixture.gate,
+    )
+    .unwrap()
+    .reserve_play(&installed, &sessions)
+    .is_err());
+    assert!(!claim.try_exists().unwrap());
+    let selected = Flow::begin(
+        Fake::new(|ticket, prompt| match prompt {
+            Prompt::Executable(content) => path_reply(ticket, Some(content.join("two.exe"))),
+            _ => panic!("unexpected prompt"),
+        }),
+        &fixture.gate,
+    )
+    .unwrap()
+    .choose_executable(&installed)
+    .unwrap();
+    assert_eq!(selected.selected(), Some("two.exe"));
+    assert!(!claim.try_exists().unwrap());
+
+    let reservation = Flow::begin(
+        Fake::new(|_, _| panic!("Play must not open a picker")),
+        &fixture.gate,
+    )
+    .unwrap()
+    .reserve_play(&selected, &sessions)
+    .unwrap();
+    assert!(sessions.retains(&reservation).unwrap());
+    // The short interaction gate is released, but the separate host still
+    // owns the reservation. A later UI request cannot replace that owner.
+    assert!(Flow::begin(
+        Fake::new(|_, _| panic!("Play must not open a picker")),
+        &fixture.gate,
+    )
+    .unwrap()
+    .reserve_play(&selected, &sessions)
+    .is_err());
+    assert!(sessions.retains(&reservation).unwrap());
+    drop(sessions);
+    assert!(claim.try_exists().unwrap());
+    fixture.assert_preserved(1);
+}

@@ -11,6 +11,8 @@ mod common;
 pub(crate) mod picker_locations;
 mod private;
 mod receipt;
+mod session;
+pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]
 mod tests;
 mod windows_files;
@@ -25,7 +27,7 @@ use crate::core::error::SurfaceFailureKind;
 use common::{check_plain_zip, plan, refuse_nested, Held, ReadLimitExceeded, Source};
 use receipt::{
     components, is_exe, publish, receipt_failure, receipt_io, stage_plain, write_archive_file,
-    Installed, PublishPhase,
+    HeldSelection, Installed, Pinned, PublishPhase,
 };
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
@@ -368,10 +370,18 @@ pub struct InstallationView {
     selected: Option<String>,
     #[serde(skip)]
     receipt: Fingerprint,
+    #[serde(skip)]
+    selection: Option<Fingerprint>,
 }
 
 impl InstallationView {
     fn read(installed: &Installed) -> Result<Self> {
+        Self::read_held(installed).map(|(view, _, _)| view)
+    }
+
+    /// The view and the native evidence that produced it. Normal read-only
+    /// callers discard the handles; a Play reservation keeps them.
+    fn read_held(installed: &Installed) -> Result<(Self, HeldSelection, Option<Pinned>)> {
         use SurfaceFailureKind::*;
         let record = &installed.record;
         if record.gmm_archive_v1.is_some() || record.save_import.is_some() {
@@ -409,9 +419,11 @@ impl InstallationView {
             components(candidate).map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
         }
         // Reopening a selection verifies the exact file and directory identities.
-        let selected = installed
-            .selection()?
-            .map(|program| installed.pin(&program).map(|pinned| pinned.candidate.path))
+        let selection = installed.hold_selection()?;
+        let pinned = selection
+            .program
+            .as_deref()
+            .map(|program| installed.pin(program))
             .transpose()?;
         let installation = PathBuf::from(
             record
@@ -419,14 +431,16 @@ impl InstallationView {
                 .strip_prefix(r"\\?\")
                 .ok_or("expected local path")?,
         );
-        Ok(Self {
+        let view = Self {
             installation,
             source_path: record.source_path.clone(),
             archive_sha256: record.archive_sha256.clone(),
             candidates,
-            selected,
+            selected: selection.program.clone(),
             receipt: installed.receipt.clone(),
-        })
+            selection: selection.fingerprint.clone(),
+        };
+        Ok((view, selection, pinned))
     }
 
     pub fn installation(&self) -> &Path {

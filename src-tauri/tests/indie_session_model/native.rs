@@ -624,5 +624,150 @@ fn owned_windows_tree_blocks_archive_until_observed_drain() {
     evidence("session-archive-refused lock released");
 }
 
+/// Join the production reservation prerequisite to the already closed native
+/// fixture protocol. The controller still owns the actual Job and process
+/// handles. The reservation cannot consume the fixture's drain observation.
+#[test]
+fn managed_play_reservation_survives_exact_fixture_tree() {
+    use crate::flow::install_play::GeneratedPlay;
+    use gmm_lib::zip_game_install::{inspect, install, plan_install, PlaySessions};
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+
+    let _one = NATIVE_CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = tempfile::tempdir().unwrap();
+    let canonical = fs::canonicalize(temp.path()).unwrap();
+    let parent = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let source = parent.join("generated.zip");
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(IMAGE, options).unwrap();
+    zip.write_all(&image).unwrap();
+    zip.start_file("data.txt", options).unwrap();
+    zip.write_all(b"generated").unwrap();
+    let original = zip.finish().unwrap().into_inner();
+    fs::write(&source, &original).unwrap();
+    let view = install(
+        plan_install(&inspect(&source).unwrap(), &parent).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(view.selected(), Some(IMAGE));
+    let child = view.installation();
+    let claim = child.join("zip-play-pending-v1.json");
+    assert!(!claim.try_exists().unwrap());
+
+    let sessions = PlaySessions::default();
+    let request = sessions.clone();
+    let reservation = request.reserve_play(&view).unwrap();
+    drop(request);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(File::open(&claim).is_err());
+
+    // GeneratedPlay independently proves the selected installed image is
+    // our exact source-built test executable before start_tree can run it.
+    let play = GeneratedPlay::open(child).unwrap();
+    let mut digest = [0; 32];
+    hex::decode_to_slice(&play.image().sha256, &mut digest).unwrap();
+    let mut receipt_digest = [0; 32];
+    hex::decode_to_slice(&play.receipt().sha256, &mut receipt_digest).unwrap();
+    let installation = model::Installation {
+        root: id(play.root().identity),
+        parent: id(play.parent_identity()),
+        content: id(play.content().identity),
+        receipt: model::Fingerprint(id(play.receipt().identity), receipt_digest),
+        selection: model::Selection {
+            program: IMAGE,
+            ancestors: vec![id(play.content().identity)],
+            image: model::Fingerprint(id(play.image().identity), digest),
+        },
+    };
+    let mut registry = model::Model::default();
+    registry.register_fresh(installation.clone()).unwrap();
+    let authority = registry.authority(installation.root).unwrap();
+    let owner = authority
+        .reserve_play(authority.revision(), 1, &installation, true)
+        .unwrap();
+    let OwnedTree {
+        job,
+        root,
+        helper,
+        mut root_control,
+        mut helper_control,
+        lines,
+        ..
+    } = start_tree(
+        play.content(),
+        play.image().identity,
+        installation.selection.image,
+        authority,
+        owner,
+        true,
+    );
+    wait_active(&job, 2);
+    assert_eq!(root.observe(&job).unwrap(), RootState::Running);
+    assert_eq!(helper.observe(&job).unwrap(), RootState::Running);
+    assert!(PlaySessions::default().reserve_play(&view).is_err());
+
+    writeln!(root_control, "exit-root").unwrap();
+    assert_eq!(
+        wait_handle(root.handle.as_raw_handle(), TIMEOUT),
+        WAIT_OBJECT_0
+    );
+    wait_active(&job, 1);
+    assert_eq!(root.observe(&job).unwrap(), RootState::ExitedCleanly);
+    assert_eq!(helper.observe(&job).unwrap(), RootState::Running);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(sessions.reserve_play(&view).is_err());
+    assert!(File::open(&claim).is_err());
+    evidence("production ZIP Play reservation retained after exact root exit and active helper");
+
+    writeln!(helper_control, "exit-helper").unwrap();
+    assert_eq!(receive(&lines, "helper-finished"), "helper-finished");
+    assert_eq!(
+        wait_handle(helper.handle.as_raw_handle(), TIMEOUT),
+        WAIT_OBJECT_0
+    );
+    wait_active(&job, 0);
+    assert_eq!(helper.observe(&job).unwrap(), RootState::ExitedCleanly);
+    assert_eq!(job.total_processes(), 2);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(sessions.reserve_play(&view).is_err());
+    // There is no production drain/terminal adapter. The observation above
+    // is about the fixture only. Even releasing the registry cannot authorize
+    // another launch or any archive operation from the existing witness.
+    drop(sessions);
+    let bytes = fs::read(&claim).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        record["root"],
+        serde_json::to_value(play.root().identity).unwrap()
+    );
+    assert_eq!(
+        record["receipt"],
+        serde_json::to_value(play.receipt()).unwrap()
+    );
+    assert_eq!(
+        record["candidate"]["file"],
+        serde_json::to_value(play.image()).unwrap()
+    );
+    assert_eq!(record["candidate"]["path"], IMAGE);
+    assert!(PlaySessions::default().reserve_play(&view).is_err());
+    assert_eq!(fs::read(&claim).unwrap(), bytes);
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read(child.join("archive.zip")).unwrap(), original);
+    assert_eq!(
+        fs::read(child.join("content/data.txt")).unwrap(),
+        b"generated"
+    );
+    assert_eq!(fs::read_dir(child.join("archives")).unwrap().count(), 0);
+    evidence(
+        "exact generated fixture tree drained; reservation remains denial-only after owner loss",
+    );
+}
+
 #[path = "held_archive.rs"]
 mod held_archive;

@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
-use crate::zip_game_install::{self, InstallationView};
+use crate::zip_game_install::{self, InstallationView, PlayReservation, PlaySessions};
 
 mod parent_picker;
 
@@ -65,6 +65,24 @@ pub async fn choose_executable<R: Runtime>(
     })
     .await
     .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
+}
+
+/// Reserve a separate, deliberate Play request from a Rust-held selected
+/// view. The host supplies its long-lived registry. No picker is opened and
+/// the result is only a reservation; this unregistered seam starts nothing.
+pub async fn reserve_play<R: Runtime>(
+    window: &WebviewWindow<R>,
+    installation: &InstallationView,
+    sessions: &PlaySessions,
+) -> CommandResult<PlayReservation> {
+    let window = window.clone();
+    let installation = installation.clone();
+    let sessions = sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Flow::begin(NativeDialogs(&window), &ACTIVE)?.reserve_play(&installation, &sessions)
+    })
+    .await
+    .map_err(|error| CommandError::other(format!("ZIP Play reservation task failed: {error}")))?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +137,15 @@ impl<'a, D: Dialogs> Flow<'a, D> {
             return Err(CommandError::other("the ZIP dialog window changed"));
         }
         Ok(())
+    }
+
+    fn reserve_play(
+        self,
+        installation: &InstallationView,
+        sessions: &PlaySessions,
+    ) -> CommandResult<PlayReservation> {
+        self.check_window()?;
+        sessions.reserve_play(installation)
     }
 
     fn ask(&mut self, prompt: Prompt) -> CommandResult<Answer> {

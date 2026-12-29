@@ -97,6 +97,16 @@ struct Selection {
     program: String,
 }
 
+/// A selection read while its explicit record (if any) remains pinned.
+/// An absent record is only evidence for the receipt's preselection or unset
+/// choice, and must be checked again at a later ownership boundary.
+pub(super) struct HeldSelection {
+    pub(super) program: Option<String>,
+    #[allow(dead_code)] // The example's legacy selection reader uses only the path.
+    pub(super) fingerprint: Option<Fingerprint>,
+    pub(super) _file: Option<File>,
+}
+
 pub(super) fn is_exe(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -378,6 +388,16 @@ impl Installed {
             .map_err(|error| receipt_failure(ZipInstallationUnavailable, error))?;
         let receipt_handle = private::open_file(&root.dir, INSTALL_RECEIPT)
             .map_err(|error| receipt_io(error, ZipReceiptMissing))?;
+        if Path::new(
+            &normalized_handle_path(&receipt_handle)
+                .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?,
+        ) != root.dir.path.join(INSTALL_RECEIPT)
+        {
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "installation receipt spelling changed",
+            ));
+        }
         let (receipt, bytes) = read_open_regular(&receipt_handle)
             .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
         let record: Installation = serde_json::from_slice(&bytes)
@@ -408,6 +428,10 @@ impl Installed {
     }
 
     pub(super) fn selection(&self) -> Result<Option<String>> {
+        Ok(self.hold_selection()?.program)
+    }
+
+    pub(super) fn hold_selection(&self) -> Result<HeldSelection> {
         use SurfaceFailureKind::*;
         let expected = match self.record.candidates.as_slice() {
             [sole] => Some(sole.path.as_str()),
@@ -425,11 +449,25 @@ impl Installed {
             .is_proven_absent(SELECTION)
             .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?
         {
-            return Ok(self.record.preselected.clone());
+            return Ok(HeldSelection {
+                program: self.record.preselected.clone(),
+                fingerprint: None,
+                _file: None,
+            });
         }
         let file = private::open_file(&self.root.dir, SELECTION)
             .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
-        let (_, bytes) = read_open_regular(&file)
+        if Path::new(
+            &normalized_handle_path(&file)
+                .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?,
+        ) != self.root.dir.path.join(SELECTION)
+        {
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "selection record spelling changed",
+            ));
+        }
+        let (fingerprint, bytes) = read_open_regular(&file)
             .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
         let selection: Selection = serde_json::from_slice(&bytes)
             .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
@@ -439,7 +477,11 @@ impl Installed {
                 "selection does not belong to this installation",
             ));
         }
-        Ok(Some(selection.program))
+        Ok(HeldSelection {
+            program: Some(selection.program),
+            fingerprint: Some(fingerprint),
+            _file: Some(file),
+        })
     }
 
     pub(super) fn pin(&self, program: &str) -> Result<Pinned> {
