@@ -39,6 +39,9 @@ mod reinstall_layout;
 #[allow(dead_code)] // The example only uses the held directory boundary.
 mod picker_locations;
 
+#[path = "../../src/zip_game_install/verified_export.rs"]
+mod verified_export;
+
 #[path = "install_play.rs"]
 pub mod install_play;
 
