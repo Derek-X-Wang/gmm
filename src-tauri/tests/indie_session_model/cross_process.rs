@@ -9,8 +9,27 @@ use reinstall_archive::Mode;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-const READER: &str = "native::held_archive::cross_process::artifact_reader";
+const READER_IMAGE: &str = "backup-reader-fixture.exe";
+const READER: &str = "native::held_archive::cross_process::independently_reopened_backup_requires_the_same_live_owner_to_enable_next_step";
 const ACK: &str = "artifact-reader-ack ";
+
+fn reader_args() -> [OsString; 3] {
+    ["--exact", READER, "--nocapture"].map(OsString::from)
+}
+
+struct Reader {
+    directory: AnchoredDir,
+    image: File,
+}
+
+impl Reader {
+    fn new(output: &Path, bytes: &[u8]) -> Self {
+        let parent = AnchoredDir::open(output.parent().unwrap()).unwrap();
+        let directory = private::create(&parent, "independent-reader").unwrap();
+        let image = private::fixtures::pin_executable(&directory, READER_IMAGE, bytes).unwrap();
+        Self { directory, image }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ReplyFault {
@@ -44,8 +63,6 @@ struct Reply {
 // The exact source-built test role runs only in a separately launched child.
 // It never opens the installation or receives the writer's archive handles,
 // capture, lock, Job or session credential.
-#[test]
-#[ignore = "fixed subprocess role; invoked with a private request pipe"]
 fn artifact_reader() {
     let input: ReadRequest = serde_json::from_str(&command()).unwrap();
     let operation = Ulid::from_string(&input.operation).unwrap();
@@ -85,24 +102,26 @@ fn artifact_reader() {
 }
 
 fn launch_reader(
+    reader: &Reader,
     destination: &Path,
     operation: Ulid,
     fault: ReplyFault,
 ) -> flow::Result<ArtifactEvidence> {
-    // The only executable is this running, project-built test binary. Its
+    // The only executable is the pinned, byte-identical copy of the running
+    // project-built test binary, outside the generated installation. Its
     // identity and private Job membership are checked before resumption.
-    let exe = std::env::current_exe()?;
-    let image = File::open(&exe)?;
-    let identity = regular_identity(&image)?;
+    let directory = Path::new(reader.directory.canonical.strip_prefix(r"\\?\").unwrap());
+    let exe = directory.join(READER_IMAGE);
+    let identity = regular_identity(&reader.image)?;
+    non_inherited(reader.image.as_raw_handle())?;
     let job = Job::create_owned();
     let (stdin, mut control) = io::pipe()?;
     let (stdout, writer) = io::pipe()?;
     let nul = File::open("NUL")?;
-    let args = ["--exact", READER, "--ignored", "--nocapture"].map(OsString::from);
     let child = spawn_session_fixture(
         &exe,
-        &args,
-        destination.parent().unwrap(),
+        &reader_args(),
+        directory,
         [stdin.as_raw_handle(), writer.as_raw_handle()],
         nul.as_raw_handle(),
         Some(job.handle()),
@@ -201,7 +220,15 @@ fn portable_only(path: &Path, expected: &Fingerprint) {
     // The standalone CLI is built by the ordinary workspace build. Its public
     // portable preview deliberately has no completion or owner assessment.
     let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gmm-cli.exe");
+    let directory = path.parent().unwrap();
+    let before = inventory(directory);
+    let profile = directory.parent().unwrap().join("unused-cli-profile");
     let output = std::process::Command::new(exe)
+        .current_dir(directory)
+        .env("HOME", &profile)
+        .env("XDG_DATA_HOME", &profile)
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", &profile)
         .args(["zip-archive-show", "--archive"])
         .arg(path)
         .output()
@@ -217,6 +244,11 @@ fn portable_only(path: &Path, expected: &Fingerprint) {
     assert_eq!(result["completionEvidence"], "notAssessed");
     assert_eq!(result["sessionState"], "notAssessed");
     assert_eq!(result["removalAuthority"], false);
+    assert_eq!(inventory(directory), before);
+    assert_eq!(
+        fs::symlink_metadata(profile).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     evidence("portable CLI verified bytes with removalAuthority=false");
 }
 
@@ -279,6 +311,7 @@ pub(super) fn after_drain(
     assert_eq!(inventory(output), before);
     evidence("independent backup occupied case alias: preserved, no fake enable");
 
+    let reader = Reader::new(output, image);
     for (name, mode, fault, expected_error) in [
         ("full.zip", Mode::GameAndSave, CaseFault::None, None),
         ("saves.zip", Mode::SaveOnly, CaseFault::None, None),
@@ -402,7 +435,7 @@ pub(super) fn after_drain(
                     CaseFault::Reader(value) => value,
                     _ => ReplyFault::None,
                 };
-                let reply = launch_reader(path, operation, reply_fault)?;
+                let reply = launch_reader(&reader, path, operation, reply_fault)?;
                 reopened = Some(operation);
                 if fault == CaseFault::ReplaceAfterReply {
                     replace(&dir, path);
@@ -475,7 +508,7 @@ pub(super) fn after_drain(
             portable_only(&destination, &fingerprint);
         }
         if fault == CaseFault::OwnerLost {
-            assert!(launch_reader(&destination, operation, ReplyFault::None).is_ok());
+            assert!(launch_reader(&reader, &destination, operation, ReplyFault::None).is_ok());
             let prior = inventory(output);
             assert!(prepare_uninstall::prepare_independent(
                 Some(request(child, &output.join("after-loss.zip"), mode)),
@@ -497,5 +530,12 @@ pub(super) fn after_drain(
 
 #[test]
 fn independently_reopened_backup_requires_the_same_live_owner_to_enable_next_step() {
+    // Ordinary Cargo test execution is the controller. Only the fixed,
+    // separately created image may enter the inert private-pipe reader role.
+    if std::env::current_exe().unwrap().file_name().unwrap() == READER_IMAGE {
+        assert!(std::env::args_os().skip(1).eq(reader_args()));
+        artifact_reader();
+        return;
+    }
     held_case("save-only", false, Some(Case::CrossProcess));
 }
