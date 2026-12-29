@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, WaitForSingleObject, PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32,
 };
 
-use crate::windows_files::{regular_identity, AnchoredDir, FileIdentity, ALL_SHARE};
-use crate::windows_spawn::spawn_suspended;
+use super::windows_files::{regular_identity, AnchoredDir, FileIdentity, ALL_SHARE};
+use super::windows_spawn::spawn_suspended;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const KILL_ON_JOB_CLOSE: u32 = 0x2000;

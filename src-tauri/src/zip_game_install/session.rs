@@ -166,6 +166,7 @@ enum Drain {
 // requires the original Job and process handles held continuously since
 // creation, verified identity/membership, positive exit observations and
 // consistent fresh Job accounting. A count or root exit alone is insufficient.
+// The sealed native fixture implements this contract only in unit tests.
 // No production implementation exists yet.
 #[allow(dead_code)]
 trait OwnedDrain: Send {
@@ -173,11 +174,12 @@ trait OwnedDrain: Send {
 }
 
 struct Owner {
+    // On owner loss, drop the session before releasing the installation pins.
+    session: Option<Box<dyn OwnedDrain>>,
     reservation: PlayReservation,
     play: HeldPlay,
     claim: HeldClaim,
     phase: Phase,
-    session: Option<Box<dyn OwnedDrain>>,
 }
 
 // Internal transitions only. The registry holds its exclusive borrow through
