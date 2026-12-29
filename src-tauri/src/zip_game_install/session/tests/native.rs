@@ -21,6 +21,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessId, ResumeThread, TerminateProcess,
 };
 
+mod owner_loss;
+
 const IMAGE: &str = "managed-play-fixture.exe";
 const TEST: &str = "zip_game_install::session::tests::native::managed_play_native_tree_completion";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -266,29 +268,33 @@ struct Tree {
     job: Job,
 }
 
+fn fixture_dir(held: &HeldPlay, image: FileIdentity) -> Result<&Path> {
+    let candidate = &held.pinned.candidate;
+    (&held.pinned._file).rewind()?;
+    let (actual, bytes) = read_open_regular(&held.pinned._file)?;
+    if candidate.path != IMAGE
+        || actual != candidate.file
+        || actual.identity != image
+        || bytes != fs::read(std::env::current_exe()?)?
+    {
+        return Err("only the exact source-built inert fixture may run".into());
+    }
+    let directory = held
+        .pinned
+        ._dirs
+        .last()
+        .ok_or("missing fixture directory")?;
+    Ok(Path::new(
+        directory
+            .canonical
+            .strip_prefix(r"\\?\")
+            .ok_or("missing local path")?,
+    ))
+}
+
 impl Tree {
     fn start(&mut self, held: &HeldPlay, stop: Stop) -> Result<()> {
-        let candidate = &held.pinned.candidate;
-        (&held.pinned._file).rewind()?;
-        let (actual, bytes) = read_open_regular(&held.pinned._file)?;
-        if candidate.path != IMAGE
-            || actual != candidate.file
-            || actual.identity != self.image
-            || bytes != fs::read(std::env::current_exe()?)?
-        {
-            return Err("only the exact source-built inert fixture may run".into());
-        }
-        let directory = held
-            .pinned
-            ._dirs
-            .last()
-            .ok_or("missing fixture directory")?;
-        let dir = Path::new(
-            directory
-                .canonical
-                .strip_prefix(r"\\?\")
-                .ok_or("missing local path")?,
-        );
+        let dir = fixture_dir(held, self.image)?;
         non_inherited(self.job.handle())?;
         let (stdin, root_control) = io::pipe()?;
         let (stdout, writer) = io::pipe()?;
@@ -435,6 +441,7 @@ fn managed_play_native_tree_completion() {
                 assert_eq!(command(), "exit-helper");
                 marker("helper-finished");
             }
+            "fixture-owner-loss" => owner_loss::fixture_member(),
             _ => panic!("invalid fixture role"),
         }
         return;
