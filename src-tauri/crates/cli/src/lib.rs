@@ -102,7 +102,7 @@ impl Args {
             "set-variant" => &["--mod-id", "--variant-id"],
             "import" => &["--game", "--source"],
             "import-zip" => &["--game", "--archive", "--name"],
-            "zip-inspect" => &["--archive"],
+            "zip-inspect" | "zip-archive-show" => &["--archive"],
             "zip-install-plan" => &["--archive", "--parent"],
             "zip-show" => &["--installation"],
             "zip-select-plan" => &["--installation", "--candidate"],
@@ -146,6 +146,11 @@ impl Args {
             return Err(format!(
                 "{command} does not accept --data-dir; supply the exact installation child"
             ));
+        }
+        if command == "zip-archive-show" && values.contains_key("--data-dir") {
+            return Err(
+                "zip-archive-show does not accept --data-dir; supply the exact archive".into(),
+            );
         }
         if command == "zip-install" {
             if values.contains_key("--data-dir") {
@@ -222,6 +227,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     if matches!(
         args.command.as_str(),
         "zip-inspect"
+            | "zip-archive-show"
             | "zip-install-plan"
             | "zip-install"
             | "zip-show"

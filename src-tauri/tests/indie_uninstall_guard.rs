@@ -6,7 +6,7 @@ mod archive;
 #[path = "../src/zip_game_install/private.rs"]
 #[allow(dead_code)]
 mod private;
-#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+#[path = "../src/zip_game_install/reinstall_archive.rs"]
 #[allow(dead_code)]
 mod reinstall_archive;
 #[path = "../examples/indie_first_use/uninstall_archive.rs"]

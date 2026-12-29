@@ -7,10 +7,13 @@
 //! This module has no IPC handler.
 
 mod archive;
+mod archive_inspection;
+pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
 pub(crate) mod picker_locations;
 mod private;
 mod receipt;
+mod reinstall_archive;
 mod session;
 pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]

@@ -133,6 +133,14 @@ impl Fixture {
         )
     }
 
+    fn archive_show(&self, path: &Path, code: i32) -> Value {
+        self.unchanged(
+            &["zip-archive-show", "--archive", path.to_str().unwrap()],
+            false,
+            code,
+        )
+    }
+
     fn install_args<'a>(&'a self, id: &'a str, digest: &'a str) -> [&'a str; 9] {
         [
             "zip-install",
@@ -264,6 +272,63 @@ fn show_requires_one_explicit_location_and_rejects_profile_and_mutations() {
     );
 }
 
+#[test]
+fn archive_show_requires_one_explicit_archive_and_rejects_profile_or_mutations() {
+    let fixture = Fixture::new();
+    let source = fixture.source.to_str().unwrap();
+    for args in [
+        vec!["zip-archive-show"],
+        vec!["zip-archive-show", "--archive", ""],
+        vec!["zip-archive-show", "--archive", source, "--archive", source],
+        vec![
+            "zip-archive-show",
+            "--archive",
+            source,
+            "--installation",
+            "child",
+        ],
+        vec!["zip-archive-show", "--archive", source, "--operation", "id"],
+        vec![
+            "zip-archive-show",
+            "--archive",
+            source,
+            "--parent",
+            "parent",
+        ],
+        vec![
+            "zip-archive-show",
+            "--archive",
+            source,
+            "--new-child",
+            "child",
+        ],
+        vec!["zip-archive-show", "--archive", source, "--confirm"],
+        vec!["zip-archive-show", "--archive", source, "--dry-run"],
+        vec!["zip-archive-show", "--archive", source, "--allow-attention"],
+    ] {
+        assert_eq!(fixture.unchanged(&args, false, 1)["kind"], "other");
+    }
+    assert_eq!(
+        fixture.invoke(&["zip-archive-show", "--archive", source], 1)["kind"],
+        "other"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn archive_show_refuses_unsupported_platform_without_opening_state() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.source, b"generated archive").unwrap();
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "unsupportedPlatform"
+    );
+    assert_eq!(
+        fixture.archive_show(&fixture.root.join("missing.zip"), 2)["kind"],
+        "unsupportedPlatform"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn ordinary_zip_commands_return_unsupported_platform_without_opening_state() {
@@ -303,6 +368,395 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         }
     }
     fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
+}
+
+// A fixture of the writer's exact v1 JSON shape, independently generated for
+// the actual CLI binary. The existing writer/reader roundtrip suite separately
+// exercises the canonical writer against the same shared verifier.
+#[cfg(windows)]
+fn gmm_zip(
+    path: &Path,
+    version: u32,
+    mode: &str,
+    game_root: Option<&str>,
+    save_root: Option<&str>,
+    entries: &[(&str, &[u8], Option<&str>)],
+) {
+    #[derive(serde::Serialize)]
+    struct Manifest<'a> {
+        version: u32,
+        mode: &'a str,
+        game_root: Option<&'a str>,
+        save_root: Option<&'a str>,
+        entries: Vec<Record<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        path: &'a str,
+        bytes: Option<usize>,
+        sha256: Option<&'a str>,
+    }
+    let manifest = serde_json::to_vec(&Manifest {
+        version,
+        mode,
+        game_root,
+        save_root,
+        entries: entries
+            .iter()
+            .map(|(name, bytes, digest)| Record {
+                path: name.trim_end_matches('/'),
+                bytes: digest.map(|_| bytes.len()),
+                sha256: *digest,
+            })
+            .collect(),
+    })
+    .unwrap();
+    let mut zip_entries = vec![("manifest.json", manifest.as_slice())];
+    zip_entries.extend(entries.iter().map(|(name, bytes, _)| (*name, *bytes)));
+    write_zip(path, &zip_entries);
+}
+
+#[cfg(windows)]
+const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[cfg(windows)]
+#[test]
+fn archive_show_verifies_both_modes_and_declared_save_layout_without_writes() {
+    let fixture = Fixture::new();
+    let game = ("game/game.exe", &b"abc"[..], Some(ABC_SHA256));
+    let save = ("save/slot.dat", &b"abc"[..], Some(ABC_SHA256));
+    let inline = ("game/saves/slot.dat", &b"abc"[..], Some(ABC_SHA256));
+    let empty = &b""[..];
+    for (mode, game_root, save_root, entries, origin, relative, directories, files, requirement) in [
+        (
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![("game/", empty, None), game],
+            "noneDeclared",
+            None,
+            vec!["game"],
+            vec!["game/game.exe"],
+            "no selected save",
+        ),
+        (
+            "game_and_save",
+            Some("game"),
+            Some("game/saves"),
+            vec![
+                ("game/", empty, None),
+                game,
+                ("game/saves/", empty, None),
+                inline,
+            ],
+            "inGame",
+            Some("saves"),
+            vec!["game", "game/saves"],
+            vec!["game/game.exe", "game/saves/slot.dat"],
+            "included save",
+        ),
+        (
+            "game_and_save",
+            Some("game"),
+            Some("save"),
+            vec![("game/", empty, None), game, ("save/", empty, None), save],
+            "external",
+            None,
+            vec!["game", "save"],
+            vec!["game/game.exe", "save/slot.dat"],
+            "Separate save restoration from a full archive is unsupported",
+        ),
+        (
+            "save_only",
+            None,
+            Some("save"),
+            vec![("save/", empty, None), save],
+            "unknown",
+            None,
+            vec!["save"],
+            vec!["save/slot.dat"],
+            "separate original game ZIP",
+        ),
+    ] {
+        gmm_zip(&fixture.source, 1, mode, game_root, save_root, &entries);
+        let inspected = fixture.archive_show(&fixture.source, 0);
+        let digest = inspected["archiveSha256"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let requirements = inspected["reinstallRequirements"].as_str().unwrap();
+        assert!(requirements.contains(requirement), "{requirements}");
+        assert_eq!(
+            inspected,
+            json!({
+                "sourcePath": fixture.source,
+                "archiveSha256": digest,
+                "manifestVersion": 1,
+                "mode": mode,
+                "gameRoot": game_root,
+                "saveRoot": save_root,
+                "directories": directories,
+                "files": files,
+                "saveOrigin": origin,
+                "saveOriginEvidence": if mode == "save_only" { "unknown" } else { "manifestDeclaration" },
+                "saveRelativePath": relative,
+                "requiresSeparateGameZip": mode == "save_only",
+                "reinstallRequirements": requirements,
+                "assessment": "archivePayloadVerified",
+                "readOnly": true,
+                "payloadVerified": true,
+                "provenance": "artifactOnly",
+                "completionEvidence": "notAssessed",
+                "currentSaveState": "unknown",
+                "compatibility": "unknown",
+                "sessionState": "notAssessed",
+                "removalAuthority": false,
+                "destinationAssessment": "notChecked",
+            })
+        );
+        // The ordinary normalizer retains its existing envelope refusal.
+        assert_eq!(fixture.inspect(2)["kind"], "zipArchiveRejected");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_show_keeps_portable_integrity_separate_from_completion_and_profile() {
+    let fixture = Fixture::new();
+    let entries = [
+        ("save/", &b""[..], None),
+        ("save/slot.dat", &b"abc"[..], Some(ABC_SHA256)),
+    ];
+    gmm_zip(
+        &fixture.source,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &entries,
+    );
+    let initial = fixture.archive_show(&fixture.source, 0);
+    assert_eq!(initial["completionEvidence"], "notAssessed");
+    assert_eq!(initial["saveOrigin"], "unknown");
+    assert_eq!(initial["saveOriginEvidence"], "unknown");
+    // A valid detached payload can coexist with pending/partial/contradictory
+    // local evidence. This query uses only the path supplied by its caller.
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    fs::write(
+        fixture.root.join(format!("prepare-{id}.json")),
+        b"{\"completed\":false}",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join(format!("complete-{id}.json")),
+        b"unverified completion",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join(format!("stage-complete-{id}.json")),
+        b"incomplete",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join(format!("zip-install-attempt-{id}.claim")),
+        b"claim",
+    )
+    .unwrap();
+    fs::create_dir_all(fixture.profile.join("GMM/instance.lock")).unwrap();
+    fs::write(
+        fixture.profile.join("GMM/gmm.db"),
+        b"synthetic non-database",
+    )
+    .unwrap();
+    fs::write(
+        fixture.parent.join("live-save.dat"),
+        b"preserve generated current save",
+    )
+    .unwrap();
+    assert_eq!(fixture.archive_show(&fixture.source, 0), initial);
+    let bytes = fs::read(&fixture.source).unwrap();
+    let detached = fixture.root.join(format!("gmm-archive-{id}.zip"));
+    fs::write(&detached, &bytes).unwrap();
+    let mut expected = initial.clone();
+    expected["sourcePath"] = json!(detached);
+    assert_eq!(fixture.archive_show(&detached, 0), expected);
+    // Even internally valid ZIP bytes under incomplete or receipt names do
+    // not qualify as the selected archive. No other input is chosen for it.
+    for name in [
+        format!("gmm-archive-incomplete-{id}.partial"),
+        format!("gmm-archive-incomplete-{id}.zip"),
+        format!("prepare-{id}.json"),
+        format!("zip-install-attempt-{id}.claim"),
+    ] {
+        let path = fixture.root.join(name);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(fixture.archive_show(&path, 2)["kind"], "zipArchiveRejected");
+    }
+    assert_eq!(fixture.archive_show(&fixture.source, 0), initial);
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_show_refuses_ordinary_incomplete_unsupported_or_drifting_payload() {
+    let fixture = Fixture::new();
+    let empty = &b""[..];
+    let game = ("game/game.exe", &b"abc"[..], Some(ABC_SHA256));
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipSourceUnavailable"
+    );
+    write_zip(&fixture.source, &[("game.exe", b"ordinary ZIP")]);
+    assert_eq!(fixture.inspect(0)["assessment"], "inventoryValidated");
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipArchiveRejected"
+    );
+    write_zip(
+        &fixture.source,
+        &[("manifest.json", b"{}"), ("game/", empty)],
+    );
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipArchiveRejected"
+    );
+    for (version, mode, root, save, entries) in [
+        (
+            2,
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![("game/", empty, None), game],
+        ),
+        (
+            0,
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![("game/", empty, None), game],
+        ),
+        (
+            1,
+            "save_only",
+            Some("game"),
+            None,
+            vec![("game/", empty, None), game],
+        ),
+        (
+            1,
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![
+                ("game/", empty, None),
+                ("game/game.exe", &b"xyz"[..], Some(ABC_SHA256)),
+            ],
+        ),
+        (
+            1,
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![
+                ("game/", empty, None),
+                (
+                    "game/missing-parent/game.exe",
+                    &b"abc"[..],
+                    Some(ABC_SHA256),
+                ),
+            ],
+        ),
+        (
+            1,
+            "game_and_save",
+            Some("game"),
+            None,
+            vec![
+                ("game/", empty, None),
+                ("game/../escape.exe", &b"abc"[..], Some(ABC_SHA256)),
+            ],
+        ),
+    ] {
+        gmm_zip(&fixture.source, version, mode, root, save, &entries);
+        assert_eq!(
+            fixture.archive_show(&fixture.source, 2)["kind"],
+            "zipArchiveRejected"
+        );
+    }
+    gmm_zip(
+        &fixture.source,
+        1,
+        "game_and_save",
+        Some("game"),
+        None,
+        &[("game/", empty, None), game],
+    );
+    let bytes = fs::read(&fixture.source).unwrap();
+    fs::write(&fixture.source, &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipArchiveRejected"
+    );
+    // Later independent inspection uses the current valid bytes; no legacy
+    // or malformed result created a selected archive or a write authority.
+    fs::write(&fixture.source, bytes).unwrap();
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 0)["payloadVerified"],
+        true
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_show_refuses_unsafe_spelling_and_unavailable_native_source() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let fixture = Fixture::new();
+    gmm_zip(
+        &fixture.source,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", &b""[..], None),
+            ("save/slot.dat", &b"abc"[..], Some(ABC_SHA256)),
+        ],
+    );
+    for path in [
+        PathBuf::from("generated source.zip"),
+        fixture.root.join("GENERATED SOURCE.ZIP"),
+        fixture.root.join(format!("{}.zip", "界".repeat(256))),
+    ] {
+        let error = fixture.archive_show(&path, 2);
+        assert_eq!(error["kind"], "zipSourceUnavailable");
+        assert!(!error["message"]
+            .as_str()
+            .unwrap()
+            .contains(fixture.source.to_str().unwrap()));
+    }
+    let held_writer = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(1)
+        .open(&fixture.source)
+        .unwrap();
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipSourceUnavailable"
+    );
+    drop(held_writer);
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 0)["payloadVerified"],
+        true
+    );
+    let alias = fixture.root.join("hardlink.zip");
+    fs::hard_link(&fixture.source, &alias).unwrap();
+    assert_eq!(
+        fixture.archive_show(&alias, 2)["kind"],
+        "zipSourceUnavailable"
+    );
+    assert_eq!(
+        fixture.archive_show(&fixture.source, 2)["kind"],
+        "zipSourceUnavailable"
+    );
 }
 
 #[cfg(windows)]
@@ -449,6 +903,12 @@ fn binary_rejects_an_oversize_source_as_an_archive_failure_without_writes() {
     });
     assert_eq!(fixture.inspect(2), expected);
     assert_eq!(fixture.plan(&fixture.parent, &[], 2), expected);
+    let archive_error = fixture.archive_show(&fixture.source, 2);
+    assert_eq!(archive_error["kind"], "zipArchiveRejected");
+    assert!(archive_error["message"]
+        .as_str()
+        .unwrap()
+        .contains("64 MiB"));
 }
 
 #[cfg(windows)]
