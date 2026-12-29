@@ -1,9 +1,10 @@
 //! Reservation prerequisite for a future managed ordinary ZIP Play.
 //!
 //! The desktop owner outlives a request and holds its receipt, selection,
-//! image, and a create-only denial witness. There is no native execution or
-//! terminal-session adapter here. Even a released handle never makes an
-//! existing witness eligible for another reservation.
+//! image, and a create-only denial witness. Private terminal transitions
+//! describe only the retained generation in memory. A native adapter and
+//! durable terminal protocol are still required; every existing claim denies
+//! another reservation, including after owner loss.
 
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fs::File;
@@ -141,12 +142,97 @@ impl HeldClaim {
     }
 }
 
+// These private transitions are dormant until a reviewed native adapter can
+// supply continuous Job and process-handle evidence. No observation or phase
+// can be constructed by an app/CLI caller or recovered from stored bytes.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Reserved,
+    Uncertain,
+    Owned,
+    NeverStarted,
+    Completed,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drain {
+    Active,
+    Drained,
+}
+
+// Only an adapter inside this module can implement this contract. Drained
+// requires the original Job and process handles held continuously since
+// creation, verified identity/membership, positive exit observations and
+// consistent fresh Job accounting. A count or root exit alone is insufficient.
+// No production implementation exists yet.
+#[allow(dead_code)]
+trait OwnedDrain: Send {
+    fn observe(&self) -> Result<Drain>;
+}
+
 struct Owner {
     reservation: PlayReservation,
-    _play: HeldPlay,
-    _claim: HeldClaim,
-    #[cfg(test)]
-    fixture: FixtureHandoff,
+    play: HeldPlay,
+    claim: HeldClaim,
+    phase: Phase,
+    session: Option<Box<dyn OwnedDrain>>,
+}
+
+// Internal transitions only. The registry holds its exclusive borrow through
+// every check and change; the retained session is kept even on uncertainty.
+#[allow(dead_code)]
+impl Owner {
+    fn recheck(&self) -> Result<()> {
+        self.claim.recheck()?;
+        self.play.recheck()
+    }
+
+    fn consume_unstarted(&mut self) -> Result<()> {
+        if self.phase != Phase::Reserved {
+            return Err("ZIP Play reservation was already attempted or settled".into());
+        }
+        // Any failed recheck or ambiguous handoff leaves a permanent blocker.
+        self.phase = Phase::Uncertain;
+        self.recheck()
+    }
+
+    // Explicit refusal while still on the pre-spawn side of the boundary.
+    // Once handoff is attempted, even a returned error cannot establish this.
+    fn refuse_before_spawn(&mut self) -> CommandResult<()> {
+        self.consume_unstarted().map_err(reopen_error)?;
+        self.phase = Phase::NeverStarted;
+        Ok(())
+    }
+
+    fn observe_completion(&mut self) -> CommandResult<Drain> {
+        if self.phase != Phase::Owned {
+            return Err(CommandError::other(
+                "ZIP Play has no unsettled retained process owner",
+            ));
+        }
+        self.phase = Phase::Uncertain;
+        self.recheck().map_err(reopen_error)?;
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| CommandError::other("missing held process owner"))?;
+        if session.observe().map_err(reopen_error)? == Drain::Active {
+            self.phase = Phase::Owned;
+            return Ok(Drain::Active);
+        }
+        // Preliminary drain is never a terminal result. Recheck the same
+        // held installation and ask the same retained session again before
+        // committing the in-memory transition. Any contradiction stays uncertain.
+        self.recheck().map_err(reopen_error)?;
+        if session.observe().map_err(reopen_error)? != Drain::Drained {
+            return Err(CommandError::other("ZIP Play drain evidence changed"));
+        }
+        self.recheck().map_err(reopen_error)?;
+        self.phase = Phase::Completed;
+        Ok(Drain::Drained)
+    }
 }
 
 impl PlaySessions {
@@ -176,7 +262,9 @@ impl PlaySessions {
             token: Ulid::new().to_string(),
         };
         let claim = HeldClaim::create(&play, &reservation).map_err(|error| {
-            CommandError::other(format!("ZIP Play reservation refused: {error}"))
+            CommandError::other(format!(
+                "ZIP Play reservation refused or uncertain; preserve any evidence: {error}"
+            ))
         })?;
         // A later failure preserves the denial witness. No native handoff
         // may be attempted without the exact held evidence.
@@ -190,10 +278,10 @@ impl PlaySessions {
             })?;
         entry.insert(Owner {
             reservation: reservation.clone(),
-            _play: play,
-            _claim: claim,
-            #[cfg(test)]
-            fixture: FixtureHandoff::default(),
+            play,
+            claim,
+            phase: Phase::Reserved,
+            session: None,
         });
         Ok(reservation)
     }
@@ -211,38 +299,44 @@ impl PlaySessions {
     }
 }
 
-// A recording adapter for generated tests only. The production library has
-// no caller-supplied handoff, execution or completion surface. In particular a
-// successful fake callback cannot make an installation idle or release it.
-#[cfg(test)]
-#[derive(Default)]
-struct FixtureHandoff {
-    attempted: bool,
-    _retained: Option<Arc<()>>,
-}
-
-#[cfg(test)]
+// Keep the private transition gate bound to the original live registry and
+// exact generation. No lookup by path, witness token parsing or owner adoption.
 impl PlaySessions {
-    fn handoff_fixture(
+    #[allow(dead_code)]
+    fn with_owner<T>(
         &self,
         reservation: &PlayReservation,
-        handoff: impl FnOnce(&HeldPlay) -> CommandResult<Arc<()>>,
-    ) -> CommandResult<()> {
+        action: impl FnOnce(&mut Owner) -> CommandResult<T>,
+    ) -> CommandResult<T> {
         let mut owners = self
             .owners
             .try_lock()
             .map_err(|_| CommandError::other("ZIP Play ownership is busy or uncertain"))?;
         let owner = owners
             .get_mut(&reservation.root)
-            .filter(|owner| owner.reservation == *reservation && !owner.fixture.attempted)
-            .ok_or_else(|| {
-                CommandError::other("ZIP Play reservation is stale or already attempted")
-            })?;
-        owner.fixture.attempted = true;
-        owner._claim.recheck().map_err(reopen_error)?;
-        owner._play.recheck().map_err(reopen_error)?;
-        owner.fixture._retained = Some(handoff(&owner._play)?);
-        Ok(())
+            .filter(|owner| owner.reservation == *reservation)
+            .ok_or_else(|| CommandError::other("ZIP Play reservation is stale or owner lost"))?;
+        action(owner)
+    }
+}
+
+// Only generated tests can attach a session. Normal builds have no handoff,
+// completion entrypoint or repeat permission, even for terminal phases.
+#[cfg(test)]
+impl PlaySessions {
+    fn handoff_fixture(
+        &self,
+        reservation: &PlayReservation,
+        handoff: impl FnOnce(&HeldPlay) -> CommandResult<Box<dyn OwnedDrain>>,
+    ) -> CommandResult<()> {
+        // Preserve the original error from the recording adapter. It may have
+        // attempted creation before failing, so the owner remains uncertain.
+        self.with_owner(reservation, |owner| {
+            owner.consume_unstarted().map_err(reopen_error)?;
+            owner.session = Some(handoff(&owner.play)?);
+            owner.phase = Phase::Owned;
+            Ok(())
+        })
     }
 }
 
