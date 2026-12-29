@@ -3,6 +3,11 @@
 //! only a verified process handle and pipes, never a Job handle.
 
 use super::*;
+use windows_sys::Win32::System::Threading::{
+    GetProcessIdOfThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+
+mod pre_resume;
 
 const NATURAL_NONZERO: u32 = 7;
 const CONTROLLER_CLEANUP: u32 = 77;
@@ -99,8 +104,7 @@ impl Controller {
                 // Observe the controller's failure/unwind cleanup via a
                 // separate observation witness to the same process object.
                 // It has no cleanup authority and no Job handle.
-                let mut witness =
-                    Process::retain(self.process.handle.try_clone()?, self.process.pid);
+                let mut witness = duplicate_fixture_process(&self.process, false)?;
                 witness.cleanup = false;
                 witness.created = self.process.created;
                 non_inherited(witness.handle.as_raw_handle())?;
@@ -137,14 +141,47 @@ impl Drop for Controller {
     }
 }
 
+// Source is the exact already retained fixture process, never a PID lookup.
+// Observation witnesses cannot terminate even if their handle escapes a guard.
+fn duplicate_fixture_process(process: &Process, cleanup: bool) -> Result<Process> {
+    if !process.verified || !process.identity_matches() {
+        return Err("lost exact fixture creation identity".into());
+    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let access = if cleanup {
+        access | PROCESS_TERMINATE
+    } else {
+        access
+    };
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: source is the continuously held, verified creation object.
+    checked(unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            process.handle.as_raw_handle(),
+            GetCurrentProcess(),
+            &mut raw,
+            access,
+            0,
+            0,
+        )
+    })?;
+    // SAFETY: successful duplication returned a new owned handle.
+    let mut duplicate = Process::retain(unsafe { OwnedHandle::from_raw_handle(raw) }, process.pid);
+    duplicate.cleanup = false;
+    Ok(duplicate)
+}
+
 struct OwnerLoss {
     process: Option<Process>,
+    thread: Option<OwnedHandle>,
+    resume_gate_attempted: bool,
     image: FileIdentity,
     job: Job,
 }
 
 impl OwnerLoss {
-    fn start(&mut self, held: &HeldPlay) -> Result<Controller> {
+    fn prepare(&mut self, held: &HeldPlay) -> Result<Controller> {
         let dir = fixture_dir(held, self.image)?;
         non_inherited(self.job.handle())?;
         let (stdin, control) = io::pipe()?;
@@ -160,13 +197,13 @@ impl OwnerLoss {
             Some(self.job.handle()),
         );
         self.process = Some(Process::retain(child.process, child.pid));
+        self.thread = Some(child.thread);
         let process = self.process.as_mut().unwrap();
         // Owner loss must never explicitly terminate this member. The private
         // setup Job is still armed until independent cleanup is established.
         process.cleanup = false;
         process.pin(&self.job, self.image)?;
-        let mut cleanup = Process::retain(process.handle.try_clone()?, process.pid);
-        cleanup.cleanup = false;
+        let mut cleanup = duplicate_fixture_process(process, true)?;
         cleanup.pin(&self.job, self.image)?;
         if cleanup.created != process.created
             || cleanup.handle.as_raw_handle() == process.handle.as_raw_handle()
@@ -175,21 +212,58 @@ impl OwnerLoss {
         }
         cleanup.cleanup = true;
         drop((stdin, writer, nul));
-        let mut controller = Controller {
+        Ok(Controller {
             process: cleanup,
             control: Some(control),
             lines: spawn_line_reader(stdout),
             image: self.image,
-        };
-        resume(&child.thread)?;
+        })
+    }
+
+    fn verify_suspended_custody(&self, controller: &Controller) -> Result<()> {
+        let process = self.process.as_ref().ok_or("missing retained root")?;
+        let thread = self.thread.as_ref().ok_or("missing original thread")?;
+        non_inherited(self.job.handle())?;
+        non_inherited(thread.as_raw_handle())?;
+        // SAFETY: the thread is the continuously held creation handle.
+        if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != process.pid
+            || wait_handle(thread.as_raw_handle(), Duration::ZERO) != WAIT_TIMEOUT
+            || process.cleanup
+            || !controller.process.cleanup
+            || process.pid != controller.process.pid
+            || process.created != controller.process.created
+            || process.handle.as_raw_handle() == controller.process.handle.as_raw_handle()
+            || process.exited(&self.job, self.image)?
+            || controller.process.exited(&self.job, self.image)?
+            || self.job.process_counts()? != (1, 1)
+        {
+            return Err("suspended fixture custody not established".into());
+        }
+        Ok(())
+    }
+
+    fn resume_prepared(&mut self, controller: &mut Controller) -> Result<()> {
+        let thread = self.thread.take().ok_or("missing original thread")?;
+        resume(&thread)?;
         controller.send("fixture-owner-loss")?;
         if receive(&controller.lines, "owner-loss-ready")? != "owner-loss-ready" {
             return Err("missing owner-loss fixture readiness".into());
         }
+        Ok(())
+    }
+
+    fn start(&mut self, held: &HeldPlay) -> Result<Controller> {
+        let mut controller = self.prepare(held)?;
+        self.verify_suspended_custody(&controller)?;
+        self.resume_prepared(&mut controller)?;
         // Keep the setup safety net through the last potentially suspended
         // state. Once the sole member is responding and both exact handles
         // are qualified, arm only the independent controller cleanup.
-        if process.exited(&self.job, self.image)?
+        if self
+            .process
+            .as_ref()
+            .ok_or("missing retained root")?
+            .exited(&self.job, self.image)?
             || controller.process.exited(&self.job, self.image)?
             || self.job.process_counts()? != (1, 1)
         {
@@ -224,18 +298,25 @@ impl OwnedDrain for Arc<Mutex<OwnerLoss>> {
     }
 }
 
+fn retain_session(owner: &mut Owner) -> Arc<Mutex<OwnerLoss>> {
+    let session = Arc::new(Mutex::new(OwnerLoss {
+        process: None,
+        thread: None,
+        resume_gate_attempted: false,
+        image: owner.play.pinned.candidate.file.identity,
+        job: Job::create_owned(),
+    }));
+    owner.session = Some(Box::new(Arc::clone(&session)));
+    session
+}
+
 fn start(
     sessions: &PlaySessions,
     reservation: &PlayReservation,
 ) -> CommandResult<(Arc<Mutex<OwnerLoss>>, Controller)> {
     sessions.with_owner(reservation, |owner| {
         owner.consume_unstarted().map_err(reopen_error)?;
-        let session = Arc::new(Mutex::new(OwnerLoss {
-            process: None,
-            image: owner.play.pinned.candidate.file.identity,
-            job: Job::create_owned(),
-        }));
-        owner.session = Some(Box::new(Arc::clone(&session)));
+        let session = retain_session(owner);
         let controller = session
             .lock()
             .unwrap()
