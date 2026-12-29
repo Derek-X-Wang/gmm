@@ -541,9 +541,22 @@ impl<'a> Operation<'a> {
     /// same archive and live handles and the caller's fence are still held.
     pub fn record_verified<T>(
         self,
-        mut current: impl FnMut() -> Result<Current>,
+        current: impl FnMut() -> Result<Current>,
         pending: impl FnOnce(Observation, &Fingerprint) -> Result<T>,
         complete: impl FnOnce(T, &Self) -> Result<()>,
+    ) -> Result<()> {
+        self.record_verified_then(current, pending, complete, |_, ()| Ok(()))
+    }
+
+    /// Continue the single consumed operation after closing every final file
+    /// handle. The continuation borrows the original capture; it cannot renew
+    /// it from serialized history or construct another operation.
+    pub(crate) fn record_verified_then<T, U>(
+        self,
+        mut current: impl FnMut() -> Result<Current>,
+        pending: impl FnOnce(Observation, &Fingerprint) -> Result<T>,
+        complete: impl FnOnce(T, &Self) -> Result<U>,
+        after_close: impl FnOnce(&Self, U) -> Result<()>,
     ) -> Result<()> {
         let stage = self
             .stage
@@ -605,6 +618,8 @@ impl<'a> Operation<'a> {
         {
             return Err("archive changed during recording".into());
         }
-        complete(pending, &self)
+        let result = complete(pending, &self)?;
+        drop((file, first, last));
+        after_close(&self, result)
     }
 }

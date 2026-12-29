@@ -357,9 +357,19 @@ impl Preparation<'_, '_> {
 
     fn run(
         &self,
+        guard: Operation<'_>,
+        checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
+        finish: impl FnOnce(PendingPublication, &Operation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.run_then(guard, checkpoint, finish, |_, ()| Ok(()))
+    }
+
+    fn run_then<T>(
+        &self,
         mut guard: Operation<'_>,
         mut checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
-        finish: impl FnOnce(PendingPublication, &Operation<'_>) -> Result<()>,
+        finish: impl FnOnce(PendingPublication, &Operation<'_>) -> Result<T>,
+        after_close: impl FnOnce(&Operation<'_>, T) -> Result<()>,
     ) -> Result<()> {
         let Self {
             mode,
@@ -381,7 +391,7 @@ impl Preparation<'_, '_> {
         };
         // The receipt's original handle and the output directory stay open, as
         // does the caller's fence, through writer publish and receipt readback.
-        let result = (|| -> Result<()> {
+        let result = (|| {
             uninstall_archive::write_to(
                 &install.root.dir,
                 Layout::Installation,
@@ -400,7 +410,7 @@ impl Preparation<'_, '_> {
                 },
             )?;
             checkpoint(Checkpoint::Published, &receipt_name)?;
-            guard.record_verified(
+            guard.record_verified_then(
                 || self.current(),
                 |_, archive| {
                     let receipt = PendingReceipt {
@@ -447,8 +457,8 @@ impl Preparation<'_, '_> {
                     })
                 },
                 finish,
-            )?;
-            Ok(())
+                after_close,
+            )
         })();
         result.map_err(|error| format!("archive preparation incomplete: {error}").into())
     }
