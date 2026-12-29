@@ -7,6 +7,13 @@ use crate::uninstall_archive::{self, Layout, Mode, Phase, SaveSelection};
 use crate::uninstall_guard::{Current, Operation, Save, Session};
 use std::fs::File;
 
+#[path = "archive_export.rs"]
+#[allow(dead_code)] // Source-only experiment; no application or example command.
+pub mod archive_export;
+
+#[path = "completed_archive.rs"]
+mod completed_archive;
+
 #[path = "reinstall_suggestion.rs"]
 #[allow(dead_code)] // Reusable read-only experiment; no command consumes it yet.
 pub mod reinstall_suggestion;

@@ -16,7 +16,6 @@ use windows_files::{
     FileIdentity, Fingerprint, RenameError, FILE_READ_DATA,
 };
 
-pub(super) const INSTALL_RECEIPT: &str = "zip-install-v1.json";
 pub(super) const SELECTION: &str = "zip-selection-v1.json";
 pub(super) const SAVE_ARCHIVE: &str = "save-archive.zip";
 
