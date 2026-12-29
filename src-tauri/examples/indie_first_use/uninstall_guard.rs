@@ -8,13 +8,11 @@ use std::fs::{self, File};
 use std::io::Seek as _;
 use std::path::Path;
 
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE;
-
 use crate::reinstall_archive::{self, ExternalDestination, Payload, SaveNeed};
 use crate::uninstall_archive::{self, Layout, Mode, SaveSelection};
 use crate::windows_files::{
-    directory_identity, handle_info, normalized_handle_path, read_open_regular, AnchoredDir,
-    FileIdentity, Fingerprint, READ_LIMIT,
+    directory_identity, normalized_handle_path, read_open_regular, AnchoredDir, FileIdentity,
+    Fingerprint, READ_LIMIT,
 };
 use crate::{archive, private};
 use serde::{Deserialize, Serialize};
@@ -73,12 +71,7 @@ pub enum Observation {
     SavesOnlyArchive(SaveScope),
 }
 
-pub(crate) fn online(file: &File) -> Result<()> {
-    if handle_info(file)?.dwFileAttributes & FILE_ATTRIBUTE_OFFLINE != 0 {
-        return Err("offline object".into());
-    }
-    Ok(())
-}
+pub(crate) use crate::windows_files::online;
 
 pub(crate) fn open_dir(parent: &AnchoredDir, name: &str) -> Result<AnchoredDir> {
     archive::check_component(name)?;

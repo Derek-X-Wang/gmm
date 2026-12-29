@@ -26,15 +26,21 @@ use crate::windows_files::{
     FILE_READ_DATA, READ_LIMIT,
 };
 use crate::windows_process::{Fixture, Job};
-use crate::{archive, private, windows_files};
+use crate::{archive, private, reinstall_archive, windows_files};
 
 #[path = "../../src/zip_game_install/common.rs"]
 mod common;
 use common::*;
 
+#[path = "../../src/zip_game_install/reinstall_layout.rs"]
+mod reinstall_layout;
+
 #[path = "../../src/zip_game_install/picker_locations.rs"]
 #[allow(dead_code)] // The example only uses the held directory boundary.
 mod picker_locations;
+
+#[path = "../../src/zip_game_install/verified_export.rs"]
+mod verified_export;
 
 #[path = "install_play.rs"]
 pub mod install_play;

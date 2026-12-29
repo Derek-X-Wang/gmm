@@ -7,13 +7,18 @@
 //! This module has no IPC handler.
 
 mod archive;
+pub(crate) mod archive_copy;
 mod archive_inspection;
+mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
 pub(crate) mod picker_locations;
 mod private;
 mod receipt;
 mod reinstall_archive;
+mod reinstall_layout;
+mod reinstall_preview;
+pub use reinstall_preview::{preview_reinstall, ReinstallPreview, SaveChoice};
 mod session;
 pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]
@@ -32,7 +37,7 @@ use receipt::{
     components, is_exe, publish, receipt_failure, receipt_io, stage_plain, write_archive_file,
     HeldSelection, Installed, Pinned, PublishPhase,
 };
-use windows_files::{sha256_hex, FileIdentity, Fingerprint};
+use windows_files::{sha256_hex, FileIdentity, Fingerprint, READ_LIMIT};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ARCHIVE: &str = "archive.zip";
