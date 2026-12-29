@@ -174,9 +174,9 @@ impl Job {
         Ok(limits)
     }
 
-    /// The owner-loss fixture uses a separate Job. Its creation safety net
-    /// is disabled only after the independent controller has verified its
-    /// own process handle and a resumed member is answering its pipe.
+    /// The owner-loss fixtures use a separate Job. The creation safety net
+    /// is disabled only after independent exact fixture cleanup is qualified.
+    /// The caller must establish that boundary before changing the limits.
     #[cfg(test)]
     pub fn disarm_fixture_creation_cleanup(&self) -> io::Result<()> {
         let mut limits = self.fixture_limits()?;
