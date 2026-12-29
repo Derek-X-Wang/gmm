@@ -12,10 +12,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE};
 
-use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
+pub use crate::reinstall_archive::{Entry, Manifest, Mode};
 use crate::windows_files::{
     normalized_handle_path, ntstatus_to_io, read_open_regular, regular_identity, sha256_hex,
     AnchoredDir, FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, READ_LIMIT,
@@ -24,13 +24,6 @@ use crate::{archive, private};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MANIFEST: &str = "manifest.json";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    GameAndSave,
-    SaveOnly,
-}
 
 /// Physical installation layout; the portable archive always uses `game` and
 /// `save`. The normal install's extracted files are read through exact anchored
@@ -98,23 +91,6 @@ pub enum SaveSelection<'a> {
     Unknown,
     NoSave,
     Selected(&'a str),
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Manifest {
-    pub version: u32,
-    pub mode: Mode,
-    pub game_root: Option<String>,
-    pub save_root: Option<String>,
-    pub entries: Vec<Entry>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub path: String,
-    // Both absent for a directory, including an empty directory.
-    pub bytes: Option<u64>,
-    pub sha256: Option<String>,
 }
 
 #[derive(Default)]

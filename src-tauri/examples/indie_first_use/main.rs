@@ -9,6 +9,7 @@ mod flow;
 #[path = "../../src/zip_game_install/private.rs"]
 mod private;
 #[cfg(windows)]
+#[path = "../../src/zip_game_install/reinstall_archive.rs"]
 #[allow(dead_code)] // The save-only reader is covered by its own tests.
 mod reinstall_archive;
 #[cfg(windows)]

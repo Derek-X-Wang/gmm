@@ -13,7 +13,7 @@ mod flow;
 #[allow(dead_code)]
 mod private;
 #[cfg(windows)]
-#[path = "../examples/indie_first_use/reinstall_archive.rs"]
+#[path = "../src/zip_game_install/reinstall_archive.rs"]
 #[allow(dead_code)] // The save-only reader is covered by its own tests.
 mod reinstall_archive;
 #[cfg(windows)]
