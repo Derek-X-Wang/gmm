@@ -2,16 +2,16 @@
 //!
 //! The desktop owner outlives a request and holds its receipt, selection,
 //! image, and a create-only denial witness. Private terminal transitions
-//! describe only the retained generation in memory. A native adapter and
-//! durable terminal protocol are still required; every existing claim denies
-//! another reservation, including after owner loss.
+//! describe only the retained generation. A dormant separate terminal record
+//! can preserve historical evidence; every existing claim still denies another
+//! reservation, including after owner loss. No native product adapter exists.
 
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fs::File;
 use std::io::{Seek as _, Write as _};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
@@ -21,6 +21,7 @@ use super::windows_files::{read_open_regular, FileIdentity, Fingerprint};
 use super::{private, reopen_error, InstallationView, Result};
 
 const CLAIM: &str = "zip-play-pending-v1.json";
+mod terminal;
 type RootKey = (u32, u64);
 
 /// Opaque reference to an exact reservation, never a launch result.
@@ -80,16 +81,33 @@ impl HeldPlay {
     }
 }
 
-#[derive(Serialize)]
-struct ClaimEvidence<'a> {
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ClaimEvidence {
     version: u32,
-    token: &'a str,
+    token: String,
     parent: FileIdentity,
     root: FileIdentity,
     content: FileIdentity,
-    receipt: &'a Fingerprint,
-    selection: Option<&'a Fingerprint>,
-    candidate: &'a Candidate,
+    receipt: Fingerprint,
+    selection: Option<Fingerprint>,
+    candidate: Candidate,
+}
+
+impl ClaimEvidence {
+    fn new(play: &HeldPlay, token: &str) -> Self {
+        let record = &play.installed.record;
+        Self {
+            version: 1,
+            token: token.to_owned(),
+            parent: record.parent,
+            root: record.root,
+            content: record.content,
+            receipt: play.view.receipt.clone(),
+            selection: play.view.selection.clone(),
+            candidate: play.pinned.candidate.clone(),
+        }
+    }
 }
 
 struct HeldClaim {
@@ -101,20 +119,13 @@ struct HeldClaim {
 impl HeldClaim {
     fn create(play: &HeldPlay, reservation: &PlayReservation) -> Result<Self> {
         let root = &play.installed.root.dir;
-        if !root.is_proven_absent(CLAIM)? {
+        if !root.is_proven_absent(CLAIM)?
+            || !root.is_proven_absent(terminal::STAGE)?
+            || !root.is_proven_absent(terminal::RECORD)?
+        {
             return Err("a ZIP Play reservation already exists; preserve its evidence".into());
         }
-        let record = &play.installed.record;
-        let bytes = serde_json::to_vec(&ClaimEvidence {
-            version: 1,
-            token: &reservation.token,
-            parent: record.parent,
-            root: record.root,
-            content: record.content,
-            receipt: &play.view.receipt,
-            selection: play.view.selection.as_ref(),
-            candidate: &play.pinned.candidate,
-        })?;
+        let bytes = serde_json::to_vec(&ClaimEvidence::new(play, &reservation.token))?;
         // FILE_CREATE is the cross-process arbitration. No retry, truncate,
         // deletion or reopen-to-own after a collision or partial write.
         let mut file = private::create_exclusive(root, CLAIM)?;
@@ -124,6 +135,9 @@ impl HeldClaim {
         let (fingerprint, readback) = read_open_regular(&file)?;
         if readback != bytes {
             return Err("Play reservation readback changed".into());
+        }
+        if !root.is_proven_absent(terminal::STAGE)? || !root.is_proven_absent(terminal::RECORD)? {
+            return Err("Play terminal evidence appeared during reservation; preserve it".into());
         }
         Ok(Self {
             file,
