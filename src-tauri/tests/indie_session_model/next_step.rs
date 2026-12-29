@@ -16,6 +16,7 @@ pub(super) enum Case {
     OwnerLoss,
     LossAfterCompletion,
     LossBeforeNotice,
+    CrossProcess,
 }
 
 impl Case {
@@ -68,7 +69,9 @@ pub(super) fn after_drain(
     let dir = AnchoredDir::open(output).unwrap();
     private::write_file(&dir, "existing.zip", b"generated existing file").unwrap();
     let existing = read_file(&output.join("existing.zip"));
-    if case == Case::Refusals {
+    if case == Case::CrossProcess {
+        super::cross_process::after_drain(child, output, image, observe, lock);
+    } else if case == Case::Refusals {
         refusals(child, output, observe);
     } else if matches!(
         case,

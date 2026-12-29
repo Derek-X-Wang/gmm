@@ -17,6 +17,9 @@ const SAVE: &[u8] = b"generated save\0";
 const LEVEL: &[u8] = b"generated level\n";
 const CHOICE: &[&str] = &["--save", "content/saves"];
 
+#[path = "cross_process.rs"]
+mod cross_process;
+
 #[path = "next_step.rs"]
 mod next_step;
 use next_step::Case;
