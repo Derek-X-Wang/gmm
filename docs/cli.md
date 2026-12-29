@@ -2,7 +2,8 @@
 
 `gmm-cli` lets a local agent inspect GMM, apply Mods discovered elsewhere,
 and inspect, install, reopen or select an EXE for an ordinary local game ZIP.
-It can also inspect a single explicitly selected GMM backup archive.
+It can also inspect a single explicitly selected GMM backup archive and preview
+an explicitly requested reinstall.
 
 GMM performs no Mod search by design. Discovery on a Source is the caller's
 job; GMM applies the discovered Mod by URL or submission ID.
@@ -41,7 +42,7 @@ close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select` and
-`zip-archive-show` refuse it.
+`zip-archive-show` and `zip-reinstall-plan` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -62,6 +63,7 @@ before using the CLI against the same data directory.
 | `import-zip` | `--game CODE --archive PATH --name NAME` | Imported local Mod |
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
 | `zip-archive-show` | `--archive PATH` | Independently verified GMM archive payload and reinstall requirements |
+| `zip-reinstall-plan` | `--archive PATH --destination NEW_CHILD` (save-only also requires `--game-archive PATH`) | Read-only literal reinstall layout, destination observation and outstanding requirements |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
@@ -133,6 +135,74 @@ statuses apply. Operation errors include `unsupportedPlatform`,
 `zipArchiveRejected` (including invalid/unsupported format, incomplete names,
 and size limits), and `zipSourceChanged` (held source recheck failed). A failure
 returns no result; preserve the archive and any incomplete evidence.
+
+## Preview an explicit reinstall (Windows)
+
+```powershell
+gmm-cli zip-reinstall-plan --archive "C:\Test\full-backup.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV"
+gmm-cli zip-reinstall-plan --archive "C:\Test\save-backup.zip" --game-archive "C:\Test\original.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --save-destination "wrapper/saves"
+```
+
+The command is inherently read-only. Supply one exact full local NTFS GMM
+backup ZIP and one exact prospective `zip-install-<canonical uppercase ULID>`
+child under an existing parent. The parent must be outside existing installs
+and stages. The child, corresponding stage and attempt names must all be
+provably absent when inspected. No directory or name is reserved. Existing
+or uncertain destinations are refused. Optional `--expected-sha256 HEX` pins
+the backup bytes to a previously observed digest.
+
+A full backup supplies its own literal `game` payload. An included in-game
+save stays at its declared relative location. A separately archived external
+save yields a limited preview (`externalSaveUnsupported`) of the game layout
+and a requirement to establish safe external save handling independently.
+With no declared save, other saves may still exist. Separate original game
+or save choice options on a full backup are refused.
+
+A save-only backup requires `--game-archive PATH`, the separately selected
+original ordinary game ZIP. Optional `--expected-game-sha256 HEX` pins its
+bytes. The original is checked and its literal payload read, including any
+outer directory and normally filtered entries. The same read-only literal
+layout and combined-budget checks as the existing reinstall experiment apply.
+An ordinary extraction preview may differ from that layout. The save backup
+origin remains unknown, even when an explicit placement is chosen.
+
+- `--save-destination RELATIVE` describes a caller-selected relative path
+  beneath the new child's `content` directory. The original game payload
+  must leave this path absent, including case-insensitive aliases and files
+  above it. The combined inventory must fit the existing bounds. The physical
+  or game-specific save location still needs independent verification.
+- `--save-choice skip` describes the original game payload alone. The selected
+  backup and any externally managed save must be preserved.
+- `--save-choice external` returns a limited game-only preview and explains
+  that external save restoration is unsupported. No external save path is
+  accepted or accessed.
+- With neither option, `saveChoiceRequired` describes only the original game
+  inventory and explicitly requires a save decision. No save is selected by
+  default. Supplying both options is a usage error.
+
+The nested `archive` contains the same verified artifact information as
+`zip-archive-show` before its CLI assessment fields. `originalGameSource` and
+`originalGameSha256` describe the explicit original when supplied.
+`contentDirectories` and `contentFiles` are literal paths relative to the
+prospective `content` directory. `layoutAssessment`, `saveAssessment`,
+`saveDestinationRelative` and `requirements` describe exactly what was checked
+and what remains unknown. `literalLayoutVerified` establishes an inventory
+and absence of literal payload collisions for the chosen route. It cannot
+establish that a game actually uses the proposed save path or that the save
+is compatible. The held source bytes are rechecked and destination absence
+observed again before returning.
+
+All successful previews have `assessment: "reinstallPreviewOnly"`,
+`readOnly: true`, `payloadVerified: true`, `destinationAssessment:
+"absentAtInspection"`, `destinationReserved: false`, `actionable: false`,
+`restoreAuthority: false`, and `removalAuthority: false`. `compatibility` and
+`currentSaveState` are `unknown`. `completionEvidence` and `sessionState` are
+`notAssessed`. The result supplies no confirmation token or overwrite
+permission. It makes no local history or current-game assessment. The
+command rejects profile, mutation and history options before any state opens.
+No install, restore, receipt, settings, profile, external save or other write
+occurs. Errors contain no preview result. Standard JSON and exit statuses
+apply.
 
 ## Ordinary local ZIP installation (Windows)
 
