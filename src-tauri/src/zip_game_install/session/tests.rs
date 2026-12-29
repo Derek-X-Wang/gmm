@@ -2,12 +2,67 @@
 
 use super::*;
 use crate::zip_game_install::{inspect, install, plan_install, reopen, select};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
+
+// The original recording-only handoff has no process observations at all.
+impl OwnedDrain for Arc<()> {
+    fn observe(&self) -> Result<Drain> {
+        Err("no owned process evidence".into())
+    }
+}
+
+// Generated observations from the same retained fixture, following the closed
+// #551/#552 root/helper protocol. Real native handles and queries are a future
+// adapter dependency. No process is started by these unit tests.
+#[derive(Clone, Copy)]
+struct Sample {
+    root_exited: bool,
+    helper_exited: bool,
+    active: u32,
+    total: u32,
+}
+
+const HELPER_ACTIVE: Sample = Sample {
+    root_exited: true,
+    helper_exited: false,
+    active: 1,
+    total: 2,
+};
+const DRAINED: Sample = Sample {
+    root_exited: true,
+    helper_exited: true,
+    active: 0,
+    total: 2,
+};
+
+struct GeneratedSession(Arc<Mutex<VecDeque<Option<Sample>>>>);
+
+impl OwnedDrain for GeneratedSession {
+    fn observe(&self) -> Result<Drain> {
+        let sample = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+            .ok_or("lost fixture observation")?;
+        let known_active = u32::from(!sample.root_exited) + u32::from(!sample.helper_exited);
+        if sample.total != 2 || sample.active != known_active {
+            return Err("contradictory fixture accounting".into());
+        }
+        Ok(if sample.root_exited && sample.helper_exited {
+            Drain::Drained
+        } else {
+            Drain::Active
+        })
+    }
+}
 
 struct Fixture {
     _temp: TempDir,
@@ -147,7 +202,7 @@ fn managed_play_requires_the_exact_selected_exe() {
                 b"inert chosen"
             );
             assert!(File::open(fixture.claim()).is_err());
-            Ok(Arc::new(()))
+            Ok(Box::new(Arc::new(())))
         })
         .unwrap();
     assert_eq!(calls, 1);
@@ -216,6 +271,11 @@ fn managed_play_refuses_stale_selection_and_receipt_before_handoff() {
         .handoff_fixture(&reservation, |_| panic!("stale preselection handed off"))
         .is_err());
     assert!(sessions.retains(&reservation).unwrap());
+    assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+    assert!(sessions
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .is_err());
+    drop(sessions);
 }
 
 #[test]
@@ -273,7 +333,7 @@ fn managed_play_retains_one_owner_after_handoff_and_request_drop() {
         .handoff_fixture(&stale, |_| panic!("stale handoff"))
         .is_err());
     request
-        .handoff_fixture(&reservation, |_| Ok(fixture_lifetime))
+        .handoff_fixture(&reservation, |_| Ok(Box::new(fixture_lifetime)))
         .unwrap();
     drop(request);
     assert!(sessions.retains(&reservation).unwrap());
@@ -292,6 +352,12 @@ fn managed_play_retains_one_owner_after_handoff_and_request_drop() {
     drop(sessions);
     assert!(observed.upgrade().is_none());
     assert!(!independent.retains(&reservation).unwrap());
+    assert!(independent
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    assert!(independent
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .is_err());
     let claim = fs::read(fixture.claim()).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&claim).unwrap();
     assert_eq!(record["token"], reservation.token);
@@ -353,7 +419,7 @@ fn managed_play_does_no_archive_or_backup_work() {
     let sessions = PlaySessions::default();
     let reservation = sessions.reserve_play(&fixture.view).unwrap();
     sessions
-        .handoff_fixture(&reservation, |_| Ok(Arc::new(())))
+        .handoff_fixture(&reservation, |_| Ok(Box::new(Arc::new(()))))
         .unwrap();
     drop(unavailable);
     assert_eq!(inventory(fixture.root()), before);
@@ -371,4 +437,208 @@ fn managed_play_owner_loss_never_reinterprets_partial_claim() {
     assert!(PlaySessions::default().reserve_play(&fixture.view).is_err());
     assert_eq!(fs::read(fixture.claim()).unwrap(), b"");
     assert_eq!(inventory(fixture.root()), before);
+}
+
+fn phase(sessions: &PlaySessions, reservation: &PlayReservation) -> Phase {
+    sessions
+        .with_owner(reservation, |owner| Ok(owner.phase))
+        .unwrap()
+}
+
+#[test]
+fn managed_play_exact_owner_observes_drain_twice_without_repeat_permission() {
+    let fixture = Fixture::sole();
+    let sessions = PlaySessions::default();
+    let reservation = sessions.reserve_play(&fixture.view).unwrap();
+    let before = inventory(fixture.root());
+    let claim = sessions
+        .with_owner(&reservation, |owner| Ok(owner.claim.bytes.clone()))
+        .unwrap();
+    let observations = Arc::new(Mutex::new(VecDeque::from([
+        Some(HELPER_ACTIVE),
+        Some(DRAINED),
+        Some(DRAINED),
+    ])));
+    let retained = Arc::downgrade(&observations);
+    sessions
+        .handoff_fixture(&reservation, |_| {
+            Ok(Box::new(GeneratedSession(observations)))
+        })
+        .unwrap();
+    let stale = PlayReservation {
+        root: reservation.root,
+        token: Ulid::new().to_string(),
+    };
+    assert!(sessions
+        .with_owner(&stale, Owner::observe_completion)
+        .is_err());
+    assert_eq!(phase(&sessions, &reservation), Phase::Owned);
+    assert_eq!(
+        sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .unwrap(),
+        Drain::Active
+    );
+    assert_eq!(phase(&sessions, &reservation), Phase::Owned);
+    assert_eq!(
+        sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .unwrap(),
+        Drain::Drained
+    );
+    assert_eq!(phase(&sessions, &reservation), Phase::Completed);
+    assert!(retained.upgrade().unwrap().lock().unwrap().is_empty());
+    assert!(sessions
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    assert!(sessions
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .is_err());
+    assert!(sessions
+        .handoff_fixture(&reservation, |_| panic!("terminal replay"))
+        .is_err());
+    assert!(sessions.reserve_play(&fixture.view).is_err());
+    let independent = PlaySessions::default();
+    assert!(independent
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    drop(sessions);
+    assert!(retained.upgrade().is_none());
+    assert_eq!(fs::read(fixture.claim()).unwrap(), claim);
+    assert_eq!(inventory(fixture.root()), before);
+    assert!(independent.reserve_play(&fixture.view).is_err());
+    assert_eq!(fs::read(fixture.claim()).unwrap(), claim);
+}
+
+#[test]
+fn managed_play_incomplete_or_changed_drain_remains_uncertain() {
+    for samples in [
+        [
+            Some(Sample {
+                active: 0,
+                ..HELPER_ACTIVE
+            }),
+            Some(DRAINED),
+            Some(DRAINED),
+        ],
+        [Some(DRAINED), Some(HELPER_ACTIVE), Some(DRAINED)],
+        [Some(DRAINED), None, Some(DRAINED)],
+    ] {
+        let fixture = Fixture::sole();
+        let sessions = PlaySessions::default();
+        let reservation = sessions.reserve_play(&fixture.view).unwrap();
+        let observations = Arc::new(Mutex::new(VecDeque::from(samples)));
+        let retained = Arc::downgrade(&observations);
+        sessions
+            .handoff_fixture(&reservation, |_| {
+                Ok(Box::new(GeneratedSession(observations)))
+            })
+            .unwrap();
+        assert!(sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .is_err());
+        assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+        assert!(retained.upgrade().is_some());
+        assert!(sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .is_err());
+        assert!(sessions
+            .with_owner(&reservation, Owner::refuse_before_spawn)
+            .is_err());
+        assert!(sessions.reserve_play(&fixture.view).is_err());
+    }
+}
+
+#[test]
+fn managed_play_pre_spawn_refusal_is_distinct_from_failed_handoff() {
+    let fixture = Fixture::sole();
+    let sessions = PlaySessions::default();
+    let reservation = sessions.reserve_play(&fixture.view).unwrap();
+    assert!(sessions
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    assert_eq!(phase(&sessions, &reservation), Phase::Reserved);
+    sessions
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .unwrap();
+    assert_eq!(phase(&sessions, &reservation), Phase::NeverStarted);
+    assert!(sessions
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .is_err());
+    assert!(sessions
+        .handoff_fixture(&reservation, |_| panic!("refused launch replay"))
+        .is_err());
+    assert!(sessions.reserve_play(&fixture.view).is_err());
+    drop(sessions);
+    let bytes = fs::read(fixture.claim()).unwrap();
+    assert!(PlaySessions::default().reserve_play(&fixture.view).is_err());
+    assert_eq!(fs::read(fixture.claim()).unwrap(), bytes);
+
+    let fixture = Fixture::sole();
+    let sessions = PlaySessions::default();
+    let reservation = sessions.reserve_play(&fixture.view).unwrap();
+    assert!(sessions
+        .handoff_fixture(&reservation, |_| Err(CommandError::other(
+            "ambiguous failure"
+        )))
+        .is_err());
+    assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+    assert!(sessions
+        .with_owner(&reservation, Owner::refuse_before_spawn)
+        .is_err());
+    drop(sessions);
+}
+
+#[test]
+fn managed_play_lost_reservation_response_cannot_start_or_recover_by_retry() {
+    let fixture = Fixture::sole();
+    let sessions = PlaySessions::default();
+    let request = sessions.clone();
+    // The request never delivers its reference. The long-lived registry still
+    // owns exactly one generation and no observer was attached or invoked.
+    drop(request.reserve_play(&fixture.view).unwrap());
+    drop(request);
+    let independent = PlaySessions::default();
+    for sessions in [&sessions, &independent] {
+        assert!(sessions.reserve_play(&fixture.view).is_err());
+    }
+    {
+        let owners = sessions.owners.lock().unwrap();
+        assert_eq!(owners.len(), 1);
+        let owner = owners.values().next().unwrap();
+        assert_eq!(owner.phase, Phase::Reserved);
+        assert!(owner.session.is_none());
+    }
+    drop(sessions);
+    let bytes = fs::read(fixture.claim()).unwrap();
+    assert!(independent.reserve_play(&fixture.view).is_err());
+    assert_eq!(fs::read(fixture.claim()).unwrap(), bytes);
+}
+
+#[test]
+fn managed_play_rechecks_held_evidence_after_preliminary_drain() {
+    struct ChangedSelection(PathBuf);
+    impl OwnedDrain for ChangedSelection {
+        fn observe(&self) -> Result<Drain> {
+            let root = super::super::windows_files::AnchoredDir::open(&self.0)?;
+            private::write_file(&root, super::super::receipt::SELECTION, b"{}")?;
+            Ok(Drain::Drained)
+        }
+    }
+    let fixture = Fixture::sole();
+    let sessions = PlaySessions::default();
+    let reservation = sessions.reserve_play(&fixture.view).unwrap();
+    sessions
+        .handoff_fixture(&reservation, |_| {
+            Ok(Box::new(ChangedSelection(fixture.root().to_owned())))
+        })
+        .unwrap();
+    assert!(sessions
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+    assert!(sessions
+        .with_owner(&reservation, Owner::observe_completion)
+        .is_err());
+    assert!(sessions.reserve_play(&fixture.view).is_err());
 }
