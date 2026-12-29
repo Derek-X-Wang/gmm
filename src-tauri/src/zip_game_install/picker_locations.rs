@@ -33,7 +33,10 @@ pub(super) fn open_directory(path: &Path) -> Result<Held> {
     if !components.is_empty() {
         for name in components.split('\\') {
             super::windows_files::require_simple_name(name)?;
-            if name.ends_with(['.', ' '])
+            // NTFS components are limited to 255 UTF-16 code units. Check
+            // before an anchored open converts the name length to a u16.
+            if name.encode_utf16().take(256).count() > 255
+                || name.ends_with(['.', ' '])
                 || name.contains(['<', '>', '"', '|', '?', '*'])
                 || name.chars().any(char::is_control)
                 || (name.is_ascii() && super::archive::check_component(name).is_err())
@@ -85,4 +88,22 @@ fn check_online(directory: &AnchoredDir) -> Result<()> {
         return Err("directory is offline".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlong_unicode_components_are_rejected_before_drive_probe() {
+        // Exercise the UTF-16 limit (including surrogate pairs) and the old
+        // u16-byte-length overflow directly, without a worker catching a panic.
+        for name in ["😀".repeat(128), "界".repeat(32_768)] {
+            let path = PathBuf::from(format!(r"C:\{name}"));
+            let Err(error) = open_directory(&path) else {
+                panic!("overlong Unicode directory component was accepted");
+            };
+            assert_eq!(error.to_string(), "unsupported directory spelling");
+        }
+    }
 }
