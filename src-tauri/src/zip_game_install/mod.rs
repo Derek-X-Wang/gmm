@@ -18,7 +18,8 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
-use common::{check_plain_zip, plan, refuse_nested, Held, Source};
+use crate::core::error::SurfaceFailureKind;
+use common::{check_plain_zip, plan, refuse_nested, Held, ReadLimitExceeded, Source};
 use receipt::{components, is_exe, publish, stage_plain, Installed};
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
@@ -45,6 +46,22 @@ pub struct Inspection {
 }
 
 impl Inspection {
+    pub fn archive_sha256(&self) -> &str {
+        &self.archive_sha256
+    }
+
+    pub fn directories(&self) -> &[String] {
+        &self.directories
+    }
+
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    pub fn candidates(&self) -> &[String] {
+        &self.candidates
+    }
+
     fn read(source: &Source, path: &Path) -> Result<Self> {
         check_plain_zip(&source.bytes)?;
         let (directories, files) = plan(path)?;
@@ -69,7 +86,18 @@ impl Inspection {
 }
 
 pub fn inspect(zip: &Path) -> CommandResult<Inspection> {
-    surface(Source::open(zip).and_then(|source| Inspection::read(&source, zip)))
+    let source = Source::open(zip).map_err(|error| CommandError {
+        kind: if error.is::<ReadLimitExceeded>() {
+            SurfaceFailureKind::ZipArchiveTooLarge
+        } else {
+            SurfaceFailureKind::ZipSourceUnavailable
+        },
+        message: error.to_string(),
+    })?;
+    Inspection::read(&source, zip).map_err(|error| CommandError {
+        kind: SurfaceFailureKind::ZipArchiveRejected,
+        message: error.to_string(),
+    })
 }
 
 /// The exact fresh child under the selected existing parent. This value is
@@ -94,15 +122,31 @@ impl InstallPlan {
         &self.destination
     }
 
-    fn check_parent(&self, parent: &Held) -> Result<()> {
+    fn check_parent(&self, parent: &Held) -> CommandResult<()> {
         if parent.dir.identity != self.parent_identity {
-            return Err("the selected parent changed; choose the location again".into());
+            return Err(CommandError {
+                kind: SurfaceFailureKind::ZipParentRejected,
+                message: "the selected parent changed; choose the location again".into(),
+            });
         }
-        refuse_nested(parent)?;
-        if !parent.dir.is_proven_absent(&self.final_name)?
-            || !parent.dir.is_proven_absent(&self.stage_name)?
-        {
-            return Err("the planned installation or staging name already exists".into());
+        refuse_nested(parent).map_err(|error| CommandError {
+            kind: SurfaceFailureKind::ZipParentRejected,
+            message: error.to_string(),
+        })?;
+        let absent = |name: &str| {
+            parent
+                .dir
+                .is_proven_absent(name)
+                .map_err(|error| CommandError {
+                    kind: SurfaceFailureKind::ZipParentRejected,
+                    message: error.to_string(),
+                })
+        };
+        if !absent(&self.final_name)? || !absent(&self.stage_name)? {
+            return Err(CommandError {
+                kind: SurfaceFailureKind::ZipDestinationOccupied,
+                message: "the planned installation or staging name already exists".into(),
+            });
         }
         Ok(())
     }
@@ -111,22 +155,26 @@ impl InstallPlan {
 /// Prepare the exact fresh location for review. Neither this nor inspection
 /// writes a stage, receipt, selection, settings, or any other data.
 pub fn plan_install(inspection: &Inspection, parent_path: &Path) -> CommandResult<InstallPlan> {
-    surface((|| {
-        let _source = inspection.recheck()?;
-        let parent = Held::open(parent_path)?;
-        let token = Ulid::new();
-        let final_name = format!("zip-install-{token}");
-        let plan = InstallPlan {
-            inspection: inspection.clone(),
-            destination: parent_path.join(&final_name),
-            parent_path: parent_path.to_owned(),
-            parent_identity: parent.dir.identity,
-            final_name,
-            stage_name: format!("stage-zip-install-{token}"),
-        };
-        plan.check_parent(&parent)?;
-        Ok(plan)
-    })())
+    let _source = inspection.recheck().map_err(|error| CommandError {
+        kind: SurfaceFailureKind::ZipSourceChanged,
+        message: error.to_string(),
+    })?;
+    let parent = Held::open(parent_path).map_err(|error| CommandError {
+        kind: SurfaceFailureKind::ZipParentRejected,
+        message: error.to_string(),
+    })?;
+    let token = Ulid::new();
+    let final_name = format!("zip-install-{token}");
+    let plan = InstallPlan {
+        inspection: inspection.clone(),
+        destination: parent_path.join(&final_name),
+        parent_path: parent_path.to_owned(),
+        parent_identity: parent.dir.identity,
+        final_name,
+        stage_name: format!("stage-zip-install-{token}"),
+    };
+    plan.check_parent(&parent)?;
+    Ok(plan)
 }
 
 /// Consume a reviewed plan. Confirmation is an internal Rust caller's decision,
