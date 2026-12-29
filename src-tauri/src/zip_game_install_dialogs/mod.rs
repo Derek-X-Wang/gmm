@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::command_error::{CommandError, CommandResult};
+use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
 use crate::zip_game_install::{self, InstallationView};
 
@@ -33,16 +34,18 @@ pub async fn install<R: Runtime>(
     install_with_parent_hint(window, None).await
 }
 
-/// Rust-only entry for a future preference caller. The suggested directory is
-/// checked on the worker under the interaction gate and only affects where the
-/// parent picker opens. The existing unhinted entry keeps its ordinary picker.
+/// Rust-only entry with an optional explicit starting directory. Without one,
+/// use the managed Core's local preference if available. Both hints are checked
+/// on workers under the interaction gate and affect only the picker location.
 pub async fn install_with_parent_hint<R: Runtime>(
     window: &WebviewWindow<R>,
     starting_directory: Option<PathBuf>,
 ) -> CommandResult<Option<InstallationView>> {
     let window = window.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        Flow::begin(NativeDialogs(&window), &ACTIVE)?.install(starting_directory)
+        let flow = Flow::begin(NativeDialogs(&window), &ACTIVE)?;
+        let core = window.try_state::<Core>();
+        flow.install(starting_directory, core.as_deref())
     })
     .await
     .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
@@ -142,13 +145,20 @@ impl<'a, D: Dialogs> Flow<'a, D> {
     fn install(
         mut self,
         starting_directory: Option<PathBuf>,
+        core: Option<&Core>,
     ) -> CommandResult<Option<InstallationView>> {
         let Some(source) = self.pick(Prompt::Source)? else {
             return Ok(None);
         };
         let inspection = zip_game_install::inspect(&source)?;
-        let hint =
-            starting_directory.and_then(zip_game_install::picker_locations::validated_directory);
+        // Read after inspecting the selected ZIP, immediately before the
+        // parent picker, while the same interaction gate is held.
+        let hint = match starting_directory {
+            Some(path) => zip_game_install::picker_locations::validated_directory(path),
+            None => core.and_then(|core| {
+                tauri::async_runtime::block_on(core.zip_picker_suggestion(InstallationParent))
+            }),
+        };
         let Some(parent) = self.pick(Prompt::Parent(hint))? else {
             return Ok(None);
         };
@@ -173,7 +183,18 @@ impl<'a, D: Dialogs> Flow<'a, D> {
             count("candidates")?,
         );
         match self.ask(Prompt::Confirm(message))? {
-            Answer::Confirmed(true) => zip_game_install::install(plan, true).map(Some),
+            Answer::Confirmed(true) => {
+                let installed = zip_game_install::install(plan, true)?;
+                // Install has published and reopened the receipt. Remember the
+                // actual chosen parent, still under this Flow's gate. A rejected
+                // or failed preference write cannot change the install result.
+                if let Some(core) = core {
+                    let _ = tauri::async_runtime::block_on(
+                        core.remember_zip_location_after_success(InstallationParent, &parent),
+                    );
+                }
+                Ok(Some(installed))
+            }
             Answer::Confirmed(false) => Ok(None),
             Answer::Path(_) => Err(CommandError::other("unexpected ZIP dialog response")),
         }
