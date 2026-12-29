@@ -15,6 +15,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
         } else if args.command == "zip-archive-show" {
             "GMM archive inspection requires Windows and local NTFS paths."
+        } else if args.command == "zip-reinstall-plan" {
+            "GMM reinstall preview requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
@@ -34,6 +36,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
 
     if args.command == "zip-archive-show" {
         return archive_show(Path::new(args.value("--archive")));
+    }
+    if args.command == "zip-reinstall-plan" {
+        return reinstall_preview(args);
     }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
@@ -102,6 +107,69 @@ fn archive_show(path: &std::path::Path) -> CommandResult<Value> {
     result["sessionState"] = json!("notAssessed");
     result["removalAuthority"] = json!(false);
     result["destinationAssessment"] = json!("notChecked");
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn reinstall_preview(args: &Args) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::{preview_reinstall, SaveChoice};
+    use serde_json::json;
+    use std::path::Path;
+    use SurfaceFailureKind::*;
+
+    let backup = Path::new(args.value("--archive"));
+    let original = args.values.get("--game-archive").map(Path::new);
+    let destination = Path::new(args.value("--destination"));
+    if !full_dos_path(backup) || original.is_some_and(|path| !full_dos_path(path)) {
+        return Err(source_unavailable());
+    }
+    if !full_dos_path(destination) {
+        return Err(CommandError {
+            kind: ZipParentRejected,
+            message: "Supply the exact full local NTFS path of a proposed new installation child."
+                .into(),
+        });
+    }
+    let choice = match args.values.get("--save-choice").map(String::as_str) {
+        Some("skip") => SaveChoice::Skip,
+        Some("external") => SaveChoice::External,
+        _ => args
+            .values
+            .get("--save-destination")
+            .map_or(SaveChoice::Unchosen, |path| SaveChoice::Relative(path)),
+    };
+    let preview = preview_reinstall(
+        backup,
+        original,
+        destination,
+        choice,
+        args.values.get("--expected-sha256").map(String::as_str),
+        args.values
+            .get("--expected-game-sha256")
+            .map(String::as_str),
+    )
+    .map_err(|error| match error.kind {
+        ZipSourceUnavailable => source_unavailable(),
+        ZipArchiveTooLarge => CommandError {
+            kind: ZipArchiveRejected,
+            message: "The GMM backup exceeds the 64 MiB file size limit.".into(),
+        },
+        _ => error,
+    })?;
+    let mut result = serde_json::to_value(preview)
+        .map_err(|_| CommandError::other("could not describe the reinstall preview"))?;
+    result["assessment"] = json!("reinstallPreviewOnly");
+    result["readOnly"] = json!(true);
+    result["payloadVerified"] = json!(true);
+    result["provenance"] = json!("artifactOnly");
+    result["completionEvidence"] = json!("notAssessed");
+    result["currentSaveState"] = json!("unknown");
+    result["compatibility"] = json!("unknown");
+    result["sessionState"] = json!("notAssessed");
+    result["destinationReserved"] = json!(false);
+    result["restoreAuthority"] = json!(false);
+    result["removalAuthority"] = json!(false);
+    result["actionable"] = json!(false);
     Ok(result)
 }
 

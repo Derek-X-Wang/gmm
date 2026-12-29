@@ -153,6 +153,61 @@ impl Job {
         Ok(inside != 0)
     }
 
+    #[cfg(test)]
+    fn fixture_limits(&self) -> io::Result<ExtendedLimits> {
+        // SAFETY: every field is an integer and the output has the required
+        // size and alignment for JobObjectExtendedLimitInformation.
+        let mut limits: ExtendedLimits = unsafe { std::mem::zeroed() };
+        // SAFETY: the Job is held and the extended information buffer is valid.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle(),
+                EXTENDED_LIMIT_INFORMATION,
+                ptr::from_mut(&mut limits).cast(),
+                size_of_val(&limits) as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(limits)
+    }
+
+    /// The owner-loss fixture uses a separate Job. Its creation safety net
+    /// is disabled only after the independent controller has verified its
+    /// own process handle and a resumed member is answering its pipe.
+    #[cfg(test)]
+    pub fn disarm_fixture_creation_cleanup(&self) -> io::Result<()> {
+        let mut limits = self.fixture_limits()?;
+        if limits.basic.limit_flags != KILL_ON_JOB_CLOSE {
+            return Err(io::Error::other("unexpected fixture creation limits"));
+        }
+        limits.basic.limit_flags = 0;
+        // SAFETY: the private Job handle is held, and `limits` is the exact
+        // extended information read from it above.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.handle(),
+                EXTENDED_LIMIT_INFORMATION,
+                ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.verify_fixture_non_killing()
+    }
+
+    #[cfg(test)]
+    pub fn verify_fixture_non_killing(&self) -> io::Result<()> {
+        if self.fixture_limits()?.basic.limit_flags != 0 {
+            return Err(io::Error::other("fixture Job is not non-killing"));
+        }
+        Ok(())
+    }
+
     fn accounting(&self) -> io::Result<BasicAccounting> {
         // SAFETY: every field is an integer.
         let mut accounting: BasicAccounting = unsafe { std::mem::zeroed() };

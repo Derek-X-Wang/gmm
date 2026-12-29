@@ -103,6 +103,7 @@ impl Args {
             "import" => &["--game", "--source"],
             "import-zip" => &["--game", "--archive", "--name"],
             "zip-inspect" | "zip-archive-show" => &["--archive"],
+            "zip-reinstall-plan" => &["--archive", "--destination"],
             "zip-install-plan" => &["--archive", "--parent"],
             "zip-show" => &["--installation"],
             "zip-select-plan" => &["--installation", "--candidate"],
@@ -121,6 +122,15 @@ impl Args {
                 && !required.contains(&key.as_str())
                 && !(command == "mods" && key == "--game")
                 && !(command == "zip-install-plan" && key == "--expected-sha256")
+                && !(command == "zip-reinstall-plan"
+                    && matches!(
+                        key.as_str(),
+                        "--game-archive"
+                            | "--expected-sha256"
+                            | "--expected-game-sha256"
+                            | "--save-choice"
+                            | "--save-destination"
+                    ))
             {
                 return Err(format!("{command} does not accept {key}"));
             }
@@ -131,7 +141,11 @@ impl Args {
         if command == "import" && gamebanana::parse_url_or_id(&values["--source"]).is_none() {
             return Err("--source must be a GameBanana Mod URL or submission ID".into());
         }
-        for key in ["--expected-sha256", "--confirm-plan"] {
+        for key in [
+            "--expected-sha256",
+            "--expected-game-sha256",
+            "--confirm-plan",
+        ] {
             if values.get(key).is_some_and(|digest| {
                 digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             }) {
@@ -151,6 +165,30 @@ impl Args {
             return Err(
                 "zip-archive-show does not accept --data-dir; supply the exact archive".into(),
             );
+        }
+        if command == "zip-reinstall-plan" {
+            if values.contains_key("--data-dir") {
+                return Err("zip-reinstall-plan does not accept --data-dir".into());
+            }
+            for key in ["--game-archive", "--save-destination"] {
+                if values.get(key).is_some_and(|value| value.trim().is_empty()) {
+                    return Err(format!("{key} must not be empty"));
+                }
+            }
+            if values
+                .get("--save-choice")
+                .is_some_and(|choice| !matches!(choice.as_str(), "skip" | "external"))
+            {
+                return Err("--save-choice must be skip or external".into());
+            }
+            if values.contains_key("--save-choice") && values.contains_key("--save-destination") {
+                return Err("choose only one save disposition".into());
+            }
+            if values.contains_key("--expected-game-sha256")
+                && !values.contains_key("--game-archive")
+            {
+                return Err("--expected-game-sha256 requires --game-archive".into());
+            }
         }
         if command == "zip-install" {
             if values.contains_key("--data-dir") {
@@ -228,6 +266,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
         args.command.as_str(),
         "zip-inspect"
             | "zip-archive-show"
+            | "zip-reinstall-plan"
             | "zip-install-plan"
             | "zip-install"
             | "zip-show"

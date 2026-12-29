@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::common::{split, ReadLimitExceeded, Source};
-use super::reinstall_archive::{self, ExternalDestination, Mode, Payload, SaveNeed};
+use super::reinstall_archive::{
+    self, ExternalDestination, Mode, Payload, SaveNeed, VerifiedArchive,
+};
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
 
@@ -32,6 +34,12 @@ pub struct ArchiveInspection {
 /// Independently read the exact writer-format archive on a held native file.
 /// A retained or exported ZIP is portable; no surrounding receipt is consulted.
 pub fn inspect_archive(path: &Path) -> CommandResult<ArchiveInspection> {
+    inspect_archive_held(path).map(|(inspection, _, _)| inspection)
+}
+
+pub(super) fn inspect_archive_held(
+    path: &Path,
+) -> CommandResult<(ArchiveInspection, Source, VerifiedArchive)> {
     use SurfaceFailureKind::*;
 
     let (_, name) = split(path).map_err(|error| CommandError {
@@ -109,13 +117,13 @@ pub fn inspect_archive(path: &Path) -> CommandResult<ArchiveInspection> {
         kind: ZipSourceChanged,
         message: error.to_string(),
     })?;
-    Ok(ArchiveInspection {
+    let inspection = ArchiveInspection {
         source_path: path.to_owned(),
-        archive_sha256: verified.digest,
+        archive_sha256: verified.digest.clone(),
         manifest_version: verified.manifest.version,
         mode: verified.manifest.mode,
-        game_root: verified.manifest.game_root,
-        save_root: verified.manifest.save_root,
+        game_root: verified.manifest.game_root.clone(),
+        save_root: verified.manifest.save_root.clone(),
         directories,
         files,
         save_origin: origin,
@@ -127,5 +135,6 @@ pub fn inspect_archive(path: &Path) -> CommandResult<ArchiveInspection> {
         save_relative_path: relative,
         requires_separate_game_zip: !needs.new_game,
         reinstall_requirements: requirements,
-    })
+    };
+    Ok((inspection, source, verified))
 }
