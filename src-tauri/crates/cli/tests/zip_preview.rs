@@ -125,6 +125,14 @@ impl Fixture {
         self.invoke(&args, code)
     }
 
+    fn show(&self, child: &Path, code: i32) -> Value {
+        self.unchanged(
+            &["zip-show", "--installation", child.to_str().unwrap()],
+            false,
+            code,
+        )
+    }
+
     fn install_args<'a>(&'a self, id: &'a str, digest: &'a str) -> [&'a str; 9] {
         [
             "zip-install",
@@ -224,12 +232,48 @@ fn install_requires_exact_confirmation_options_and_no_profile() {
     }
 }
 
+#[test]
+fn show_requires_one_explicit_location_and_rejects_profile_and_mutations() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["zip-show"],
+        vec!["zip-show", "--installation", ""],
+        vec![
+            "zip-show",
+            "--installation",
+            "child",
+            "--installation",
+            "other",
+        ],
+        vec![
+            "zip-show",
+            "--installation",
+            "child",
+            "--archive",
+            "source.zip",
+        ],
+        vec!["zip-show", "--installation", "child", "--confirm"],
+        vec!["zip-show", "--installation", "child", "--dry-run"],
+        vec!["zip-show", "--installation", "child", "--allow-attention"],
+    ] {
+        assert_eq!(fixture.unchanged(&args, false, 1)["kind"], "other");
+    }
+    assert_eq!(
+        fixture.invoke(&["zip-show", "--installation", "child"], 1)["kind"],
+        "other"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn ordinary_zip_commands_return_unsupported_platform_without_opening_state() {
     let fixture = Fixture::new();
     fs::write(&fixture.source, b"synthetic input").unwrap();
     assert_eq!(fixture.inspect(2)["kind"], "unsupportedPlatform");
+    assert_eq!(
+        fixture.show(&fixture.parent, 2)["kind"],
+        "unsupportedPlatform"
+    );
     assert_eq!(
         fixture.plan(&fixture.parent, &[], 2)["kind"],
         "unsupportedPlatform"
@@ -463,6 +507,13 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
     assert_eq!(result["readOnly"], false);
     assert_eq!(result["candidates"], json!(["bin/game.EXE"]));
     assert_eq!(result["selected"], "bin/game.EXE");
+    let mut expected_view = result.clone();
+    expected_view.as_object_mut().unwrap().remove("scope");
+    expected_view["assessment"] = json!("receiptReopened");
+    expected_view["readOnly"] = json!(true);
+    expected_view["payloadVerified"] = json!(false);
+    expected_view["selectionState"] = json!("preselected");
+    assert_eq!(fixture.show(&installed, 0), expected_view);
     assert_eq!(fs::read(installed.join("archive.zip")).unwrap(), archive);
     assert_eq!(
         fs::read(installed.join("content/bin/game.EXE")).unwrap(),
@@ -510,6 +561,10 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
         "zipDestinationOccupied"
     );
     assert!(!installed.try_exists().unwrap());
+    assert_eq!(
+        fixture.show(&installed, 2)["kind"],
+        "zipInstallationMissing"
+    );
     assert_eq!(fs::read(moved.join("archive.zip")).unwrap(), archive);
 }
 
@@ -614,6 +669,18 @@ fn binary_reports_failed_payload_and_preserves_the_attempt_on_retry() {
         .is_dir());
     assert!(!reviewed_path(&review, "destination").try_exists().unwrap());
     assert_preserved(&before, &fixture.root);
+    assert_eq!(
+        fixture.show(&reviewed_path(&review, "destination"), 2)["kind"],
+        "zipInstallationMissing"
+    );
+    assert_eq!(
+        fixture.show(&reviewed_path(&review, "stagePath"), 2)["kind"],
+        "zipInstallationPathRejected"
+    );
+    assert_eq!(
+        fixture.show(&reviewed_path(&review, "attemptPath"), 2)["kind"],
+        "zipInstallationPathRejected"
+    );
     assert_eq!(
         fixture.unchanged(&args, false, 2)["kind"],
         "zipDestinationOccupied"
@@ -724,4 +791,174 @@ fn abandoning_binary_after_attempt_creation_cannot_publish_again() {
         "zipDestinationOccupied"
     );
     assert!(fs::read_dir(&fixture.parent).unwrap().count() <= 3);
+    let destination = reviewed_path(&review, "destination");
+    if destination.try_exists().unwrap() {
+        let observed = fixture.show(&destination, 0);
+        assert_eq!(observed["installId"], review["installId"]);
+        assert_eq!(observed["selectionState"], "unset");
+        assert_eq!(observed["candidates"], json!([]));
+        assert_eq!(observed["payloadVerified"], false);
+    } else {
+        assert_eq!(
+            fixture.show(&destination, 2)["kind"],
+            "zipInstallationMissing"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn show_reopens_exact_multi_candidate_receipt_and_current_selection_without_writes() {
+    use gmm_lib::zip_game_install::{reopen, select};
+
+    let fixture = Fixture::new();
+    write_zip(
+        &fixture.source,
+        &[
+            ("bin/a.exe", b"inert a"),
+            ("bin/b.exe", b"inert b"),
+            ("data.txt", b"original"),
+        ],
+    );
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let result = response(
+        fixture
+            .command(&reviewed_args(&fixture, &review), false)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let child = reviewed_path(&review, "destination");
+    let mut expected = json!({
+        "installation": child,
+        "sourcePath": fixture.source,
+        "archiveSha256": review["archiveSha256"],
+        "installId": review["installId"],
+        "candidates": ["bin/a.exe", "bin/b.exe"],
+        "selected": null,
+        "selectionState": "unset",
+        "assessment": "receiptReopened",
+        "readOnly": true,
+        "payloadVerified": false,
+    });
+    assert_eq!(result["selected"], Value::Null);
+    assert_eq!(fixture.show(&child, 0), expected);
+    // A profile that cannot be locked/opened and a missing original source
+    // cannot affect an explicitly supplied installation receipt.
+    fs::create_dir_all(fixture.profile.join("instance.lock")).unwrap();
+    fs::write(
+        fixture.profile.join("gmm.db"),
+        b"synthetic invalid database",
+    )
+    .unwrap();
+    fs::rename(&fixture.source, fixture.root.join("retained original.zip")).unwrap();
+    fs::write(child.join("content/data.txt"), b"changed non-candidate").unwrap();
+    fs::write(
+        child.join("content/new.exe"),
+        b"unrecorded inert executable",
+    )
+    .unwrap();
+    fs::write(
+        child.join("content/bin/a.exe"),
+        b"changed unselected candidate",
+    )
+    .unwrap();
+    fs::write(child.join("archive.zip"), b"changed retained ZIP").unwrap();
+    assert_eq!(fixture.show(&child, 0), expected);
+    // The existing shared selection seam is used for setup only. The binary
+    // query observes the already persisted selection in a separate process.
+    let view = reopen(&child).unwrap();
+    select(&view, "bin/b.exe").unwrap();
+    expected["selected"] = json!("bin/b.exe");
+    expected["selectionState"] = json!("recorded");
+    assert_eq!(fixture.show(&child, 0), expected);
+    assert_eq!(fixture.show(&child, 0), expected);
+    fs::write(
+        child.join("content/bin/b.exe"),
+        b"changed selected candidate",
+    )
+    .unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptStale");
+}
+
+#[cfg(windows)]
+#[test]
+fn show_rejects_missing_malformed_stale_and_unreadable_receipt_evidence() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let fixture = Fixture::new();
+    write_zip(
+        &fixture.source,
+        &[("a.exe", b"inert a"), ("b.exe", b"inert b")],
+    );
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let child = reviewed_path(&review, "destination");
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipInstallationMissing");
+    fs::write(reviewed_path(&review, "attemptPath"), b"claim only").unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipInstallationMissing");
+    let another = fixture.plan(&fixture.parent, &[], 0);
+    response(
+        fixture
+            .command(&reviewed_args(&fixture, &another), false)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let child = reviewed_path(&another, "destination");
+    let receipt = child.join("zip-install-v1.json");
+    let saved = child.join("retained receipt.json");
+    let original = fs::read(&receipt).unwrap();
+    fs::rename(&receipt, &saved).unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptMissing");
+    fs::rename(&saved, &receipt).unwrap();
+    fs::write(&receipt, b"not JSON").unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptMalformed");
+    let mut record: Value = serde_json::from_slice(&original).unwrap();
+    record["gmm_archive_v1"] = json!("no_save");
+    fs::write(&receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(
+        fixture.show(&child, 2)["kind"],
+        "zipInstallationUnsupported"
+    );
+    record["gmm_archive_v1"] = Value::Null;
+    record["root_path"] = json!("changed location");
+    fs::write(&receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptStale");
+    fs::write(&receipt, original).unwrap();
+    let before = snapshot(&fixture.root);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&receipt)
+        .unwrap();
+    let error = response(
+        fixture
+            .command(
+                &["zip-show", "--installation", child.to_str().unwrap()],
+                false,
+            )
+            .output()
+            .unwrap(),
+        2,
+    );
+    drop(held);
+    assert_eq!(error["kind"], "zipReceiptUnreadable");
+    assert_eq!(before, snapshot(&fixture.root));
+    let view = gmm_lib::zip_game_install::reopen(&child).unwrap();
+    gmm_lib::zip_game_install::select(&view, "a.exe").unwrap();
+    let selection = child.join("zip-selection-v1.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    record["program"] = json!("absent.exe");
+    fs::write(&selection, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptStale");
+    fs::write(&selection, b"not JSON").unwrap();
+    assert_eq!(fixture.show(&child, 2)["kind"], "zipReceiptMalformed");
+    assert_eq!(
+        fixture.show(&fixture.parent, 2)["kind"],
+        "zipInstallationPathRejected"
+    );
+    assert_eq!(
+        fixture.show(Path::new("relative"), 2)["kind"],
+        "zipInstallationPathRejected"
+    );
 }

@@ -104,6 +104,7 @@ impl Args {
             "import-zip" => &["--game", "--archive", "--name"],
             "zip-inspect" => &["--archive"],
             "zip-install-plan" => &["--archive", "--parent"],
+            "zip-show" => &["--installation"],
             "zip-install" => &["--archive", "--parent", "--install-id", "--confirm-plan"],
             "adopt" => &["--game", "--from", "--name"],
             _ => return Err(format!("unknown command {command}")),
@@ -134,6 +135,11 @@ impl Args {
             }) {
                 return Err(format!("{key} must be a 64-digit hexadecimal SHA-256"));
             }
+        }
+        if command == "zip-show" && values.contains_key("--data-dir") {
+            return Err(
+                "zip-show does not accept --data-dir; supply the exact installation child".into(),
+            );
         }
         if command == "zip-install" {
             if values.contains_key("--data-dir") {
@@ -209,7 +215,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     };
     if matches!(
         args.command.as_str(),
-        "zip-inspect" | "zip-install-plan" | "zip-install"
+        "zip-inspect" | "zip-install-plan" | "zip-install" | "zip-show"
     ) {
         return match zip_preview::execute(&args) {
             Ok(result) => Outcome::success(result),

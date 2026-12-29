@@ -13,6 +13,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
         kind: SurfaceFailureKind::UnsupportedPlatform,
         message: if args.command == "zip-install" {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
+        } else if args.command == "zip-show" {
+            "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
         } else {
             "Ordinary ZIP inspection and installation planning require Windows and local NTFS paths."
         }
@@ -26,6 +28,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     use serde_json::json;
     use std::path::Path;
 
+    if args.command == "zip-show" {
+        return installed(Path::new(args.value("--installation")));
+    }
     let source = Path::new(args.value("--archive"));
     if !full_dos_path(source) {
         return Err(source_unavailable());
@@ -48,6 +53,56 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
         Ok(result)
     } else {
         preview(args, source)
+    }
+}
+
+#[cfg(windows)]
+fn installed(path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::reopen;
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let view = reopen(path).map_err(|error| receipt_error(error.kind))?;
+    let id = view
+        .installation()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("zip-install-"))
+        .ok_or_else(|| receipt_error(ZipReceiptMalformed))?;
+    let selection_state = match (view.selected(), view.candidates().len()) {
+        (None, _) => "unset",
+        (Some(_), 1) => "preselected",
+        (Some(_), _) => "recorded",
+    };
+    let mut result =
+        serde_json::to_value(&view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+    result["installId"] = json!(id);
+    result["assessment"] = json!("receiptReopened");
+    result["selectionState"] = json!(selection_state);
+    result["readOnly"] = json!(true);
+    result["payloadVerified"] = json!(false);
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn receipt_error(kind: SurfaceFailureKind) -> CommandError {
+    use SurfaceFailureKind::*;
+    let message = match kind {
+        ZipInstallationPathRejected => "Supply the exact full local NTFS path of a published zip-install-<ID> child.",
+        ZipInstallationMissing => "The supplied installation child could not be found. Publication is unconfirmed; preserve any attempt or stage.",
+        ZipInstallationUnavailable => "The supplied child could not be opened with the required exact local NTFS spelling, directory identity and private access. Its state is uncertain.",
+        ZipInstallationUnsupported => "This receipt describes an archive or save import, outside ordinary ZIP inspection.",
+        ZipReceiptMissing => "The installation receipt is missing. Publication is unconfirmed; preserve the child and any attempt or stage.",
+        ZipReceiptMalformed => "The installation or selection receipt is malformed. Preserve it; the current selection is uncertain.",
+        ZipReceiptStale => "The recorded installation, content or selected EXE no longer matches the checked identity or bytes. The current selection is uncertain; preserve the installation.",
+        _ => "The installation or selection evidence could not be read or verified. Its state is uncertain; preserve the installation and close any writer before retrying.",
+    };
+    CommandError {
+        kind,
+        message: message.into(),
     }
 }
 

@@ -1,7 +1,7 @@
 # GMM CLI
 
 `gmm-cli` lets a local agent inspect GMM, apply Mods discovered elsewhere,
-and inspect or preview an ordinary local game ZIP.
+and inspect, install or reopen an ordinary local game ZIP.
 
 GMM performs no Mod search by design. Discovery on a Source is the caller's
 job; GMM applies the discovered Mod by URL or submission ID.
@@ -39,7 +39,7 @@ as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
-it; `zip-install` refuses it.
+it; `zip-install` and `zip-show` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -61,6 +61,7 @@ before using the CLI against the same data directory.
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
+| `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
 | `enable` | `--mod-id ID` | Updated Mod |
 | `disable` | `--mod-id ID` | Updated Mod |
@@ -82,7 +83,7 @@ inspection and planning commands are intrinsically read-only. They work
 independently of the profile and create no files, directories, lock, settings,
 installation or receipt. None of the ordinary ZIP commands accepts
 `--dry-run`, `--confirm` or `--allow-attention`. The previews continue to
-ignore a supplied `--data-dir`; the installation command refuses that option.
+ignore a supplied `--data-dir`; `zip-install` and `zip-show` refuse that option.
 
 ```powershell
 gmm-cli zip-inspect --archive "C:\Test\game.zip"
@@ -157,6 +158,56 @@ stage or final content after interruption. This protection depends on the
 retained filesystem evidence. It cannot recover history removed outside GMM.
 The standalone command has no profile, settings, Library, candidate selection
 or launch effect. `import-zip` remains the Mod Library import command.
+
+### Reopen an explicitly supplied installation
+
+After a successful or interrupted install, use the exact `destination` from
+its reviewed plan (or `installation` from its successful result):
+
+```powershell
+gmm-cli zip-show --installation "C:\Test\Games\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV"
+```
+
+Supply the full, exact local NTFS path of one published child. This command
+works without the original source ZIP, a GMM profile or a running window.
+It does not inspect other children, the Library, attempt claims or stages.
+It neither selects nor executes a candidate, and it creates no files, lock,
+settings or database. The same applies to refusals.
+
+The result contains `installation`, `installId` (the receipt's installation
+child ULID), `sourcePath` and `archiveSha256` (recorded source information),
+`candidates` (sorted recorded EXE paths relative to `content`), `selected`
+(the current verified selection or null), and `selectionState` (`preselected`
+for a sole candidate, `recorded` for a persisted multi-candidate choice,
+`unset` otherwise). It also contains `assessment: "receiptReopened"`,
+`readOnly: true` and `payloadVerified: false`.
+
+Reopening checks the private receipt, root/parent/content identities, the
+recorded candidate inventory and, when selected, that candidate's identity,
+ancestor identities and bytes. Unselected candidates are recorded paths.
+The original archive, retained ZIP, other payload bytes and added files are
+outside this verification. A reopened receipt provides current inspection
+information only. Play, archive and uninstall require their own authority
+and checks. Publication after an interrupted response remains uncertain
+when the child or receipt cannot be reopened.
+
+The error envelope and exit statuses are unchanged. In addition to
+`unsupportedPlatform`, `zip-show` can return these operation failure kinds:
+
+| Kind | Caller action |
+| --- | --- |
+| `zipInstallationPathRejected` | Supply the exact full published `zip-install-<ID>` child, rather than a parent, stage or claim. |
+| `zipInstallationMissing` | The child could not be found. Preserve any attempt or stage. |
+| `zipInstallationUnavailable` | The exact child could not be opened with the required local NTFS and private-directory policy. Its state is uncertain. |
+| `zipInstallationUnsupported` | The receipt is for an archive or save import, outside ordinary ZIP inspection. |
+| `zipReceiptMissing` | The installation receipt is missing. Preserve all evidence. |
+| `zipReceiptMalformed` | The installation or selection receipt is malformed. Preserve it. |
+| `zipReceiptStale` | A checked recorded identity, path, selection binding or selected EXE fingerprint differs or is missing. Preserve the installation. |
+| `zipReceiptUnreadable` | The receipt, content or selection evidence could not be read or verified. Close any writer and retry if appropriate. |
+
+A failure returns no selection or success result. Do not use an unreadable,
+stale or missing result as proof of an unset selection or as consent to
+retry installation, remove files or choose a different child.
 
 ## Profile operations
 

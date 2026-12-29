@@ -24,7 +24,8 @@ use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
 use common::{check_plain_zip, plan, refuse_nested, Held, ReadLimitExceeded, Source};
 use receipt::{
-    components, is_exe, publish, stage_plain, write_archive_file, Installed, PublishPhase,
+    components, is_exe, publish, receipt_failure, receipt_io, stage_plain, write_archive_file,
+    Installed, PublishPhase,
 };
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
@@ -370,13 +371,21 @@ pub struct InstallationView {
 
 impl InstallationView {
     fn read(installed: &Installed) -> Result<Self> {
+        use SurfaceFailureKind::*;
         let record = &installed.record;
         if record.gmm_archive_v1.is_some() || record.save_import.is_some() {
-            return Err("expected an ordinary local ZIP installation".into());
+            return Err(receipt_failure(
+                ZipInstallationUnsupported,
+                "expected an ordinary local ZIP installation",
+            ));
         }
-        let content = private::open_directory(&installed.root.dir, CONTENT)?;
+        let content = private::open_directory(&installed.root.dir, CONTENT)
+            .map_err(|error| receipt_io(error, ZipReceiptStale))?;
         if content.identity != record.content {
-            return Err("installed directory ownership changed".into());
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "installed directory ownership changed",
+            ));
         }
         let candidates: Vec<_> = record
             .candidates
@@ -386,12 +395,17 @@ impl InstallationView {
         if candidates.len() > archive::MAX_ENTRIES
             || candidates.windows(2).any(|pair| pair[0] >= pair[1])
         {
-            return Err("invalid installation candidate inventory".into());
+            return Err(receipt_failure(
+                ZipReceiptMalformed,
+                "invalid installation candidate inventory",
+            ));
         }
         let mut budget = archive::Budget::default();
         for candidate in &candidates {
-            budget.charge(candidate)?;
-            components(candidate)?;
+            budget
+                .charge(candidate)
+                .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
+            components(candidate).map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
         }
         // Reopening a selection verifies the exact file and directory identities.
         let selected = installed
@@ -428,7 +442,15 @@ impl InstallationView {
 }
 
 pub fn reopen(installation: &Path) -> CommandResult<InstallationView> {
-    surface(Installed::open(installation).and_then(|installed| InstallationView::read(&installed)))
+    Installed::open(installation)
+        .and_then(|installed| InstallationView::read(&installed))
+        .map_err(|error| match error.downcast::<CommandError>() {
+            Ok(classified) => *classified,
+            Err(error) => CommandError {
+                kind: SurfaceFailureKind::ZipReceiptUnreadable,
+                message: error.to_string(),
+            },
+        })
 }
 
 /// Refresh the view only if it still describes the same receipt. Selection

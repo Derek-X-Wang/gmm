@@ -1,9 +1,11 @@
 //! Shared private install publication and receipt-bound EXE selection.
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gmm_lib::core::zip_import;
+use gmm_lib::command_error::CommandError;
+use gmm_lib::core::{error::SurfaceFailureKind, zip_import};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
@@ -15,6 +17,31 @@ use windows_files::{
     normalized_handle_path, ntstatus_to_io, read_open_regular, sha256_hex, AnchoredDir,
     FileIdentity, Fingerprint, RenameError, FILE_READ_DATA,
 };
+
+// Keep failure classification at the read that establishes it. The shared
+// example and GUI still receive the original diagnostic text.
+pub(super) fn receipt_failure(
+    kind: SurfaceFailureKind,
+    error: impl std::fmt::Display,
+) -> Box<dyn std::error::Error> {
+    CommandError {
+        kind,
+        message: error.to_string(),
+    }
+    .into()
+}
+
+pub(super) fn receipt_io(
+    error: io::Error,
+    missing: SurfaceFailureKind,
+) -> Box<dyn std::error::Error> {
+    let kind = if error.kind() == io::ErrorKind::NotFound {
+        missing
+    } else {
+        SurfaceFailureKind::ZipReceiptUnreadable
+    };
+    receipt_failure(kind, error)
+}
 
 pub(super) const SELECTION: &str = "zip-selection-v1.json";
 pub(super) const SAVE_ARCHIVE: &str = "save-archive.zip";
@@ -331,13 +358,30 @@ pub(super) struct Installed {
 
 impl Installed {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let (parent_path, name) = split(path)?;
-        installation_name(name)?;
-        let root = Held::open(path)?;
-        private::verify(&root.dir)?;
-        let receipt_handle = private::open_file(&root.dir, INSTALL_RECEIPT)?;
-        let (receipt, bytes) = read_open_regular(&receipt_handle)?;
-        let record: Installation = serde_json::from_slice(&bytes)?;
+        use SurfaceFailureKind::*;
+        let (parent_path, name) =
+            split(path).map_err(|error| receipt_failure(ZipInstallationPathRejected, error))?;
+        installation_name(name)
+            .map_err(|error| receipt_failure(ZipInstallationPathRejected, error))?;
+        let root = Held::open(path).map_err(|error| {
+            let kind = if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
+            {
+                ZipInstallationMissing
+            } else {
+                ZipInstallationUnavailable
+            };
+            receipt_failure(kind, error)
+        })?;
+        private::verify(&root.dir)
+            .map_err(|error| receipt_failure(ZipInstallationUnavailable, error))?;
+        let receipt_handle = private::open_file(&root.dir, INSTALL_RECEIPT)
+            .map_err(|error| receipt_io(error, ZipReceiptMissing))?;
+        let (receipt, bytes) = read_open_regular(&receipt_handle)
+            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
+        let record: Installation = serde_json::from_slice(&bytes)
+            .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
         let parent = root.above.first().ok_or("missing installation parent")?;
         if record.root_path != root.dir.canonical
             || record.root != root.dir.identity
@@ -345,13 +389,15 @@ impl Installed {
             || record.parent != parent.identity
             || parent_path
                 != Path::new(
-                    record
-                        .parent_path
-                        .strip_prefix(r"\\?\")
-                        .ok_or("expected local parent")?,
+                    record.parent_path.strip_prefix(r"\\?\").ok_or_else(|| {
+                        receipt_failure(ZipReceiptMalformed, "expected local parent")
+                    })?,
                 )
         {
-            return Err("installation ownership changed".into());
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "installation ownership changed",
+            ));
         }
         Ok(Self {
             root,
@@ -362,48 +408,78 @@ impl Installed {
     }
 
     pub(super) fn selection(&self) -> Result<Option<String>> {
+        use SurfaceFailureKind::*;
         let expected = match self.record.candidates.as_slice() {
             [sole] => Some(sole.path.as_str()),
             _ => None,
         };
         if self.record.preselected.as_deref() != expected {
-            return Err("invalid installation selection".into());
+            return Err(receipt_failure(
+                ZipReceiptMalformed,
+                "invalid installation selection",
+            ));
         }
-        if self.root.dir.is_proven_absent(SELECTION)? {
+        if self
+            .root
+            .dir
+            .is_proven_absent(SELECTION)
+            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?
+        {
             return Ok(self.record.preselected.clone());
         }
-        let file = private::open_file(&self.root.dir, SELECTION)?;
-        let (_, bytes) = read_open_regular(&file)?;
-        let selection: Selection = serde_json::from_slice(&bytes)?;
+        let file = private::open_file(&self.root.dir, SELECTION)
+            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
+        let (_, bytes) = read_open_regular(&file)
+            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
+        let selection: Selection = serde_json::from_slice(&bytes)
+            .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
         if self.record.candidates.len() < 2 || selection.installation != self.receipt {
-            return Err("selection does not belong to this installation".into());
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "selection does not belong to this installation",
+            ));
         }
         Ok(Some(selection.program))
     }
 
     pub(super) fn pin(&self, program: &str) -> Result<Pinned> {
+        use SurfaceFailureKind::*;
         let candidate = self
             .record
             .candidates
             .iter()
             .find(|candidate| candidate.path == program)
-            .ok_or("not an exact installed EXE candidate")?;
-        let parts = components(program)?;
+            .ok_or_else(|| {
+                receipt_failure(ZipReceiptStale, "not an exact installed EXE candidate")
+            })?;
+        let parts =
+            components(program).map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
         if parts.len() != candidate.parents.len() + 1 {
-            return Err("invalid candidate directory record".into());
+            return Err(receipt_failure(
+                ZipReceiptMalformed,
+                "invalid candidate directory record",
+            ));
         }
-        let content = private::open_directory(&self.root.dir, CONTENT)?;
+        let content = private::open_directory(&self.root.dir, CONTENT)
+            .map_err(|error| receipt_io(error, ZipReceiptStale))?;
         if content.identity != self.record.content {
-            return Err("installed directory ownership changed".into());
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "installed directory ownership changed",
+            ));
         }
         let mut dirs = vec![content];
         for (name, identity) in parts.iter().zip(&candidate.parents) {
             let dir = dirs
                 .last()
                 .ok_or("missing content directory")?
-                .open_child_dir(name)?;
+                .open_child_dir(name)
+                .map_err(|error| receipt_io(error, ZipReceiptStale))?;
             if dir.identity != *identity {
-                return Err("selected directory ownership changed".into());
+                return Err(receipt_failure(
+                    ZipReceiptStale,
+                    "selected directory ownership changed",
+                ));
             }
             dirs.push(dir);
         }
@@ -416,13 +492,24 @@ impl Installed {
                 FILE_SHARE_READ,
                 OPEN_FILE,
             )
-            .map_err(ntstatus_to_io)?;
-        if Path::new(&normalized_handle_path(&file)?) != dir.path.join(name) {
-            return Err("selected EXE spelling changed".into());
+            .map_err(|status| receipt_io(ntstatus_to_io(status), ZipReceiptStale))?;
+        if Path::new(
+            &normalized_handle_path(&file)
+                .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?,
+        ) != dir.path.join(name)
+        {
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "selected EXE spelling changed",
+            ));
         }
-        let (actual, _) = read_open_regular(&file)?;
+        let (actual, _) = read_open_regular(&file)
+            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
         if actual != candidate.file {
-            return Err("selected EXE identity or bytes changed".into());
+            return Err(receipt_failure(
+                ZipReceiptStale,
+                "selected EXE identity or bytes changed",
+            ));
         }
         Ok(Pinned {
             _dirs: dirs,
