@@ -84,7 +84,7 @@ fn prove_pre_resume(image: &[u8], case: Case) {
             if case != Case::ArmedRefusal {
                 // This is a prerequisite for non-killing creation, not that
                 // proof itself. Do not disarm before qualified cleanup.
-                native.job.disarm_fixture_creation_cleanup().map_err(reopen_error)?;
+                native.job.disarm_fixture_creation_cleanup().map_err(|error| reopen_error(error.into()))?;
                 native
                     .verify_suspended_custody(&controller)
                     .map_err(reopen_error)?;
