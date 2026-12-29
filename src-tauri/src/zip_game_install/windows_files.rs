@@ -69,6 +69,7 @@ pub struct Fingerprint {
 
 #[derive(Debug)]
 pub enum RenameError {
+    SourceRefused(io::Error),
     Collision {
         ntstatus: u32,
         dos_error: u32,
@@ -410,11 +411,12 @@ impl AnchoredDir {
         } else {
             regular_identity(&source)
         }
-        .expect("read source identity before native rename");
-        assert_eq!(
-            actual_id, expected_source,
-            "source identity changed before native rename {from_name:?} -> {to_name:?}"
-        );
+        .map_err(RenameError::SourceRefused)?;
+        if actual_id != expected_source {
+            return Err(RenameError::SourceRefused(io::Error::other(
+                "source identity changed before native rename",
+            )));
+        }
 
         self.rename_held_no_overwrite(&source, to_name)
     }

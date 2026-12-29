@@ -1,15 +1,18 @@
 //! Backend for a fresh local ZIP game installation on Windows.
 //!
 //! The installed receipts are the same ones used by the existing ZIP example.
-//! A trusted app adapter must keep the opaque inspection and plan in Rust,
-//! show their exact paths and inventory, and call `install` only after an
-//! affirmative user confirmation of that plan. This module has no IPC handler.
+//! App adapters keep the opaque inspection and plan in Rust and confirm that
+//! exact plan. The standalone CLI describes a fresh plan and reconstructs it
+//! from checked paths and identities before accepting explicit confirmation.
+//! This module has no IPC handler.
 
 mod archive;
 mod common;
 pub(crate) mod picker_locations;
 mod private;
 mod receipt;
+#[cfg(test)]
+mod tests;
 mod windows_files;
 
 use std::path::{Path, PathBuf};
@@ -20,12 +23,15 @@ use ulid::Ulid;
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
 use common::{check_plain_zip, plan, refuse_nested, Held, ReadLimitExceeded, Source};
-use receipt::{components, is_exe, publish, stage_plain, Installed};
+use receipt::{
+    components, is_exe, publish, stage_plain, write_archive_file, Installed, PublishPhase,
+};
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ARCHIVE: &str = "archive.zip";
 const CONTENT: &str = "content";
+pub const STANDALONE_SCOPE: &str = "ordinaryLocalZipInstallV1";
 
 fn surface<T>(result: Result<T>) -> CommandResult<T> {
     result.map_err(|error| CommandError::other(error.to_string()))
@@ -115,6 +121,8 @@ pub struct InstallPlan {
     final_name: String,
     #[serde(skip)]
     stage_name: String,
+    #[serde(skip)]
+    install_id: Ulid,
 }
 
 impl InstallPlan {
@@ -122,7 +130,33 @@ impl InstallPlan {
         &self.destination
     }
 
-    fn check_parent(&self, parent: &Held) -> CommandResult<()> {
+    fn attempt_name(&self) -> String {
+        format!("zip-install-attempt-{}.claim", self.install_id)
+    }
+
+    fn confirmation_sha256(&self) -> CommandResult<String> {
+        // Only our freshly inspected, native-identity-bound plan contributes to
+        // this digest. The caller never supplies inventory or identity fields.
+        let bytes = serde_json::to_vec(&(
+            STANDALONE_SCOPE,
+            &self.inspection.source_path,
+            self.inspection.source,
+            &self.inspection.archive_sha256,
+            &self.parent_path,
+            self.parent_identity,
+            self.install_id.to_string(),
+            &self.final_name,
+            &self.stage_name,
+            self.attempt_name(),
+            &self.inspection.directories,
+            &self.inspection.files,
+            &self.inspection.candidates,
+        ))
+        .map_err(|error| CommandError::other(error.to_string()))?;
+        Ok(sha256_hex(&bytes))
+    }
+
+    fn check_parent(&self, parent: &Held, standalone: bool) -> CommandResult<()> {
         if parent.dir.identity != self.parent_identity {
             return Err(CommandError {
                 kind: SurfaceFailureKind::ZipParentRejected,
@@ -142,10 +176,18 @@ impl InstallPlan {
                     message: error.to_string(),
                 })
         };
-        if !absent(&self.final_name)? || !absent(&self.stage_name)? {
+        if !absent(&self.final_name)?
+            || !absent(&self.stage_name)?
+            || (standalone && !absent(&self.attempt_name())?)
+        {
             return Err(CommandError {
                 kind: SurfaceFailureKind::ZipDestinationOccupied,
-                message: "the planned installation or staging name already exists".into(),
+                message: if standalone {
+                    "a planned installation, staging or attempt name already exists"
+                } else {
+                    "the planned installation or staging name already exists"
+                }
+                .into(),
             });
         }
         Ok(())
@@ -155,15 +197,31 @@ impl InstallPlan {
 /// Prepare the exact fresh location for review. Neither this nor inspection
 /// writes a stage, receipt, selection, settings, or any other data.
 pub fn plan_install(inspection: &Inspection, parent_path: &Path) -> CommandResult<InstallPlan> {
-    let _source = inspection.recheck().map_err(|error| CommandError {
+    plan_install_with_id(inspection, parent_path, Ulid::new(), false)
+}
+
+fn recheck_source(inspection: &Inspection) -> CommandResult<Source> {
+    inspection.recheck().map_err(|error| CommandError {
         kind: SurfaceFailureKind::ZipSourceChanged,
         message: error.to_string(),
-    })?;
-    let parent = Held::open(parent_path).map_err(|error| CommandError {
+    })
+}
+
+fn open_parent(parent_path: &Path) -> CommandResult<Held> {
+    Held::open(parent_path).map_err(|error| CommandError {
         kind: SurfaceFailureKind::ZipParentRejected,
         message: error.to_string(),
-    })?;
-    let token = Ulid::new();
+    })
+}
+
+fn plan_install_with_id(
+    inspection: &Inspection,
+    parent_path: &Path,
+    token: Ulid,
+    standalone: bool,
+) -> CommandResult<InstallPlan> {
+    let _source = recheck_source(inspection)?;
+    let parent = open_parent(parent_path)?;
     let final_name = format!("zip-install-{token}");
     let plan = InstallPlan {
         inspection: inspection.clone(),
@@ -172,35 +230,129 @@ pub fn plan_install(inspection: &Inspection, parent_path: &Path) -> CommandResul
         parent_identity: parent.dir.identity,
         final_name,
         stage_name: format!("stage-zip-install-{token}"),
+        install_id: token,
     };
-    plan.check_parent(&parent)?;
+    plan.check_parent(&parent, standalone)?;
     Ok(plan)
+}
+
+/// Review information only. No plan or authority is deserialized from this
+/// description. Each review has a fresh ID and reserves nothing.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneReview {
+    install_id: String,
+    destination: PathBuf,
+    stage_path: PathBuf,
+    attempt_path: PathBuf,
+    scope: &'static str,
+    requires_confirmation: bool,
+    confirmation_sha256: String,
+}
+
+pub fn plan_standalone(
+    inspection: &Inspection,
+    parent_path: &Path,
+) -> CommandResult<StandaloneReview> {
+    let plan = plan_install_with_id(inspection, parent_path, Ulid::new(), true)?;
+    let confirmation_sha256 = plan.confirmation_sha256()?;
+    Ok(StandaloneReview {
+        install_id: plan.install_id.to_string(),
+        stage_path: parent_path.join(&plan.stage_name),
+        attempt_path: parent_path.join(plan.attempt_name()),
+        destination: plan.destination,
+        scope: STANDALONE_SCOPE,
+        requires_confirmation: true,
+        confirmation_sha256,
+    })
+}
+
+/// Reconstruct the exact reviewed standalone operation. A confirmation hash
+/// binds a caller's explicit consent to this operation, but is not authority
+/// over any filesystem object. Native checks still precede every write.
+pub fn install_confirmed(
+    archive: &Path,
+    parent: &Path,
+    install_id: &str,
+    confirmation: &str,
+) -> CommandResult<InstallationView> {
+    install_confirmed_with_hook(archive, parent, install_id, confirmation, |_| Ok(()))
+}
+
+fn install_confirmed_with_hook(
+    archive: &Path,
+    parent: &Path,
+    install_id: &str,
+    confirmation: &str,
+    checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+) -> CommandResult<InstallationView> {
+    let token = Ulid::from_string(install_id)
+        .ok()
+        .filter(|id| id.to_string() == install_id)
+        .ok_or_else(changed_plan)?;
+    if confirmation.len() != 64 || !confirmation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(changed_plan());
+    }
+    let inspection = inspect(archive)?;
+    let plan = plan_install_with_id(&inspection, parent, token, true)?;
+    if !confirmation.eq_ignore_ascii_case(&plan.confirmation_sha256()?) {
+        return Err(changed_plan());
+    }
+    install_plan(plan, Some(confirmation), checkpoint)
+}
+
+fn changed_plan() -> CommandError {
+    CommandError {
+        kind: SurfaceFailureKind::ZipPlanChanged,
+        message: "the confirmed ZIP installation plan does not match".into(),
+    }
 }
 
 /// Consume a reviewed plan. Confirmation is an internal Rust caller's decision,
 /// not proof of human consent from an IPC boolean. Every input is checked again
 /// before the first write. A failure during staging retains only new content.
 pub fn install(accepted: InstallPlan, confirmed: bool) -> CommandResult<InstallationView> {
-    surface((|| {
-        if !confirmed {
-            return Err("installation was not confirmed".into());
-        }
-        let source = accepted.inspection.recheck()?;
-        let parent = Held::open(&accepted.parent_path)?;
-        accepted.check_parent(&parent)?;
+    if !confirmed {
+        return Err(CommandError::other("installation was not confirmed"));
+    }
+    install_plan(accepted, None, |_| Ok(())).map_err(|error| CommandError::other(error.message))
+}
+
+fn install_plan(
+    accepted: InstallPlan,
+    confirmation: Option<&str>,
+    checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+) -> CommandResult<InstallationView> {
+    let source = recheck_source(&accepted.inspection)?;
+    let parent = open_parent(&accepted.parent_path)?;
+    accepted.check_parent(&parent, confirmation.is_some())?;
+    let result = (|| -> Result<InstallationView> {
+        // This is a denial-only attempt record, not a receipt or permission.
+        // FILE_CREATE arbitrates concurrent replays in the same held parent.
+        // Even an incomplete record stops a later attempt. Never remove it.
+        let _attempt = confirmation
+            .map(|digest| {
+                let bytes = format!("{STANDALONE_SCOPE}\n{}\n", digest.to_ascii_lowercase());
+                write_archive_file(&parent.dir, &accepted.attempt_name(), bytes.as_bytes())
+            })
+            .transpose()?;
         let planned = (accepted.inspection.directories, accepted.inspection.files);
         let staged = stage_plain(&source, &parent, &accepted.stage_name, &planned)?;
-        let path = publish(
+        let installed = publish(
             source,
             parent,
             &accepted.stage_name,
             &accepted.final_name,
             staged,
             None,
-            || {},
+            checkpoint,
         )?;
-        InstallationView::read(&Installed::open(&path)?)
-    })())
+        InstallationView::read(&installed)
+    })();
+    result.map_err(|error| CommandError {
+        kind: SurfaceFailureKind::ZipInstallUncertain,
+        message: error.to_string(),
+    })
 }
 
 /// Read-only receipt view with a private witness for a subsequent selection.

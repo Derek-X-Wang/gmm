@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::SystemTime;
 
 #[cfg(windows)]
@@ -75,36 +75,35 @@ impl Fixture {
         }
     }
 
-    fn invoke(&self, args: &[&str], code: i32) -> Value {
-        let before = snapshot(&self.root);
-        let output = Command::new(env!("CARGO_BIN_EXE_gmm-cli"))
-            .arg("--data-dir")
-            .arg(&self.profile)
+    fn command(&self, args: &[&str], profile: bool) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gmm-cli"));
+        if profile {
+            command.arg("--data-dir").arg(&self.profile);
+        }
+        command
             .current_dir(&self.root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        let stdout = std::str::from_utf8(&output.stdout).unwrap();
-        assert_eq!(stdout.lines().count(), 1, "{stdout}");
-        let value: Value = serde_json::from_str(stdout).unwrap();
-        assert_eq!(value["ok"], code == 0);
+            .env("HOME", &self.profile)
+            .env("XDG_DATA_HOME", &self.profile)
+            .env("APPDATA", &self.profile)
+            .env("LOCALAPPDATA", &self.profile)
+            .args(args);
+        command
+    }
+
+    fn invoke(&self, args: &[&str], code: i32) -> Value {
+        self.unchanged(args, true, code)
+    }
+
+    fn unchanged(&self, args: &[&str], profile: bool, code: i32) -> Value {
+        let before = snapshot(&self.root);
+        let output = self.command(args, profile).output().unwrap();
+        let result = response(output, code);
         assert_eq!(
             before,
             snapshot(&self.root),
             "{args:?} changed fixture contents"
         );
-        if code == 0 {
-            assert!(value.get("error").is_none());
-            value["result"].clone()
-        } else {
-            assert!(value.get("result").is_none());
-            assert!(value["error"]["message"]
-                .as_str()
-                .is_some_and(|message| !message.is_empty()));
-            value["error"].clone()
-        }
+        result
     }
 
     fn inspect(&self, code: i32) -> Value {
@@ -124,6 +123,39 @@ impl Fixture {
         ];
         args.extend_from_slice(extra);
         self.invoke(&args, code)
+    }
+
+    fn install_args<'a>(&'a self, id: &'a str, digest: &'a str) -> [&'a str; 9] {
+        [
+            "zip-install",
+            "--archive",
+            self.source.to_str().unwrap(),
+            "--parent",
+            self.parent.to_str().unwrap(),
+            "--install-id",
+            id,
+            "--confirm-plan",
+            digest,
+        ]
+    }
+}
+
+fn response(output: Output, code: i32) -> Value {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let value: Value = serde_json::from_str(stdout).unwrap();
+    assert_eq!(value["ok"], code == 0);
+    if code == 0 {
+        assert!(value.get("error").is_none());
+        value["result"].clone()
+    } else {
+        assert!(value.get("result").is_none());
+        assert!(value["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+        value["error"].clone()
     }
 }
 
@@ -163,6 +195,35 @@ fn zip_commands_reject_missing_options_and_mutation_flags_before_opening_state()
     }
 }
 
+#[test]
+fn install_requires_exact_confirmation_options_and_no_profile() {
+    let fixture = Fixture::new();
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let digest = "0".repeat(64);
+    let args = fixture.install_args(id, &digest);
+    assert_eq!(fixture.unchanged(&args[..7], false, 1)["kind"], "other");
+    assert_eq!(fixture.unchanged(&args, true, 1)["kind"], "other");
+    let mut extra = args.to_vec();
+    extra.extend(["--scope", "saveRestore"]);
+    assert_eq!(fixture.unchanged(&extra, false, 1)["kind"], "other");
+    for flag in ["--confirm", "--dry-run", "--allow-attention"] {
+        let mut extra = args.to_vec();
+        extra.push(flag);
+        assert_eq!(fixture.unchanged(&extra, false, 1)["kind"], "other");
+    }
+    for (id, digest) in [
+        ("not-an-id", digest.as_str()),
+        ("81ARZ3NDEKTSV4RRFFQ69G5FAV", digest.as_str()),
+        ("01arz3ndektsv4rrffq69g5fav", digest.as_str()),
+        (id, "bad"),
+    ] {
+        assert_eq!(
+            fixture.unchanged(&fixture.install_args(id, digest), false, 1)["kind"],
+            "other"
+        );
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn ordinary_zip_commands_return_unsupported_platform_without_opening_state() {
@@ -171,6 +232,12 @@ fn ordinary_zip_commands_return_unsupported_platform_without_opening_state() {
     assert_eq!(fixture.inspect(2)["kind"], "unsupportedPlatform");
     assert_eq!(
         fixture.plan(&fixture.parent, &[], 2)["kind"],
+        "unsupportedPlatform"
+    );
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let digest = "0".repeat(64);
+    assert_eq!(
+        fixture.unchanged(&fixture.install_args(id, &digest), false, 2)["kind"],
         "unsupportedPlatform"
     );
 }
@@ -237,6 +304,23 @@ fn binary_inspects_and_plans_under_explicit_parent_without_a_profile_or_writes()
     expected["parentPath"] = json!(fixture.parent);
     expected["destination"] = json!(destination);
     expected["assessment"] = json!("freshDestinationAvailable");
+    let id = planned["installId"].as_str().unwrap();
+    assert_eq!(ulid::Ulid::from_string(id).unwrap().to_string(), id);
+    assert_eq!(
+        destination,
+        fixture.parent.join(format!("zip-install-{id}"))
+    );
+    let confirmation = planned["confirmationSha256"].as_str().unwrap();
+    assert_eq!(confirmation.len(), 64);
+    assert!(confirmation.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    expected["installId"] = json!(id);
+    expected["stagePath"] = json!(fixture.parent.join(format!("stage-zip-install-{id}")));
+    expected["attemptPath"] = json!(fixture
+        .parent
+        .join(format!("zip-install-attempt-{id}.claim")));
+    expected["scope"] = json!("ordinaryLocalZipInstallV1");
+    expected["requiresConfirmation"] = json!(true);
+    expected["confirmationSha256"] = json!(confirmation);
     assert_eq!(planned, expected);
 
     // Even an unusable existing profile must not be opened or locked.
@@ -321,4 +405,323 @@ fn binary_rejects_an_oversize_source_as_an_archive_failure_without_writes() {
     });
     assert_eq!(fixture.inspect(2), expected);
     assert_eq!(fixture.plan(&fixture.parent, &[], 2), expected);
+}
+
+#[cfg(windows)]
+fn reviewed_args<'a>(fixture: &'a Fixture, plan: &'a Value) -> [&'a str; 9] {
+    fixture.install_args(
+        plan["installId"].as_str().unwrap(),
+        plan["confirmationSha256"].as_str().unwrap(),
+    )
+}
+
+#[cfg(windows)]
+fn reviewed_path(plan: &Value, key: &str) -> PathBuf {
+    PathBuf::from(plan[key].as_str().unwrap())
+}
+
+#[cfg(windows)]
+fn assert_preserved(before: &BTreeMap<PathBuf, Entry>, root: &Path) {
+    let after = snapshot(root);
+    for (path, entry) in before {
+        assert_eq!(after.get(path), Some(entry), "changed {path:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
+    let fixture = Fixture::new();
+    write_zip(
+        &fixture.source,
+        &[
+            ("wrapper/bin/game.EXE", b"inert bytes"),
+            ("wrapper/readme.txt", b"description"),
+            ("wrapper/empty/", b""),
+        ],
+    );
+    let inspection = fixture.inspect(0);
+    let digest = inspection["archiveSha256"].as_str().unwrap();
+    let review = fixture.plan(&fixture.parent, &["--expected-sha256", digest], 0);
+    let another = fixture.plan(&fixture.parent, &[], 0);
+    assert_ne!(review["installId"], another["installId"]);
+    let args = reviewed_args(&fixture, &review);
+    assert_eq!(fixture.unchanged(&args[..7], false, 1)["kind"], "other");
+
+    let before = snapshot(&fixture.root);
+    let archive = fs::read(&fixture.source).unwrap();
+    let result = response(fixture.command(&args, false).output().unwrap(), 0);
+    let installed = reviewed_path(&review, "destination");
+    let attempt = reviewed_path(&review, "attemptPath");
+    assert_eq!(result["installation"], review["destination"]);
+    assert_eq!(result["sourcePath"], review["sourcePath"]);
+    assert_eq!(result["archiveSha256"], digest);
+    assert_eq!(result["installId"], review["installId"]);
+    assert_eq!(result["scope"], review["scope"]);
+    assert_eq!(result["assessment"], "installedAndReopened");
+    assert_eq!(result["payloadVerified"], true);
+    assert_eq!(result["readOnly"], false);
+    assert_eq!(result["candidates"], json!(["bin/game.EXE"]));
+    assert_eq!(result["selected"], "bin/game.EXE");
+    assert_eq!(fs::read(installed.join("archive.zip")).unwrap(), archive);
+    assert_eq!(
+        fs::read(installed.join("content/bin/game.EXE")).unwrap(),
+        b"inert bytes"
+    );
+    assert_eq!(
+        fs::read(installed.join("content/readme.txt")).unwrap(),
+        b"description"
+    );
+    assert!(installed.join("content/empty").metadata().unwrap().is_dir());
+    assert!(installed.join("archives").metadata().unwrap().is_dir());
+    assert!(installed
+        .join("zip-install-v1.json")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert_eq!(
+        gmm_lib::zip_game_install::reopen(&installed)
+            .unwrap()
+            .selected(),
+        Some("bin/game.EXE")
+    );
+    assert_eq!(
+        fs::read_to_string(&attempt).unwrap(),
+        format!(
+            "ordinaryLocalZipInstallV1\n{}\n",
+            review["confirmationSha256"].as_str().unwrap()
+        )
+    );
+    assert!(!reviewed_path(&review, "stagePath").try_exists().unwrap());
+    assert!(!reviewed_path(&another, "destination").try_exists().unwrap());
+    assert!(!fixture.profile.try_exists().unwrap());
+    assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 3);
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
+
+    // The attempt remains a veto even if no installation/stage name is left.
+    let moved = fixture.parent.join("moved installation");
+    fs::rename(&installed, &moved).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
+    assert!(!installed.try_exists().unwrap());
+    assert_eq!(fs::read(moved.join("archive.zip")).unwrap(), archive);
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_rejects_wrong_confirmation_stale_bytes_and_replaced_identities() {
+    let fixture = Fixture::new();
+    write_zip(&fixture.source, &[("app.exe", b"generated")]);
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let args = reviewed_args(&fixture, &review);
+    let wrong_digest = "0".repeat(64);
+    let another_id = ulid::Ulid::new().to_string();
+    let mut altered = args;
+    altered[8] = &wrong_digest;
+    assert_eq!(
+        fixture.unchanged(&altered, false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    altered = args;
+    altered[6] = &another_id;
+    assert_eq!(
+        fixture.unchanged(&altered, false, 2)["kind"],
+        "zipPlanChanged"
+    );
+
+    let original = fs::read(&fixture.source).unwrap();
+    write_zip(&fixture.source, &[("app.exe", b"different")]);
+    assert_eq!(fixture.unchanged(&args, false, 2)["kind"], "zipPlanChanged");
+    fs::write(&fixture.source, &original).unwrap();
+
+    let earlier = fixture.root.join("earlier source.zip");
+    fs::rename(&fixture.source, &earlier).unwrap();
+    fs::write(&fixture.source, &original).unwrap();
+    assert_eq!(fixture.unchanged(&args, false, 2)["kind"], "zipPlanChanged");
+    let replacement = fixture.root.join("replacement source.zip");
+    fs::rename(&fixture.source, &replacement).unwrap();
+    fs::rename(&earlier, &fixture.source).unwrap();
+
+    let other_parent = fixture.root.join("other parent");
+    fs::create_dir(&other_parent).unwrap();
+    altered = args;
+    altered[4] = other_parent.to_str().unwrap();
+    assert_eq!(
+        fixture.unchanged(&altered, false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    let earlier_parent = fixture.root.join("earlier parent");
+    fs::rename(&fixture.parent, &earlier_parent).unwrap();
+    fs::create_dir(&fixture.parent).unwrap();
+    assert_eq!(fixture.unchanged(&args, false, 2)["kind"], "zipPlanChanged");
+    assert!(fixture.parent.read_dir().unwrap().next().is_none());
+    assert_eq!(
+        fs::read(earlier_parent.join("unrelated.txt")).unwrap(),
+        b"keep this"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_never_replaces_reviewed_final_stage_or_attempt_names() {
+    let fixture = Fixture::new();
+    write_zip(&fixture.source, &[("note.txt", b"generated")]);
+    for occupied in ["destination", "stagePath", "attemptPath"] {
+        let review = fixture.plan(&fixture.parent, &[], 0);
+        let collision = reviewed_path(&review, occupied);
+        fs::write(&collision, b"preserve this object").unwrap();
+        assert_eq!(
+            fixture.unchanged(&reviewed_args(&fixture, &review), false, 2)["kind"],
+            "zipDestinationOccupied"
+        );
+        assert_eq!(fs::read(&collision).unwrap(), b"preserve this object");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_reports_failed_payload_and_preserves_the_attempt_on_retry() {
+    let fixture = Fixture::new();
+    let payload = b"generated inert payload for CRC";
+    write_zip(&fixture.source, &[("note.txt", payload)]);
+    let mut bytes = fs::read(&fixture.source).unwrap();
+    let at = bytes
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .unwrap();
+    bytes[at] ^= 1;
+    fs::write(&fixture.source, &bytes).unwrap();
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let args = reviewed_args(&fixture, &review);
+    let before = snapshot(&fixture.root);
+    assert_eq!(
+        response(fixture.command(&args, false).output().unwrap(), 2)["kind"],
+        "zipInstallUncertain"
+    );
+    assert!(reviewed_path(&review, "attemptPath")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert!(reviewed_path(&review, "stagePath")
+        .metadata()
+        .unwrap()
+        .is_dir());
+    assert!(!reviewed_path(&review, "destination").try_exists().unwrap());
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_binary_confirmations_can_publish_only_once() {
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    write_zip(&fixture.source, &[("data.txt", b"generated")]);
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let args = reviewed_args(&fixture, &review);
+    let before = snapshot(&fixture.root);
+    let spawn = || {
+        fixture
+            .command(&args, false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn();
+    let second = spawn();
+    let outputs = [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ];
+    let mut successes = 0;
+    for output in outputs {
+        if output.status.success() {
+            let result = response(output, 0);
+            assert_eq!(result["installation"], review["destination"]);
+            assert_eq!(result["selected"], Value::Null);
+            successes += 1;
+        } else {
+            let error = response(output, 2);
+            assert!(
+                matches!(
+                    error["kind"].as_str().unwrap(),
+                    "zipDestinationOccupied" | "zipInstallUncertain"
+                ),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(successes, 1);
+    assert!(reviewed_path(&review, "destination")
+        .metadata()
+        .unwrap()
+        .is_dir());
+    assert!(reviewed_path(&review, "attemptPath")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert!(!reviewed_path(&review, "stagePath").try_exists().unwrap());
+    assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 3);
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn abandoning_binary_after_attempt_creation_cannot_publish_again() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let payload = vec![42; 4 * 1024 * 1024];
+    write_zip(&fixture.source, &[("data.bin", &payload)]);
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    let args = reviewed_args(&fixture, &review);
+    let attempt = reviewed_path(&review, "attemptPath");
+    let before = snapshot(&fixture.root);
+    let mut child = fixture
+        .command(&args, false)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if attempt.try_exists().unwrap() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("generated attempt did not begin");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The caller loses the result whether termination wins the race or the
+    // tiny operation has already finished. Both states must refuse replay.
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    child.wait().unwrap();
+    assert!(attempt.metadata().unwrap().is_file());
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
+    assert!(fs::read_dir(&fixture.parent).unwrap().count() <= 3);
 }
