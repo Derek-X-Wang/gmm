@@ -2,6 +2,7 @@
 
 `gmm-cli` lets a local agent inspect GMM, apply Mods discovered elsewhere,
 and inspect, install, reopen or select an EXE for an ordinary local game ZIP.
+It can also inspect a single explicitly selected GMM backup archive.
 
 GMM performs no Mod search by design. Discovery on a Source is the caller's
 job; GMM applies the discovered Mod by URL or submission ID.
@@ -39,7 +40,8 @@ as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
-it; `zip-install`, `zip-show`, `zip-select-plan` and `zip-select` refuse it.
+it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select` and
+`zip-archive-show` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -59,6 +61,7 @@ before using the CLI against the same data directory.
 | `import` | `--game CODE --source URL_OR_ID` | Imported GameBanana Mod |
 | `import-zip` | `--game CODE --archive PATH --name NAME` | Imported local Mod |
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
+| `zip-archive-show` | `--archive PATH` | Independently verified GMM archive payload and reinstall requirements |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
@@ -76,6 +79,60 @@ options are usage errors. Mod operations infer the Game from the persisted Mod.
 Game paths and Model Importers are configured in the window; installing an
 Importer, browsing Sources, recovery actions, and other window operations are
 outside this command surface.
+
+## Inspect a GMM backup archive (Windows)
+
+```powershell
+gmm-cli zip-archive-show --archive "C:\Test\backup.zip"
+```
+
+Supply the exact full local NTFS path of one existing GMM archive ZIP. The
+command freshly reads the held file, validates the bounded ZIP structure,
+exact version-1 GMM manifest, every declared directory/file, byte count and
+file digest, and rechecks the same held source before returning. Relative
+layout is the archive's literal `game` and `save` paths. The ordinary ZIP
+normalizer is a separate command. An original ordinary game ZIP, a receipt,
+a claim, an incomplete-name file or malformed/unsupported GMM archive is
+refused. The input file limit is 64 MiB; existing archive entry, expanded
+payload, path and manifest budgets also apply.
+
+The result contains `sourcePath`, `archiveSha256`, `manifestVersion`, `mode`
+(`game_and_save` or `save_only`), `gameRoot`, `saveRoot`, `directories`,
+`files`, `saveOrigin`, `saveOriginEvidence`, `saveRelativePath`,
+`requiresSeparateGameZip` and
+`reinstallRequirements`. The layout is a bounded inventory of archive-relative
+paths. No save bytes, original absolute save path or game identity are exposed.
+
+| Archive declaration | `saveOrigin` | Reinstall requirement |
+| --- | --- | --- |
+| Full game, null save root | `noneDeclared` | New installation folder; consider any other saves separately. |
+| Full game with save under `game/` | `inGame` | New installation folder; `saveRelativePath` identifies the included path relative to `game`. |
+| Full game with separate `save` root | `external` | New installation folder and a separate safe save destination; this restoration shape is unsupported by the current full-archive reinstall experiment. |
+| Save-only archive | `unknown` | Separate original game ZIP, new installation folder, explicit save destination or skip, and separate layout/collision/compatibility review. |
+
+`saveOriginEvidence` is `manifestDeclaration` for full archives and `unknown`
+for save-only archives. It describes the archive schema alone.
+
+All successes report `assessment: "archivePayloadVerified"`, `readOnly: true`,
+`payloadVerified: true`, `provenance: "artifactOnly"` and
+`completionEvidence: "notAssessed"`. The manifest declares the payload and
+layout; its digest proves consistency of the inspected bytes. Local pending,
+completion and session records are outside this one-file inspection. Even a
+readable ZIP next to a pending record can be internally consistent while its
+operation remains unproven. `currentSaveState` and `compatibility` are
+`unknown`, `sessionState` is `notAssessed`, `removalAuthority` is false, and
+`destinationAssessment` is `notChecked`. There is no restore, overwrite,
+installation, launch, removal or confirmation token. Review any future
+reinstall against fresh explicit evidence and a new destination.
+
+This query accepts only `--archive`. It opens no profile, lock, settings,
+receipt, history or destination and creates no files. It rejects `--data-dir`,
+mutation flags and extra options before opening state. Standard JSON and exit
+statuses apply. Operation errors include `unsupportedPlatform`,
+`zipSourceUnavailable` (missing, inaccessible, unsafe or writer-held file),
+`zipArchiveRejected` (including invalid/unsupported format, incomplete names,
+and size limits), and `zipSourceChanged` (held source recheck failed). A failure
+returns no result; preserve the archive and any incomplete evidence.
 
 ## Ordinary local ZIP installation (Windows)
 

@@ -13,6 +13,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
         kind: SurfaceFailureKind::UnsupportedPlatform,
         message: if args.command == "zip-install" {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
+        } else if args.command == "zip-archive-show" {
+            "GMM archive inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
@@ -30,6 +32,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     use serde_json::json;
     use std::path::Path;
 
+    if args.command == "zip-archive-show" {
+        return archive_show(Path::new(args.value("--archive")));
+    }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
     }
@@ -59,6 +64,45 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     } else {
         preview(args, source)
     }
+}
+
+#[cfg(windows)]
+fn archive_show(path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::inspect_archive;
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(source_unavailable());
+    }
+    let inspection = inspect_archive(path).map_err(|error| match error.kind {
+        ZipSourceUnavailable => source_unavailable(),
+        ZipSourceChanged => error.map_message(|_| {
+            "The GMM archive could not be rechecked. Inspect the exact selected archive again."
+                .into()
+        }),
+        ZipArchiveTooLarge => CommandError {
+            kind: ZipArchiveRejected,
+            message: "The GMM archive exceeds the 64 MiB file size limit. Preserve it and choose a smaller supported archive (at most 67,108,864 bytes).".into(),
+        },
+        _ => CommandError {
+            kind: ZipArchiveRejected,
+            message: "Choose a supported, complete-format GMM archive ZIP with matching manifest and payload. Preserve incomplete or uncertain evidence.".into(),
+        },
+    })?;
+    let mut result = serde_json::to_value(inspection)
+        .map_err(|_| CommandError::other("could not describe the inspected GMM archive"))?;
+    result["assessment"] = json!("archivePayloadVerified");
+    result["readOnly"] = json!(true);
+    result["payloadVerified"] = json!(true);
+    result["provenance"] = json!("artifactOnly");
+    result["completionEvidence"] = json!("notAssessed");
+    result["currentSaveState"] = json!("unknown");
+    result["compatibility"] = json!("unknown");
+    result["sessionState"] = json!("notAssessed");
+    result["removalAuthority"] = json!(false);
+    result["destinationAssessment"] = json!("notChecked");
+    Ok(result)
 }
 
 #[cfg(windows)]

@@ -7,15 +7,40 @@ use std::io::{Cursor, Read};
 
 use zip::ZipArchive;
 
-use crate::archive;
-use crate::uninstall_archive::{Entry, Manifest, Mode};
-use crate::windows_files::{sha256_hex, READ_LIMIT};
+use serde::{Deserialize, Serialize};
+
+use super::archive;
+use super::windows_files::{sha256_hex, READ_LIMIT};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MANIFEST: &str = "manifest.json";
 // The writer's plain-ASCII paths cannot contain JSON escapes. Bound the
 // remaining per-entry schema overhead (including the digest) before parsing.
 const MANIFEST_LIMIT: u64 = (archive::MAX_PATH_BYTES + 160 * archive::MAX_ENTRIES + 1024) as u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    GameAndSave,
+    SaveOnly,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub mode: Mode,
+    pub game_root: Option<String>,
+    pub save_root: Option<String>,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    // Both absent for a directory, including an empty directory.
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Payload {
@@ -25,12 +50,13 @@ pub enum Payload {
 
 #[derive(Debug)]
 pub struct VerifiedArchive {
-    manifest: Manifest,
-    digest: String,
+    pub(super) manifest: Manifest,
+    pub(super) digest: String,
     payload: BTreeMap<String, Payload>,
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // Explicit local-history inputs belong to the separate reinstall experiment.
 pub enum LocalSaveOrigin<'a> {
     InsideGame(&'a str),
     External,
@@ -46,6 +72,7 @@ pub struct LocalHistory<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Only the reinstall experiment supplies destination observations.
 pub enum ExternalDestination {
     Unchosen,
     ProvenAbsent,
@@ -243,6 +270,7 @@ pub fn read(bytes: &[u8]) -> Result<VerifiedArchive> {
 /// A remembered archive must still be present and match its caller-held pin.
 /// A failure here must be surfaced as a new explicit selection, never a
 /// fallback to an original game ZIP or an implicit fresh install.
+#[allow(dead_code)] // A saved selection is checked by the separate reinstall experiment.
 pub fn read_saved(
     expected_sha256: Option<&str>,
     bytes: Option<&[u8]>,
