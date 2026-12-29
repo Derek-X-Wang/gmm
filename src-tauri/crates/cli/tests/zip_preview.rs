@@ -962,3 +962,437 @@ fn show_rejects_missing_malformed_stale_and_unreadable_receipt_evidence() {
         "zipInstallationPathRejected"
     );
 }
+
+#[test]
+fn initial_selection_requires_exact_path_candidate_and_confirmation() {
+    let fixture = Fixture::new();
+    let digest = "0".repeat(64);
+    let plan = [
+        "zip-select-plan",
+        "--installation",
+        "child",
+        "--candidate",
+        "a.exe",
+    ];
+    let select = [
+        "zip-select",
+        "--installation",
+        "child",
+        "--candidate",
+        "a.exe",
+        "--confirm-plan",
+        &digest,
+    ];
+    for args in [&plan[..3], &select[..5], &select[..3]] {
+        assert_eq!(fixture.unchanged(args, false, 1)["kind"], "other");
+    }
+    for args in [&plan[..], &select[..]] {
+        assert_eq!(fixture.invoke(args, 1)["kind"], "other");
+        for flag in ["--confirm", "--dry-run", "--allow-attention"] {
+            let mut extra = args.to_vec();
+            extra.push(flag);
+            assert_eq!(fixture.unchanged(&extra, false, 1)["kind"], "other");
+        }
+        for option in [
+            ["--review", "{}"],
+            ["--candidate", "b.exe"],
+            ["--installation", "other"],
+        ] {
+            let mut extra = args.to_vec();
+            extra.extend(option);
+            assert_eq!(fixture.unchanged(&extra, false, 1)["kind"], "other");
+        }
+    }
+    let mut invalid = select;
+    invalid[6] = "bad";
+    assert_eq!(fixture.unchanged(&invalid, false, 1)["kind"], "other");
+    #[cfg(not(windows))]
+    for args in [&plan[..], &select[..]] {
+        assert_eq!(
+            fixture.unchanged(args, false, 2)["kind"],
+            "unsupportedPlatform"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn install_fixture(fixture: &Fixture, entries: &[(&str, &[u8])]) -> PathBuf {
+    write_zip(&fixture.source, entries);
+    let review = fixture.plan(&fixture.parent, &[], 0);
+    response(
+        fixture
+            .command(&reviewed_args(fixture, &review), false)
+            .output()
+            .unwrap(),
+        0,
+    );
+    reviewed_path(&review, "destination")
+}
+
+#[cfg(windows)]
+fn selection_plan(fixture: &Fixture, child: &Path, candidate: &str, code: i32) -> Value {
+    fixture.unchanged(
+        &[
+            "zip-select-plan",
+            "--installation",
+            child.to_str().unwrap(),
+            "--candidate",
+            candidate,
+        ],
+        false,
+        code,
+    )
+}
+
+#[cfg(windows)]
+fn selection_args<'a>(child: &'a Path, candidate: &'a str, review: &'a Value) -> [&'a str; 7] {
+    [
+        "zip-select",
+        "--installation",
+        child.to_str().unwrap(),
+        "--candidate",
+        candidate,
+        "--confirm-plan",
+        review["confirmationSha256"].as_str().unwrap(),
+    ]
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_selects_only_the_reviewed_initial_candidate_and_refuses_repeat() {
+    let fixture = Fixture::new();
+    let child = install_fixture(
+        &fixture,
+        &[
+            ("bin/A.EXE", b"inert a"),
+            ("bin/b.exe", b"inert b"),
+            ("data.txt", b"data"),
+        ],
+    );
+    assert_eq!(fixture.show(&child, 0)["selected"], Value::Null);
+    for candidate in [
+        "bin/a.exe",
+        "bin\\A.EXE",
+        "data.txt",
+        "missing.exe",
+        "../bin/A.EXE",
+    ] {
+        assert_eq!(
+            selection_plan(&fixture, &child, candidate, 2)["kind"],
+            "zipReceiptStale"
+        );
+    }
+    // The explicit receipt remains usable without the original archive or any
+    // profile, even with unrelated files changed and unrecorded EXEs added.
+    fs::rename(&fixture.source, fixture.root.join("retained source.zip")).unwrap();
+    fs::create_dir_all(fixture.profile.join("instance.lock")).unwrap();
+    fs::write(fixture.profile.join("gmm.db"), b"invalid profile").unwrap();
+    fs::write(child.join("content/data.txt"), b"changed data").unwrap();
+    fs::write(child.join("content/other.exe"), b"added inert file").unwrap();
+    let review = selection_plan(&fixture, &child, "bin/A.EXE", 0);
+    assert_eq!(review["installation"], json!(child));
+    assert_eq!(review["candidates"], json!(["bin/A.EXE", "bin/b.exe"]));
+    assert_eq!(review["candidate"], "bin/A.EXE");
+    assert_eq!(review["selected"], Value::Null);
+    assert_eq!(review["selectionState"], "unset");
+    assert_eq!(review["assessment"], "initialSelectionAvailable");
+    assert_eq!(review["scope"], "ordinaryLocalZipInitialSelectionV1");
+    assert_eq!(review["requiresConfirmation"], true);
+    assert_eq!(review["readOnly"], true);
+    assert_eq!(review["payloadVerified"], false);
+    let args = selection_args(&child, "bin/A.EXE", &review);
+    let wrong = "0".repeat(64);
+    let mut altered = args;
+    altered[6] = &wrong;
+    assert_eq!(
+        fixture.unchanged(&altered, false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    assert_eq!(
+        fixture.unchanged(&selection_args(&child, "bin/b.exe", &review), false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    let other = selection_plan(&fixture, &child, "bin/b.exe", 0);
+    let mut before = snapshot(&fixture.root);
+    let result = response(fixture.command(&args, false).output().unwrap(), 0);
+    assert_eq!(result["installation"], json!(child));
+    assert_eq!(result["selected"], "bin/A.EXE");
+    assert_eq!(result["assessment"], "selectionVerified");
+    assert_eq!(result["selectionState"], "recorded");
+    assert_eq!(result["readOnly"], false);
+    assert_eq!(result["payloadVerified"], false);
+    let selection = child.join("zip-selection-v1.json");
+    let observed = fixture.show(&child, 0);
+    assert_eq!(observed["selected"], result["selected"]);
+    assert_eq!(observed["archiveSha256"], review["archiveSha256"]);
+    assert_eq!(observed["candidates"], review["candidates"]);
+    let mut after = snapshot(&fixture.root);
+    let selection_path = selection.strip_prefix(&fixture.root).unwrap();
+    assert!(after.remove(selection_path).is_some());
+    assert_eq!(before, after);
+    before = snapshot(&fixture.root);
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipSelectionOccupied"
+    );
+    assert_eq!(
+        fixture.unchanged(&selection_args(&child, "bin/b.exe", &other), false, 2)["kind"],
+        "zipSelectionOccupied"
+    );
+    assert_eq!(
+        selection_plan(&fixture, &child, "bin/A.EXE", 2)["kind"],
+        "zipSelectionOccupied"
+    );
+    assert_eq!(before, snapshot(&fixture.root));
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_selection_requires_unmodified_receipt_and_candidate_identity() {
+    let fixture = Fixture::new();
+    // Keep a top-level file so ZIP normalization retains the bin directory.
+    let entries: &[(&str, &[u8])] = &[
+        ("bin/a.exe", b"inert a"),
+        ("bin/b.exe", b"inert b"),
+        ("data.txt", b"inert data"),
+    ];
+    let child = install_fixture(&fixture, entries);
+    let other = install_fixture(&fixture, entries);
+    assert_eq!(
+        fixture.show(&child, 0)["candidates"],
+        json!(["bin/a.exe", "bin/b.exe"])
+    );
+    let review = selection_plan(&fixture, &child, "bin/a.exe", 0);
+    let args = selection_args(&child, "bin/a.exe", &review);
+    assert_eq!(
+        fixture.unchanged(&selection_args(&other, "bin/a.exe", &review), false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    let receipt = child.join("zip-install-v1.json");
+    let original = fs::read(&receipt).unwrap();
+    let mut record: Value = serde_json::from_slice(&original).unwrap();
+    record["source_path"] = json!("changed recorded source");
+    fs::write(&receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(fixture.show(&child, 0)["selected"], Value::Null);
+    assert_eq!(fixture.unchanged(&args, false, 2)["kind"], "zipPlanChanged");
+    fs::write(&receipt, &original).unwrap();
+    let candidate = child.join("content/bin/a.exe");
+    fs::write(&candidate, b"changed EXE").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptStale"
+    );
+    fs::write(&candidate, b"inert a").unwrap();
+    // Same bytes at a new native identity are not the reviewed EXE.
+    fs::rename(&candidate, child.join("retained candidate.exe")).unwrap();
+    fs::write(&candidate, b"inert a").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptStale"
+    );
+    assert!(!child.join("zip-selection-v1.json").try_exists().unwrap());
+    // Independently reviewed second candidate remains selectable only after a
+    // fresh exact plan, and even byte-identical receipt replacement is refused.
+    let second = selection_plan(&fixture, &child, "bin/b.exe", 0);
+    let second_args = selection_args(&child, "bin/b.exe", &second);
+    let retained = child.join("retained receipt.json");
+    fs::rename(&receipt, &retained).unwrap();
+    // Use another genuine private receipt file as the replacement, so the
+    // owner/DACL policy is satisfied and native file identity is the mismatch.
+    let replacement = other.join("zip-install-v1.json");
+    fs::write(&replacement, &original).unwrap();
+    fs::rename(&replacement, &receipt).unwrap();
+    assert_eq!(fixture.show(&child, 0)["selected"], Value::Null);
+    assert_eq!(
+        fixture.unchanged(&second_args, false, 2)["kind"],
+        "zipPlanChanged"
+    );
+    assert_ne!(
+        selection_plan(&fixture, &child, "bin/b.exe", 0)["confirmationSha256"],
+        second["confirmationSha256"]
+    );
+    assert!(!child.join("zip-selection-v1.json").try_exists().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn binary_selection_refuses_preselection_empty_and_uncertain_evidence() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let fixture = Fixture::new();
+    let sole = install_fixture(&fixture, &[("only.exe", b"inert")]);
+    assert_eq!(
+        selection_plan(&fixture, &sole, "only.exe", 2)["kind"],
+        "zipSelectionOccupied"
+    );
+    let empty = install_fixture(&fixture, &[("data.txt", b"inert")]);
+    assert_eq!(
+        selection_plan(&fixture, &empty, "data.txt", 2)["kind"],
+        "zipReceiptStale"
+    );
+    let child = install_fixture(&fixture, &[("a.exe", b"inert a"), ("b.exe", b"inert b")]);
+    let review = selection_plan(&fixture, &child, "a.exe", 0);
+    let args = selection_args(&child, "a.exe", &review);
+    let receipt = child.join("zip-install-v1.json");
+    let original = fs::read(&receipt).unwrap();
+    fs::rename(&receipt, child.join("retained receipt.json")).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptMissing"
+    );
+    fs::rename(child.join("retained receipt.json"), &receipt).unwrap();
+    fs::write(&receipt, b"bad receipt").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptMalformed"
+    );
+    fs::write(&receipt, original).unwrap();
+    let before = snapshot(&fixture.root);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&receipt)
+        .unwrap();
+    let error = response(fixture.command(&args, false).output().unwrap(), 2);
+    drop(held);
+    assert_eq!(error["kind"], "zipReceiptUnreadable");
+    assert_eq!(before, snapshot(&fixture.root));
+    // A second CLI installation gives a real, private selection record. Move
+    // it over the originally absent selection name without changing its bytes.
+    let other = install_fixture(&fixture, &[("a.exe", b"inert a"), ("b.exe", b"inert b")]);
+    let other_review = selection_plan(&fixture, &other, "a.exe", 0);
+    response(
+        fixture
+            .command(&selection_args(&other, "a.exe", &other_review), false)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let selection = child.join("zip-selection-v1.json");
+    fs::rename(other.join("zip-selection-v1.json"), &selection).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptStale"
+    );
+    // Model an interrupted create using the real selection's private file.
+    fs::write(&selection, b"{\"installation\":").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptMalformed"
+    );
+    assert_eq!(
+        selection_plan(&fixture, &child, "a.exe", 2)["kind"],
+        "zipReceiptMalformed"
+    );
+    let before = snapshot(&fixture.root);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&selection)
+        .unwrap();
+    let error = response(fixture.command(&args, false).output().unwrap(), 2);
+    drop(held);
+    assert_eq!(error["kind"], "zipReceiptUnreadable");
+    assert_eq!(before, snapshot(&fixture.root));
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_binary_initial_choices_never_overwrite_or_switch_targets() {
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    let child = install_fixture(&fixture, &[("a.exe", b"inert a"), ("b.exe", b"inert b")]);
+    let first = selection_plan(&fixture, &child, "a.exe", 0);
+    let second = selection_plan(&fixture, &child, "b.exe", 0);
+    let args = [
+        selection_args(&child, "a.exe", &first),
+        selection_args(&child, "b.exe", &second),
+    ];
+    let before = snapshot(&fixture.root);
+    let spawn = |args: &[&str]| {
+        fixture
+            .command(args, false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let one = spawn(&args[0]);
+    let two = spawn(&args[1]);
+    let mut selected = None;
+    for (output, candidate) in [
+        (one.wait_with_output().unwrap(), "a.exe"),
+        (two.wait_with_output().unwrap(), "b.exe"),
+    ] {
+        if output.status.success() {
+            assert_eq!(response(output, 0)["selected"], candidate);
+            assert!(selected.replace(candidate).is_none());
+        } else {
+            let error = response(output, 2);
+            assert!(
+                matches!(
+                    error["kind"].as_str().unwrap(),
+                    "zipSelectionOccupied" | "zipSelectionUncertain" | "zipReceiptUnreadable"
+                ),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(fixture.show(&child, 0)["selected"], selected.unwrap());
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
+    for arg in args {
+        assert_eq!(
+            fixture.unchanged(&arg, false, 2)["kind"],
+            "zipSelectionOccupied"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn losing_binary_selection_result_after_create_never_replays_a_write() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let installed = install_fixture(&fixture, &[("a.exe", b"inert a"), ("b.exe", b"inert b")]);
+    let review = selection_plan(&fixture, &installed, "a.exe", 0);
+    let args = selection_args(&installed, "a.exe", &review);
+    let selection = installed.join("zip-selection-v1.json");
+    let before = snapshot(&fixture.root);
+    let mut child = fixture
+        .command(&args, false)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if selection.try_exists().unwrap() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("generated selection did not begin");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    child.wait().unwrap();
+    assert!(selection.metadata().unwrap().is_file());
+    assert_preserved(&before, &fixture.root);
+    let error = fixture.unchanged(&args, false, 2);
+    match error["kind"].as_str().unwrap() {
+        "zipSelectionOccupied" => assert_eq!(fixture.show(&installed, 0)["selected"], "a.exe"),
+        "zipReceiptMalformed" | "zipReceiptUnreadable" => {
+            assert_eq!(fixture.show(&installed, 2)["kind"], error["kind"])
+        }
+        _ => panic!("unexpected retained selection evidence: {error}"),
+    }
+    assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
+}

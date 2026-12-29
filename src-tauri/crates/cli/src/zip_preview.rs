@@ -15,6 +15,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
+        } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
+            "Ordinary ZIP initial selection requires Windows and local NTFS paths."
         } else {
             "Ordinary ZIP inspection and installation planning require Windows and local NTFS paths."
         }
@@ -30,6 +32,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
 
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
+    }
+    if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
+        return selection(args, Path::new(args.value("--installation")));
     }
     let source = Path::new(args.value("--archive"));
     if !full_dos_path(source) {
@@ -85,6 +90,59 @@ fn installed(path: &std::path::Path) -> CommandResult<Value> {
     result["readOnly"] = json!(true);
     result["payloadVerified"] = json!(false);
     Ok(result)
+}
+
+#[cfg(windows)]
+fn selection(args: &Args, path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::{plan_selection, select_confirmed};
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let program = args.value("--candidate");
+    let mut result = if args.command == "zip-select-plan" {
+        let review = plan_selection(path, program).map_err(selection_error)?;
+        let mut result =
+            serde_json::to_value(review).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+        result["assessment"] = json!("initialSelectionAvailable");
+        result["selectionState"] = json!("unset");
+        result["readOnly"] = json!(true);
+        result
+    } else {
+        let view = select_confirmed(path, program, args.value("--confirm-plan"))
+            .map_err(selection_error)?;
+        let mut result = serde_json::to_value(view)
+            .map_err(|_| selection_error(CommandError::other("selection serialization failed")))?;
+        result["assessment"] = json!("selectionVerified");
+        result["selectionState"] = json!("recorded");
+        result["readOnly"] = json!(false);
+        result
+    };
+    result["payloadVerified"] = json!(false);
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn selection_error(error: CommandError) -> CommandError {
+    use SurfaceFailureKind::*;
+    match error.kind {
+        ZipPlanChanged => error.map_message(|_| {
+            "The confirmation no longer matches the exact installation, receipt, candidate and unset selection. Review the current installation again.".into()
+        }),
+        ZipReceiptStale => error.map_message(|_| {
+            "The candidate is not an exact recorded EXE, or the receipt, content or selected EXE no longer matches the recorded identity or bytes. Preserve the installation.".into()
+        }),
+        ZipSelectionOccupied => error.map_message(|_| {
+            "This installation already has a verified selection. Use zip-show to inspect it; the first-choice command refuses another write.".into()
+        }),
+        ZipSelectionUncertain | Other => CommandError {
+            kind: ZipSelectionUncertain,
+            message: "The selection attempt did not return a verified result. Preserve the installation and use zip-show to inspect the current selection before any new review.".into(),
+        },
+        _ => receipt_error(error.kind),
+    }
 }
 
 #[cfg(windows)]

@@ -1,7 +1,7 @@
 # GMM CLI
 
 `gmm-cli` lets a local agent inspect GMM, apply Mods discovered elsewhere,
-and inspect, install or reopen an ordinary local game ZIP.
+and inspect, install, reopen or select an EXE for an ordinary local game ZIP.
 
 GMM performs no Mod search by design. Discovery on a Source is the caller's
 job; GMM applies the discovered Mod by URL or submission ID.
@@ -39,7 +39,7 @@ as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
-it; `zip-install` and `zip-show` refuse it.
+it; `zip-install`, `zip-show`, `zip-select-plan` and `zip-select` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -62,6 +62,8 @@ before using the CLI against the same data directory.
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
+| `zip-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one exact initial EXE choice |
+| `zip-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Confirmed initial choice and verified selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
 | `enable` | `--mod-id ID` | Updated Mod |
 | `disable` | `--mod-id ID` | Updated Mod |
@@ -83,7 +85,8 @@ inspection and planning commands are intrinsically read-only. They work
 independently of the profile and create no files, directories, lock, settings,
 installation or receipt. None of the ordinary ZIP commands accepts
 `--dry-run`, `--confirm` or `--allow-attention`. The previews continue to
-ignore a supplied `--data-dir`; `zip-install` and `zip-show` refuse that option.
+ignore a supplied `--data-dir`; `zip-install`, `zip-show`, `zip-select-plan`
+and `zip-select` refuse that option.
 
 ```powershell
 gmm-cli zip-inspect --archive "C:\Test\game.zip"
@@ -208,6 +211,54 @@ The error envelope and exit statuses are unchanged. In addition to
 A failure returns no selection or success result. Do not use an unreadable,
 stale or missing result as proof of an unset selection or as consent to
 retry installation, remove files or choose a different child.
+
+### Select an initial EXE explicitly
+
+For an ordinary installation with multiple recorded EXEs and an unset
+selection, review the exact choice before confirming it:
+
+```powershell
+gmm-cli zip-select-plan --installation "C:\Test\Games\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "bin/game.exe"
+gmm-cli zip-select --installation "C:\Test\Games\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "bin/game.exe" --confirm-plan REVIEWED_SHA256
+```
+
+Use the exact full installation child and the exact case-sensitive recorded
+candidate path relative to `content`, including forward slashes. The plan
+reopens the ordinary receipt, verifies the requested candidate and its
+directory identities and bytes, and requires a currently unset selection.
+It writes nothing. Its result includes the installation view, `candidate`,
+`scope: "ordinaryLocalZipInitialSelectionV1"`, `confirmationSha256`,
+`requiresConfirmation: true`, `selectionState: "unset"`,
+`assessment: "initialSelectionAvailable"`, and `readOnly: true`.
+
+After reviewing this result, pass its 64-hex-digit `confirmationSha256`
+with the same explicit installation and candidate. GMM reconstructs the
+review from current filesystem evidence, including the native receipt
+identity and bytes. The digest binds approval to the exact state. The
+shared receipt-bound selection writer independently verifies the receipt,
+candidate and current selection, creates the selection record exclusively,
+and reads it back. The success response includes the verified installation
+view with `selected` equal to the exact candidate, `selectionState: "recorded"`,
+`assessment: "selectionVerified"`, and `readOnly: false`. Both commands
+return `payloadVerified: false`. They never execute the EXE.
+
+An existing sole preselection or recorded choice refuses a new review or
+confirmation, including an exact repeat after a completed choice. Another
+concurrent request for the same candidate may return verified equivalence.
+A different choice cannot replace the first. A lost response may leave a
+valid selection or incomplete evidence. Preserve the record and use
+`zip-show` to check the exact child. If creation never began, the same exact
+review may still match; if a record exists, it must be verified or refused.
+This guarantee relies on retained filesystem evidence and does not recover
+history removed outside GMM. There is no clearing or switching command.
+
+In addition to the receipt failures above, selection commands can return:
+
+| Kind | Caller action |
+| --- | --- |
+| `zipPlanChanged` | Review the exact current receipt and candidate again. |
+| `zipSelectionOccupied` | Inspect the already verified choice with `zip-show`. |
+| `zipSelectionUncertain` | Preserve all evidence and inspect with `zip-show` before reviewing again. |
 
 ## Profile operations
 
