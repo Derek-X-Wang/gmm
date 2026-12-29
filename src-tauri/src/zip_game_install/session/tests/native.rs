@@ -523,17 +523,32 @@ fn prove_tree(image: &[u8], clean: bool) {
         );
         tree.wait_active(0);
     }
-    let terminal = sessions.with_owner(&reservation, Owner::observe_completion);
+    let completion = sessions.with_owner(&reservation, Owner::observe_completion);
     if clean {
-        assert_eq!(terminal.unwrap(), Drain::Drained);
+        assert_eq!(completion.unwrap(), Drain::Drained);
         assert_eq!(phase(&sessions, &reservation), Phase::Completed);
         assert_eq!(
             tree.lock().unwrap().observations,
             [BOTH_ACTIVE, HELPER_ACTIVE, DRAINED, DRAINED]
         );
         evidence("managed-play-native exact owner completed after two fresh drain observations");
+        sessions
+            .with_owner(&reservation, Owner::publish_terminal)
+            .unwrap();
+        assert_eq!(
+            tree.lock().unwrap().observations,
+            [
+                BOTH_ACTIVE,
+                HELPER_ACTIVE,
+                DRAINED,
+                DRAINED,
+                DRAINED,
+                DRAINED
+            ]
+        );
+        evidence("managed-play-native clean terminal published with two additional held drain observations");
     } else {
-        assert_eq!(terminal.unwrap_err().message, "fixture exited abnormally");
+        assert_eq!(completion.unwrap_err().message, "fixture exited abnormally");
         assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
         assert_eq!(
             tree.lock().unwrap().observations,
@@ -542,6 +557,9 @@ fn prove_tree(image: &[u8], clean: bool) {
         evidence(
             "managed-play-native exact owner refused signalled abnormal helper despite active=0",
         );
+        assert!(sessions
+            .with_owner(&reservation, Owner::publish_terminal)
+            .is_err());
     }
     assert!(sessions
         .with_owner(&reservation, Owner::observe_completion)
@@ -553,7 +571,19 @@ fn prove_tree(image: &[u8], clean: bool) {
     drop(sessions);
     assert!(retained.upgrade().is_none());
     assert_eq!(fs::read(fixture.claim()).unwrap(), claim);
-    assert_eq!(inventory(fixture.root()), before);
+    let mut after = inventory(fixture.root());
+    if clean {
+        let historical = terminal::reopen_terminal(&fixture.view).unwrap();
+        assert_eq!(historical.outcome, terminal::Outcome::Completed);
+        assert_eq!(historical.token, reservation.token);
+        assert!(after.remove(Path::new(terminal::RECORD)).is_some());
+        evidence(
+            "managed-play-native independent historical terminal reopen; pending denial retained",
+        );
+    } else {
+        assert!(terminal::reopen_terminal(&fixture.view).is_err());
+    }
+    assert_eq!(after, before);
     assert_eq!(fs::read(&fixture.source).unwrap(), source);
     assert!(PlaySessions::default().reserve_play(&fixture.view).is_err());
 }
