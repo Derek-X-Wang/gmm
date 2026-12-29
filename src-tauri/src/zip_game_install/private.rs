@@ -16,7 +16,7 @@ use std::ptr;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
@@ -24,9 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::windows_files::{
-    create_dir, directory_identity, ntstatus_to_io, read_open_regular, regular_identity,
-    require_simple_name, AnchoredDir, Fingerprint, ALL_SHARE, FILE_NON_DIRECTORY_FILE,
-    FILE_READ_DATA,
+    create_dir, directory_identity, normalized_handle_path, ntstatus_to_io, read_open_regular,
+    regular_identity, require_simple_name, AnchoredDir, Fingerprint, ALL_SHARE,
+    FILE_NON_DIRECTORY_FILE, FILE_READ_DATA,
 };
 
 const OPEN_FILE: u32 =
@@ -320,6 +320,38 @@ pub fn write_file_with(
     Ok(fingerprint)
 }
 
+/// Create a private, exact, non-inherited, zero-share file in a held root.
+/// Its name is never reused or opened for takeover. A failed creation may
+/// leave evidence behind, which callers must preserve.
+#[allow(dead_code)] // Some experimental crates include only the receipt helpers.
+pub(super) fn create_exclusive(parent: &AnchoredDir, name: &str) -> io::Result<File> {
+    let user = current_user()?;
+    let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
+    require_simple_name(name)?;
+    let file = parent
+        .nt_relative(
+            name,
+            READ_FILE | FILE_WRITE_DATA,
+            0,
+            FILE_CREATE,
+            OPEN_FILE,
+            security.0,
+        )
+        .map_err(ntstatus_to_io)?;
+    regular_identity(&file)?;
+    verify_handle(&file, false, false)?;
+    if std::path::Path::new(&normalized_handle_path(&file)?) != parent.path.join(name) {
+        return Err(io::Error::other("exclusive file spelling changed"));
+    }
+    let mut flags = 0;
+    // SAFETY: the file is held and flags points to a valid output.
+    checked(unsafe { GetHandleInformation(file.as_raw_handle(), &mut flags) })?;
+    if flags & HANDLE_FLAG_INHERIT != 0 {
+        return Err(io::Error::other("exclusive file handle is inheritable"));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
@@ -327,21 +359,7 @@ pub(crate) mod fixtures {
     /// Create a private, non-inherited, zero-share file in a pinned root.
     #[allow(dead_code)] // Only the native session integration test uses it.
     pub fn create_exclusive(parent: &AnchoredDir, name: &str) -> io::Result<File> {
-        let user = current_user()?;
-        let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
-        let file = parent
-            .nt_relative(
-                name,
-                READ_FILE | FILE_WRITE_DATA,
-                0,
-                FILE_CREATE,
-                OPEN_FILE,
-                security.0,
-            )
-            .map_err(ntstatus_to_io)?;
-        regular_identity(&file)?;
-        verify_handle(&file, false, false)?;
-        Ok(file)
+        super::create_exclusive(parent, name)
     }
 
     /// Pin a copy of the source-built test executable, whose size need not
