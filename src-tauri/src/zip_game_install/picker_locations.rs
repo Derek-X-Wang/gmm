@@ -7,7 +7,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_OPEN,
 };
 
-use super::common::Held;
+use super::common::{refuse_nested, Held};
 use super::windows_files::{handle_info, AnchoredDir};
 use super::Result;
 
@@ -15,11 +15,13 @@ use super::Result;
 /// directory outside installations and stages. No handles or identities escape:
 /// the picker and the subsequently confirmed operation must validate anew.
 pub(crate) fn validated_directory(path: PathBuf) -> Option<PathBuf> {
-    check_directory(&path).ok()?;
+    open_directory(&path).ok()?;
     Some(path)
 }
 
-fn check_directory(path: &Path) -> Result<()> {
+/// Retain the exact local, non-reparse directory and all ancestors for a
+/// separately confirmed operation.
+pub(super) fn open_directory(path: &Path) -> Result<Held> {
     let text = path.to_str().ok_or("non-Unicode picker hint")?;
     let bytes = text.as_bytes();
     // Refuse relative, UNC, device and verbatim paths before touching the disk.
@@ -67,7 +69,9 @@ fn check_directory(path: &Path) -> Result<()> {
         return Err("directory spelling differs".into());
     }
     above.reverse();
-    super::refuse_nested(&Held { dir, above })
+    let held = Held { dir, above };
+    refuse_nested(&held)?;
+    Ok(held)
 }
 
 fn check_online(directory: &AnchoredDir) -> Result<()> {

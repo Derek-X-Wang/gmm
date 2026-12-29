@@ -32,6 +32,10 @@ use crate::{archive, private, windows_files};
 mod common;
 use common::*;
 
+#[path = "../../src/zip_game_install/picker_locations.rs"]
+#[allow(dead_code)] // The example only uses the held directory boundary.
+mod picker_locations;
+
 #[path = "install_play.rs"]
 pub mod install_play;
 

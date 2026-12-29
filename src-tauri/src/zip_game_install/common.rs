@@ -18,6 +18,8 @@ use windows_files::{
     FileIdentity, Fingerprint, FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, READ_LIMIT,
 };
 
+pub(super) const INSTALL_RECEIPT: &str = "zip-install-v1.json";
+
 pub(super) const ZIP_OPTIONS: ImportZipOptions = ImportZipOptions {
     max_uncompressed_bytes: READ_LIMIT,
     max_entries: archive::MAX_ENTRIES as u32,
@@ -260,4 +262,20 @@ pub(super) fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
         return Err("the archive has no files to import".into());
     }
     Ok((directories.into_iter().collect(), files))
+}
+
+pub(super) fn refuse_nested(parent: &Held) -> Result<()> {
+    for directory in std::iter::once(&parent.dir).chain(&parent.above) {
+        let reserved = directory.path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            name.starts_with("zip-install-") || name.starts_with("stage-zip-install-")
+        });
+        if reserved
+            || !directory.is_proven_absent(INSTALL_RECEIPT)?
+            || !directory.is_proven_absent("first-use-state-v1.json")?
+        {
+            return Err("choose a parent outside previous installations and stages".into());
+        }
+    }
+    Ok(())
 }

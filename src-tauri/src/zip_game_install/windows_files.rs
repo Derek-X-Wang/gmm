@@ -536,6 +536,16 @@ pub fn create_pinned(
     name: &str,
     bytes: &[u8],
 ) -> io::Result<(File, Fingerprint)> {
+    create_pinned_with_security(dir, name, bytes, ptr::null())
+}
+
+pub(super) fn create_pinned_with_security(
+    dir: &AnchoredDir,
+    name: &str,
+    bytes: &[u8],
+    security: *const c_void,
+) -> io::Result<(File, Fingerprint)> {
+    require_simple_name(name)?;
     const READ: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     const OPTIONS: u32 =
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
@@ -546,7 +556,7 @@ pub fn create_pinned(
             FILE_SHARE_READ,
             FILE_CREATE,
             OPTIONS,
-            ptr::null(),
+            security,
         )
         .map_err(ntstatus_to_io)?;
     let created = regular_identity(&writer)?;
@@ -558,12 +568,14 @@ pub fn create_pinned(
         .nt_open_relative(name, READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPTIONS)
         .map_err(ntstatus_to_io)?;
     drop(writer);
-    let mut pin = dir
+    let pin = dir
         .nt_open_relative(name, READ, FILE_SHARE_READ, OPTIONS)
         .map_err(ntstatus_to_io)?;
     drop(bridge);
     let mut pinned = Vec::new();
-    pin.read_to_end(&mut pinned)?;
+    (&pin)
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut pinned)?;
     if regular_identity(&pin)? != created || pinned != bytes {
         return Err(io::Error::other("pinned file is not the created file"));
     }

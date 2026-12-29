@@ -2448,3 +2448,287 @@ fn reinstall_suggestion_checks_destination_and_proves_external_preservation() {
     assert_eq!(read(&outside).unwrap().unwrap(), preserved);
     evidence("reinstall suggestion: original payload collision refused; matching external identity and payload need no import; changed or missing external stays unknown");
 }
+
+#[test]
+fn export_completed_archives_copies_exact_bytes_with_no_new_authority() {
+    use super::flow::install_play::{
+        install,
+        prepare_archive::{
+            archive_export::{export, generated_export, plan},
+            generated_command, Checkpoint, GeneratedSession,
+        },
+    };
+    use super::uninstall_guard::Session;
+    use super::windows_files::{read_open_regular, AnchoredDir};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temp = TempDir::new().unwrap();
+    let root = exact(temp.path());
+    let parent = root.join("installs");
+    let destination = root.join("exports");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let original_path = root.join("source.zip");
+    let original = generated_zip(&[
+        ("bin/game.exe", b"generated inert program"),
+        ("saves/Slot.dat", FIRST_SAVE),
+    ]);
+    fs::write(&original_path, &original).unwrap();
+    let child = install(&original_path, &sha256_hex(&original), &parent).unwrap();
+    let archives = child.join("archives");
+    let session = Mutex::new(GeneratedSession::new(Session::Idle(1)));
+    let gate = session.lock().unwrap();
+    let prepare = |mode, name, complete| {
+        let mut operation = None;
+        let result = generated_command(
+            &child,
+            mode,
+            name,
+            &["--save", "content/saves"],
+            &gate,
+            |phase, receipt| {
+                if phase == Checkpoint::BeforePersist {
+                    operation = Some(
+                        ulid::Ulid::from_string(
+                            receipt
+                                .strip_prefix("prepare-")
+                                .unwrap()
+                                .strip_suffix(".json")
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                if !complete && phase == Checkpoint::BeforeFinalRecheck {
+                    return Err("generated interruption".into());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), complete, "{result:?}");
+        operation.unwrap()
+    };
+    let full = prepare("game-and-save", "human-full.zip", true);
+    let saves = prepare("save-only", "human-saves.zip", true);
+    let incomplete = prepare("save-only", "incomplete.zip", false);
+    // A completed archive captures historical bytes. Changing the live save
+    // afterwards must neither rewrite it nor substitute it into the copy.
+    fs::write(child.join("content/saves/Slot.dat"), SECOND_SAVE).unwrap();
+    let before = snapshot(&child);
+    for (operation, archive_name, expected_game) in [
+        (full, "human-full.zip", true),
+        (saves, "human-saves.zip", false),
+    ] {
+        let source_path = archives.join(archive_name);
+        let (source_fingerprint, source_bytes) =
+            read_open_regular(&fs::File::open(&source_path).unwrap()).unwrap();
+        let selected = plan(&child, operation, &destination).unwrap();
+        let expected = destination.join(format!("gmm-archive-{operation}.zip"));
+        assert_eq!(selected.destination(), expected);
+        assert!(!expected.exists());
+        let copied = generated_export(selected, |path| {
+            assert_eq!(path, expected);
+            assert!(fs::rename(&destination, root.join("moved-during-copy")).is_err());
+            assert!(fs::rename(path, destination.join("moved.zip")).is_err());
+            assert!(OpenOptions::new().write(true).open(path).is_err());
+            assert!(OpenOptions::new().write(true).open(&source_path).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied, expected);
+        let output = AnchoredDir::open(&destination).unwrap();
+        let file =
+            super::private::open_file(&output, expected.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+        let (copied_fingerprint, copied_bytes) = read_open_regular(&file).unwrap();
+        assert_ne!(source_fingerprint.identity, copied_fingerprint.identity);
+        assert_eq!(source_fingerprint.sha256, copied_fingerprint.sha256);
+        assert_eq!(source_bytes, copied_bytes);
+        let verified = super::reinstall_archive::read(&copied_bytes).unwrap();
+        assert_eq!(verified.payload().contains_key("game"), expected_game);
+        let save = if expected_game {
+            "game/saves/Slot.dat"
+        } else {
+            "save/Slot.dat"
+        };
+        assert_eq!(
+            verified.payload().get(save),
+            Some(&super::reinstall_archive::Payload::File(
+                FIRST_SAVE.to_vec()
+            ))
+        );
+        assert!(export(plan(&child, operation, &destination).unwrap()).is_err());
+        assert_eq!(fs::read(&copied).unwrap(), copied_bytes);
+    }
+    assert_eq!(names(&destination).len(), 2);
+    assert!(plan(&child, incomplete, &destination).is_err());
+    assert!(plan(&child, ulid::Ulid::new(), &destination).is_err());
+    for dir in [
+        &child,
+        &archives,
+        &child.join("content"),
+        &root.join("missing"),
+    ] {
+        assert!(plan(&child, saves, dir).is_err());
+    }
+    let occupied = root.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    let occupied_plan = plan(&child, saves, &occupied).unwrap();
+    let occupied_path = occupied_plan.destination();
+    fs::write(&occupied_path, b"existing unrelated bytes").unwrap();
+    assert!(export(occupied_plan).is_err());
+    assert_eq!(
+        fs::read(&occupied_path).unwrap(),
+        b"existing unrelated bytes"
+    );
+    let stage = root.join("stage-zip-install-generated");
+    fs::create_dir(&stage).unwrap();
+    assert!(plan(&child, saves, &stage).is_err());
+    let alias = root.join("alias");
+    gmm_lib::core::junction::create(&alias, &destination).unwrap();
+    assert!(plan(&child, saves, &alias).is_err());
+    let renamed = root.join("renamed-exports");
+    let stale_destination = plan(&child, saves, &destination).unwrap();
+    fs::rename(&destination, &renamed).unwrap();
+    fs::create_dir(&destination).unwrap();
+    assert!(export(stale_destination).is_err());
+    assert!(names(&destination).is_empty());
+    assert_eq!(names(&renamed).len(), 2);
+    assert_eq!(snapshot(&child), before);
+    assert_eq!(fs::read(&original_path).unwrap(), original);
+}
+
+#[test]
+fn export_rejects_stale_or_bad_source_and_uncertain_final_observation() {
+    use super::flow::install_play::{
+        install,
+        prepare_archive::{
+            archive_export::{export, generated_export, plan},
+            generated_command, Checkpoint, GeneratedSession,
+        },
+    };
+    use super::uninstall_guard::Session;
+    use super::windows_files::AnchoredDir;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let temp = TempDir::new().unwrap();
+    let root = exact(temp.path());
+    let parent = root.join("installs");
+    let destination = root.join("exports");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let original_path = root.join("source.zip");
+    let original = generated_zip(&[("bin/game.exe", b"generated inert program")]);
+    fs::write(&original_path, &original).unwrap();
+    let child = install(&original_path, &sha256_hex(&original), &parent).unwrap();
+    let archives = child.join("archives");
+    let session = Mutex::new(GeneratedSession::new(Session::Idle(1)));
+    let gate = session.lock().unwrap();
+    let mut operation = None;
+    generated_command(
+        &child,
+        "game-and-save",
+        "human.zip",
+        &["--no-save"],
+        &gate,
+        |phase, receipt| {
+            if phase == Checkpoint::BeforePersist {
+                operation = Some(
+                    ulid::Ulid::from_string(
+                        receipt
+                            .strip_prefix("prepare-")
+                            .unwrap()
+                            .strip_suffix(".json")
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let operation = operation.unwrap();
+    let archive = archives.join("human.zip");
+    let (archive_pin, bytes) =
+        super::windows_files::read_open_regular(&fs::File::open(&archive).unwrap()).unwrap();
+    // A final uncertainty reports failure even though the copy is readable.
+    let selected = plan(&child, operation, &destination).unwrap();
+    let final_path = selected.destination();
+    let archive_dir = AnchoredDir::open(&archives).unwrap();
+    let marker = format!("stage-complete-{operation}.json");
+    let before = snapshot(&child);
+    assert!(generated_export(selected, |_| {
+        super::private::write_file(&archive_dir, &marker, b"generated uncertainty")?;
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(fs::read(&final_path).unwrap(), bytes);
+    assert!(plan(&child, operation, &destination).is_err());
+    // Only the synthetic fault injection changed the source tree.
+    let mut after = snapshot(&child);
+    assert!(after.remove(&archives.join(&marker)).is_some());
+    assert_eq!(after, before);
+    // Retain the generated marker at another name; the writer never removes it.
+    fs::rename(
+        archives.join(&marker),
+        archives.join("generated-marker.json"),
+    )
+    .unwrap();
+    let second = root.join("second");
+    fs::create_dir(&second).unwrap();
+    let selected = plan(&child, operation, &second).unwrap();
+    fs::write(&archive, b"changed archive").unwrap();
+    let corrupt = snapshot(&child);
+    assert!(export(selected).is_err());
+    // Recorded completion can still be observed despite a stale archive;
+    // the fresh verification is what refuses the actual copy.
+    assert!(export(plan(&child, operation, &second).unwrap()).is_err());
+    assert_eq!(snapshot(&child), corrupt);
+    assert!(names(&second).is_empty());
+    fs::write(&archive, &bytes).unwrap();
+    let stale = plan(&child, operation, &second).unwrap();
+    fs::rename(&archive, archives.join("retained-human.zip")).unwrap();
+    super::private::write_file(&archive_dir, "human.zip", &bytes).unwrap();
+    assert!(export(stale).is_err());
+    assert!(names(&second).is_empty());
+    assert_eq!(
+        fs::read(archives.join("retained-human.zip")).unwrap(),
+        bytes
+    );
+    // A fresh matching receipt pair and file fingerprint alone cannot make
+    // malformed ZIP bytes verified. Use the exact generated writer schema.
+    let bad_operation = ulid::Ulid::new();
+    let bad_archive =
+        super::private::write_file(&archive_dir, "bad.zip", b"generated non-ZIP bytes").unwrap();
+    let bad_pending = fs::read_to_string(archives.join(format!("prepare-{operation}.json")))
+        .unwrap()
+        .replace(&operation.to_string(), &bad_operation.to_string())
+        .replace("human.zip", "bad.zip")
+        .replace(
+            &serde_json::to_string(&archive_pin).unwrap(),
+            &serde_json::to_string(&bad_archive).unwrap(),
+        );
+    let bad_pin = super::private::write_file(
+        &archive_dir,
+        &format!("prepare-{bad_operation}.json"),
+        bad_pending.as_bytes(),
+    )
+    .unwrap();
+    super::private::write_file(
+        &archive_dir,
+        &format!("complete-{bad_operation}.json"),
+        format!(
+            r#"{{"version":2,"completed":true,"operation":"{bad_operation}","pending":{}}}"#,
+            serde_json::to_string(&bad_pin).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let bad_selection = plan(&child, bad_operation, &second).unwrap();
+    let before_bad_export = snapshot(&child);
+    assert!(export(bad_selection).is_err());
+    assert!(names(&second).is_empty());
+    assert_eq!(snapshot(&child), before_bad_export);
+    assert_eq!(fs::read(&original_path).unwrap(), original);
+}

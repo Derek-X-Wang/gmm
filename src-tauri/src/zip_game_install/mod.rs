@@ -18,8 +18,8 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
-use common::{check_plain_zip, plan, Held, Source};
-use receipt::{components, is_exe, publish, stage_plain, Installed, INSTALL_RECEIPT};
+use common::{check_plain_zip, plan, refuse_nested, Held, Source};
+use receipt::{components, is_exe, publish, stage_plain, Installed};
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -106,22 +106,6 @@ impl InstallPlan {
         }
         Ok(())
     }
-}
-
-fn refuse_nested(parent: &Held) -> Result<()> {
-    for directory in std::iter::once(&parent.dir).chain(&parent.above) {
-        let reserved = directory.path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy().to_ascii_lowercase();
-            name.starts_with("zip-install-") || name.starts_with("stage-zip-install-")
-        });
-        if reserved
-            || !directory.is_proven_absent(INSTALL_RECEIPT)?
-            || !directory.is_proven_absent("first-use-state-v1.json")?
-        {
-            return Err("choose a parent outside previous installations and stages".into());
-        }
-    }
-    Ok(())
 }
 
 /// Prepare the exact fresh location for review. Neither this nor inspection

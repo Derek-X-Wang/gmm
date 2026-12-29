@@ -290,6 +290,28 @@ pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<
     Ok(fingerprint)
 }
 
+/// Create a private copy with a continuous no-delete pin, then keep the final
+/// read pin open. The explicit owner-only policy applies from creation.
+#[allow(dead_code)] // The generated archive export experiment uses this seam.
+pub fn write_pinned(
+    parent: &AnchoredDir,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<(File, Fingerprint)> {
+    let user = current_user()?;
+    let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
+    let (pin, fingerprint) =
+        super::windows_files::create_pinned_with_security(parent, name, bytes, security.0)?;
+    // Reopen through the private policy checker, which also requests READ_CONTROL.
+    let checked = open_file(parent, name)?;
+    let (actual, readback) = read_open_regular(&checked)?;
+    if actual != fingerprint || readback != bytes {
+        return Err(io::Error::other("private pinned copy differs"));
+    }
+    drop(pin);
+    Ok((checked, actual))
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
