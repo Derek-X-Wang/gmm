@@ -60,9 +60,10 @@ struct PendingPublication {
 
 impl PendingPublication {
     fn publish(self, output: &AnchoredDir) -> Result<()> {
-        // The anchored, no-overwrite rename is the sole commit point. No
-        // fallible evidence checks follow it. Before it, even a fully synced
-        // stage is only incomplete history. Keep the pending handle pinned.
+        // The anchored, no-overwrite rename is the sole historical commit
+        // point. Before it, even a fully synced stage is incomplete history.
+        // Keep the pending handle pinned through the commit. The generated
+        // next-step proof independently checks the committed pair afterward.
         drop(self.stage);
         output
             .rename_no_overwrite(
@@ -308,97 +309,150 @@ fn prepare(
     name: &str,
     scope: Scope<'_>,
     fence: &Fence<'_>,
-    mut checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
+    checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
 ) -> Result<()> {
     if !matches!(fence.session(path)?, Session::Idle(_)) {
         return Err("prepare refused: session is pending, running or unverified".into());
     }
     let install = Installed::open(path)?;
     let initial = current(&install, path, scope, fence)?;
-    let Session::Idle(idle_generation) = initial.session else {
-        return Err("prepare refused: session is not idle".into());
-    };
     let output = private::open_directory(&install.root.dir, "archives")?;
-    let operation = Ulid::new().to_string();
-    let receipt_name = format!("prepare-{operation}.json");
-    let mut guard = Operation::begin_in(
+    let guard = Operation::begin_in(
         &install.root.dir,
         Layout::Installation,
         initial.clone(),
         Some(mode),
         name,
     )?;
-    let selected = match &initial.save {
-        Save::ConfirmedNone => SaveSelection::NoSave,
-        Save::Inside { path, .. } | Save::Outside { path, .. } => SaveSelection::Selected(path),
-        Save::Unknown => return Err("save selection is unknown".into()),
+    let preparation = Preparation {
+        path,
+        mode,
+        name,
+        scope,
+        fence,
+        install: &install,
+        initial: &initial,
+        output: &output,
     };
-    // The receipt's original handle and the output directory stay open, as
-    // does the caller's fence, through writer publish and receipt readback.
-    let result = (|| -> Result<()> {
-        uninstall_archive::write_in(
-            &install.root.dir,
-            Layout::Installation,
-            mode,
-            selected,
-            name,
-            |phase, dir, stage| {
-                if phase == Phase::StageVerified {
-                    guard.observe_stage(mode, selected, dir, stage)?;
-                }
-                Ok(())
-            },
-        )?;
-        checkpoint(Checkpoint::Published, &receipt_name)?;
-        guard.record_verified(
-            || current(&install, path, scope, fence),
-            |_, archive| {
-                let receipt = PendingReceipt {
-                    version: 2,
-                    completed: false,
-                    operation: operation.clone(),
-                    installation: install.receipt.clone(),
-                    root: initial.owner,
-                    content: initial.game,
-                    original: initial.original.clone(),
-                    idle_generation,
-                    mode,
-                    save: initial.save.clone(),
-                    output: output.identity,
-                    archive_name: name.to_owned(),
-                    archive: archive.clone(),
-                };
-                checkpoint(Checkpoint::BeforePersist, &receipt_name)?;
-                if current(&install, path, scope, fence)? != initial {
-                    return Err("authority changed before receipt write".into());
-                }
-                let bytes = serde_json::to_vec(&receipt)?;
-                let written = private::write_file(&output, &receipt_name, &bytes)?;
-                checkpoint(Checkpoint::BeforeReadback, &receipt_name)?;
-                let pending = readback(&output, &receipt_name, &written, &bytes, &receipt)?;
-                let completion_name = format!("complete-{operation}.json");
-                let stage_name = format!("stage-complete-{operation}.json");
-                let completion = CompletionReceipt {
-                    version: 2,
-                    completed: true,
-                    operation,
-                    pending: written,
-                };
-                let bytes = serde_json::to_vec(&completion)?;
-                let written = private::write_file(&output, &stage_name, &bytes)?;
-                let stage = readback(&output, &stage_name, &written, &bytes, &completion)?;
-                checkpoint(Checkpoint::BeforeFinalRecheck, &completion_name)?;
-                Ok(PendingPublication {
-                    _pending: pending,
-                    stage,
-                    stage_identity: written.identity,
-                    stage_name,
-                    completion_name,
-                })
-            },
-            |pending| pending.publish(&output),
-        )?;
-        Ok(())
-    })();
-    result.map_err(|error| format!("archive preparation incomplete: {error}").into())
+    preparation.run(guard, checkpoint, |pending, _| pending.publish(&output))
 }
+
+struct Preparation<'a, 'f> {
+    path: &'a Path,
+    mode: Mode,
+    name: &'a str,
+    scope: Scope<'a>,
+    fence: &'a Fence<'f>,
+    install: &'a Installed,
+    initial: &'a Current,
+    output: &'a AnchoredDir,
+}
+
+impl Preparation<'_, '_> {
+    fn current(&self) -> Result<Current> {
+        current(self.install, self.path, self.scope, self.fence)
+    }
+
+    fn run(
+        &self,
+        mut guard: Operation<'_>,
+        mut checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
+        finish: impl FnOnce(PendingPublication, &Operation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let Self {
+            mode,
+            name,
+            install,
+            initial,
+            output,
+            ..
+        } = *self;
+        let Session::Idle(idle_generation) = initial.session else {
+            return Err("prepare refused: session is not idle".into());
+        };
+        let operation = Ulid::new().to_string();
+        let receipt_name = format!("prepare-{operation}.json");
+        let selected = match &initial.save {
+            Save::ConfirmedNone => SaveSelection::NoSave,
+            Save::Inside { path, .. } | Save::Outside { path, .. } => SaveSelection::Selected(path),
+            Save::Unknown => return Err("save selection is unknown".into()),
+        };
+        // The receipt's original handle and the output directory stay open, as
+        // does the caller's fence, through writer publish and receipt readback.
+        let result = (|| -> Result<()> {
+            uninstall_archive::write_to(
+                &install.root.dir,
+                Layout::Installation,
+                mode,
+                selected,
+                output,
+                name,
+                |phase, dir, stage| {
+                    if phase == Phase::StageVerified {
+                        if self.current()? != *initial {
+                            return Err("authority changed before archive publication".into());
+                        }
+                        guard.observe_stage(mode, selected, dir, stage)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            checkpoint(Checkpoint::Published, &receipt_name)?;
+            guard.record_verified(
+                || self.current(),
+                |_, archive| {
+                    let receipt = PendingReceipt {
+                        version: 2,
+                        completed: false,
+                        operation: operation.clone(),
+                        installation: install.receipt.clone(),
+                        root: initial.owner,
+                        content: initial.game,
+                        original: initial.original.clone(),
+                        idle_generation,
+                        mode,
+                        save: initial.save.clone(),
+                        output: output.identity,
+                        archive_name: name.to_owned(),
+                        archive: archive.clone(),
+                    };
+                    checkpoint(Checkpoint::BeforePersist, &receipt_name)?;
+                    if self.current()? != *initial {
+                        return Err("authority changed before receipt write".into());
+                    }
+                    let bytes = serde_json::to_vec(&receipt)?;
+                    let written = private::write_file(output, &receipt_name, &bytes)?;
+                    checkpoint(Checkpoint::BeforeReadback, &receipt_name)?;
+                    let pending = readback(output, &receipt_name, &written, &bytes, &receipt)?;
+                    let completion_name = format!("complete-{operation}.json");
+                    let stage_name = format!("stage-complete-{operation}.json");
+                    let completion = CompletionReceipt {
+                        version: 2,
+                        completed: true,
+                        operation,
+                        pending: written,
+                    };
+                    let bytes = serde_json::to_vec(&completion)?;
+                    let written = private::write_file(output, &stage_name, &bytes)?;
+                    let stage = readback(output, &stage_name, &written, &bytes, &completion)?;
+                    checkpoint(Checkpoint::BeforeFinalRecheck, &completion_name)?;
+                    Ok(PendingPublication {
+                        _pending: pending,
+                        stage,
+                        stage_identity: written.identity,
+                        stage_name,
+                        completion_name,
+                    })
+                },
+                finish,
+            )?;
+            Ok(())
+        })();
+        result.map_err(|error| format!("archive preparation incomplete: {error}").into())
+    }
+}
+
+#[cfg(test)]
+#[path = "prepare_uninstall.rs"]
+#[allow(dead_code)] // Only the closed generated native integration fixture calls this.
+pub mod prepare_uninstall;

@@ -17,24 +17,30 @@ const SAVE: &[u8] = b"generated save\0";
 const LEVEL: &[u8] = b"generated level\n";
 const CHOICE: &[&str] = &["--save", "content/saves"];
 
+#[path = "next_step.rs"]
+mod next_step;
+use next_step::Case;
+
 fn fingerprint(file: &Fingerprint) -> model::Fingerprint {
     let mut digest = [0; 32];
     hex::decode_to_slice(&file.sha256, &mut digest).unwrap();
     model::Fingerprint(id(file.identity), digest)
 }
 
-fn generated_zip(image: &[u8]) -> Vec<u8> {
+fn generated_zip(image: &[u8], inside_save: bool) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, bytes) in [
-        (IMAGE, image),
-        ("saves/slot.dat", SAVE),
-        ("level.txt", LEVEL),
-    ] {
-        zip.start_file(name, options).unwrap();
-        zip.write_all(bytes).unwrap();
+    zip.start_file(IMAGE, options).unwrap();
+    zip.write_all(image).unwrap();
+    if inside_save {
+        zip.start_file("saves/slot.dat", options).unwrap();
+        zip.write_all(SAVE).unwrap();
     }
-    zip.add_directory("saves/empty/", options).unwrap();
+    zip.start_file("level.txt", options).unwrap();
+    zip.write_all(LEVEL).unwrap();
+    if inside_save {
+        zip.add_directory("saves/empty/", options).unwrap();
+    }
     zip.finish().unwrap().into_inner()
 }
 
@@ -75,7 +81,7 @@ fn assert_payload(mode: &str, bytes: &[u8], image: &[u8]) {
     assert_eq!(verified.payload(), &expected);
 }
 
-fn held_case(mode: &str, lose_before_commit: bool) {
+fn held_case(mode: &str, lose_before_commit: bool, next: Option<Case>) {
     use install_play::prepare_archive::{observed_command, Checkpoint};
 
     let _one = NATIVE_CONTROLLER
@@ -88,11 +94,28 @@ fn held_case(mode: &str, lose_before_commit: bool) {
     // Both the root and descendant enter the already-proven exact libtest
     // entry, never any program supplied by an archive or outside this test.
     let image = fs::read(std::env::current_exe().unwrap()).unwrap();
-    let original = generated_zip(&image);
+    let inside_save = !matches!(next, Some(Case::External | Case::None));
+    let original = generated_zip(&image, inside_save);
     fs::write(&source, &original).unwrap();
     let hash = crate::windows_files::sha256_hex(&original);
     let child = install_play::install(&source, &hash, &root).unwrap();
     let output = child.join("archives");
+    let next_output = next.map(|_| {
+        let parent = AnchoredDir::open(&root).unwrap();
+        private::create(&parent, "chosen-backups").unwrap();
+        root.join("chosen-backups")
+    });
+    let save_path = if matches!(next, Some(Case::External)) {
+        let owned = AnchoredDir::open(&child).unwrap();
+        let external = private::create(&owned, "external").unwrap();
+        private::write_file(&external, "slot.dat", SAVE).unwrap();
+        private::create(&external, "empty").unwrap();
+        Some(child.join("external"))
+    } else if inside_save {
+        Some(child.join("content/saves"))
+    } else {
+        None
+    };
     assert!(install_play::play(&child)
         .unwrap_err()
         .to_string()
@@ -105,25 +128,32 @@ fn held_case(mode: &str, lose_before_commit: bool) {
     );
     assert!(names(&output).is_empty());
 
-    let paths = [
+    let mut paths = vec![
         source,
         child.join("archive.zip"),
         child.join("zip-install-v1.json"),
         child.join("content").join(IMAGE),
         child.join("content/level.txt"),
-        child.join("content/saves/slot.dat"),
     ];
+    if let Some(path) = &save_path {
+        paths.push(path.join("slot.dat"));
+    }
     let pristine: Vec<_> = paths.iter().map(|path| read_file(path)).collect();
     let content_names = names(&child.join("content"));
-    let save_names = names(&child.join("content/saves"));
+    let save_names = save_path.as_deref().map(names);
     let anchored = AnchoredDir::open(&child).unwrap();
     // Acquire once before deliberate Play. Never reopen or infer ownership
     // from the fact that an installation lock might later be available.
     let lock = RefCell::new(Some(Lock::new(&anchored)));
+    let root_names = names(&child);
     let play = install_play::GeneratedPlay::open(&child).unwrap();
     lock.borrow().as_ref().unwrap().verify(play.root()).unwrap();
-    let save_before = play.content().open_child_dir("saves").unwrap();
-    let empty_before = save_before.open_child_dir("empty").unwrap();
+    let save_before = save_path
+        .as_deref()
+        .map(|path| AnchoredDir::open(path).unwrap());
+    let empty_before = save_before
+        .as_ref()
+        .map(|dir| dir.open_child_dir("empty").unwrap());
     let installation = model::Installation {
         root: id(play.root().identity),
         parent: id(play.parent_identity()),
@@ -187,10 +217,14 @@ fn held_case(mode: &str, lose_before_commit: bool) {
     };
 
     let mut refused_busy = || {
-        let error = observed_command(&child, mode, "blocked.zip", CHOICE, &mut observe, |_, _| {
-            panic!("unverified authority reached archive publication")
-        })
-        .unwrap_err();
+        let error = if let (Some(case), Some(destination)) = (next, next_output.as_ref()) {
+            next_step::refused_busy(case, &child, destination, &mut observe)
+        } else {
+            observed_command(&child, mode, "blocked.zip", CHOICE, &mut observe, |_, _| {
+                panic!("unverified authority reached archive publication")
+            })
+            .unwrap_err()
+        };
         assert!(error.to_string().contains("BusyOrUnverified"));
         assert!(names(&output).is_empty());
     };
@@ -215,6 +249,41 @@ fn held_case(mode: &str, lose_before_commit: bool) {
     wait_active(&job, 0);
     let generation = observe(&child).unwrap();
     assert_eq!(generation, 1);
+    if let (Some(case), Some(destination)) = (next, next_output.as_ref()) {
+        next_step::after_drain(case, &child, destination, &image, &mut observe, &lock);
+        assert!(names(&output).is_empty());
+        assert_eq!(names(&child), root_names);
+        assert_eq!(
+            AnchoredDir::open(&child).unwrap().identity,
+            play.root().identity
+        );
+        assert_eq!(
+            AnchoredDir::open(&child.join("content")).unwrap().identity,
+            play.content().identity
+        );
+        for (path, before) in paths.iter().zip(&pristine) {
+            assert_eq!(&read_file(path), before, "preserved {}", path.display());
+        }
+        assert_eq!(pristine[0].1, original);
+        assert_eq!(pristine[1].1, original);
+        assert_eq!(names(&child.join("content")), content_names);
+        if let (Some(path), Some(dir), Some(empty)) = (&save_path, &save_before, &empty_before) {
+            let fresh = AnchoredDir::open(path).unwrap();
+            assert_eq!(fresh.identity, dir.identity);
+            assert_eq!(
+                fresh.open_child_dir("empty").unwrap().identity,
+                empty.identity
+            );
+            assert!(names(&path.join("empty")).is_empty());
+            let mut expected = save_names.unwrap();
+            if case == Case::Refusals {
+                expected.push("late.dat".into());
+                expected.sort();
+            }
+            assert_eq!(names(path), expected);
+        }
+        return;
+    }
     let archive_name = "prepared.zip";
     let mut completion_name = None;
     let result = observed_command(
@@ -330,11 +399,11 @@ fn held_case(mode: &str, lose_before_commit: bool) {
     assert_eq!(pristine[0].1, original);
     assert_eq!(pristine[1].1, original);
     assert_eq!(names(&child.join("content")), content_names);
-    assert_eq!(names(&child.join("content/saves")), save_names);
-    assert_eq!(save.identity, save_before.identity);
+    assert_eq!(names(&child.join("content/saves")), save_names.unwrap());
+    assert_eq!(save.identity, save_before.unwrap().identity);
     assert_eq!(
         save.open_child_dir("empty").unwrap().identity,
-        empty_before.identity
+        empty_before.unwrap().identity
     );
     assert!(names(&child.join("content/saves/empty")).is_empty());
     evidence(&format!(
@@ -344,15 +413,15 @@ fn held_case(mode: &str, lose_before_commit: bool) {
 
 #[test]
 fn held_game_and_save_completes_after_clean_drain() {
-    held_case("game-and-save", false);
+    held_case("game-and-save", false, None);
 }
 
 #[test]
 fn held_save_only_completes_after_clean_drain() {
-    held_case("save-only", false);
+    held_case("save-only", false, None);
 }
 
 #[test]
 fn held_owner_loss_before_final_commit_refuses_completion() {
-    held_case("save-only", true);
+    held_case("save-only", true, None);
 }

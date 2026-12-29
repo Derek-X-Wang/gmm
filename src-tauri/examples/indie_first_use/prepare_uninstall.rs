@@ -1,0 +1,140 @@
+//! Sealed composition for the generated native fixture only. The fixture owns
+//! every cooperating writer, including its private sibling save tree. No
+//! ordinary install has a provider for those facts yet.
+
+use super::*;
+use std::io::Seek as _;
+use std::path::PathBuf;
+
+pub enum SaveKnowledge<'a> {
+    Unknown,
+    ConfirmedNone,
+    Selected(&'a str),
+}
+
+pub struct Request<'a> {
+    pub installation: &'a Path,
+    pub destination: &'a Path,
+    pub mode: Mode,
+    pub save: SaveKnowledge<'a>,
+}
+
+pub struct Review<'a> {
+    pub installation: &'a Path,
+    pub destination: &'a Path,
+    pub mode: Mode,
+    pub current: &'a Current,
+    pub installation_receipt: &'a Fingerprint,
+    pub destination_directory: FileIdentity,
+}
+
+/// A display-only notification from this exact completed invocation. The
+/// synthetic consumer has no installation mutation or removal operation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedBackup {
+    pub destination: PathBuf,
+    pub mode: Mode,
+    pub save: Save,
+    pub operation: Ulid,
+    pub archive: Fingerprint,
+}
+
+/// Cancellation returns normally without notifying. Only the notification
+/// represents verified completion; a successful review is merely consent.
+pub fn prepare(
+    request: Request<'_>,
+    mut observe: impl FnMut(&Path) -> Result<u64>,
+    confirm: impl FnOnce(&Review<'_>) -> Result<bool>,
+    checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
+    notify: impl FnOnce(VerifiedBackup),
+) -> Result<()> {
+    let scope = match request.save {
+        SaveKnowledge::Unknown => return Err("save location is unknown".into()),
+        SaveKnowledge::ConfirmedNone => Scope::None,
+        SaveKnowledge::Selected(path) => Scope::Selected(path),
+    };
+    let fence = Fence::Observed(std::cell::RefCell::new(&mut observe));
+    let install = Installed::open(request.installation)?;
+    let initial = current(&install, request.installation, scope, &fence)?;
+    let (directory, name) = split(request.destination)?;
+    let destination = crate::flow::picker_locations::open_directory(directory)?;
+    let output = &destination.dir;
+    // Only a separate generated private directory is supported here. Its
+    // exact path and all ancestors remain held through the notification.
+    private::verify(output)?;
+    if destination.is_or_is_below(install.root.dir.identity)
+        || install.root.is_or_is_below(output.identity)
+    {
+        return Err("backup directory overlaps installation".into());
+    }
+    let guard = Operation::begin_at(
+        &install.root.dir,
+        Layout::Installation,
+        initial.clone(),
+        Some(request.mode),
+        name,
+        Some(output),
+    )?;
+    let preparation = Preparation {
+        path: request.installation,
+        mode: request.mode,
+        name,
+        scope,
+        fence: &fence,
+        install: &install,
+        initial: &initial,
+        output,
+    };
+    if !confirm(&Review {
+        installation: request.installation,
+        destination: request.destination,
+        mode: request.mode,
+        current: &initial,
+        installation_receipt: &install.receipt,
+        destination_directory: output.identity,
+    })? {
+        return Ok(());
+    }
+    // The review is tied to the capture made before the callback, including
+    // live bytes and identities. Consent alone can never renew that capture.
+    guard.recheck(preparation.current()?)?;
+    preparation.run(guard, checkpoint, |mut publication, guard| {
+        publication._pending.rewind()?;
+        publication.stage.rewind()?;
+        let (expected_pending, bytes) = read_open_regular(&publication._pending)?;
+        let expected: PendingReceipt = serde_json::from_slice(&bytes)?;
+        let operation = Ulid::from_string(&expected.operation)?;
+        let (expected_completion, _) = read_open_regular(&publication.stage)?;
+        publication.publish(output)?;
+
+        // Bind the final receipt pair to this invocation's actual staged
+        // records, never to a discovered or previously completed archive.
+        let (record, pending, pending_file) = completed_archive::pending(output, operation)?
+            .ok_or("missing version-2 preparation")?;
+        let (completion, completion_file) =
+            completed_archive::completed(output, operation, &record, &pending)?;
+        if record != expected || pending != expected_pending || completion != expected_completion {
+            return Err("published completion differs from this preparation".into());
+        }
+        let item = completed_archive::Completed {
+            record,
+            operation,
+            pending,
+            completion,
+            _pins: (pending_file, completion_file),
+        };
+        // The archive writer has closed. The guard independently reopened
+        // and verified the actual final name before committing; reopen again
+        // against the exact completed pair and retain all pins through notice.
+        let (_file, bytes, _verified) = completed_archive::verified_archive(output, &item)?;
+        guard.recheck_completed(preparation.current()?, &item.record.archive, &bytes)?;
+        notify(VerifiedBackup {
+            destination: request.destination.to_owned(),
+            mode: item.record.mode,
+            save: item.record.save.clone(),
+            operation,
+            archive: item.record.archive.clone(),
+        });
+        Ok(())
+    })
+}
