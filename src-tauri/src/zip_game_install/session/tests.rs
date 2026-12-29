@@ -12,6 +12,7 @@ use zip::write::SimpleFileOptions;
 
 use super::super::windows_files;
 mod native;
+mod terminal_records;
 #[path = "../../../tests/support/windows_process.rs"]
 mod windows_process;
 #[path = "../../../tests/support/windows_spawn.rs"]
