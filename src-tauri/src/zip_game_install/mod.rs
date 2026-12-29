@@ -7,7 +7,9 @@
 //! This module has no IPC handler.
 
 mod archive;
+pub(crate) mod archive_copy;
 mod archive_inspection;
+mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
 pub(crate) mod picker_locations;

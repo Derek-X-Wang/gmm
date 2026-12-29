@@ -22,6 +22,12 @@ use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
 use crate::zip_game_install::{self, InstallationView, PlayReservation, PlaySessions};
 
+// Callback-based archive-copy backend only. No native dialog or command
+// registration for this operation.
+pub use crate::zip_game_install::archive_copy::{
+    save_archive_copy, ArchiveCopyMode, ArchiveCopyOutcome, ArchiveCopyReview,
+};
+
 mod parent_picker;
 
 static ACTIVE: Mutex<()> = Mutex::new(());

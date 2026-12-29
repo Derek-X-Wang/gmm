@@ -29,10 +29,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_DATA,
-    SYNCHRONIZE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_DATA, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -145,6 +145,14 @@ pub fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     }
     // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
     Ok(unsafe { info.assume_init() })
+}
+
+/// Refuse an offline object.
+pub fn online(file: &File) -> Result<(), Box<dyn std::error::Error>> {
+    if handle_info(file)?.dwFileAttributes & FILE_ATTRIBUTE_OFFLINE != 0 {
+        return Err("offline object".into());
+    }
+    Ok(())
 }
 
 pub fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
