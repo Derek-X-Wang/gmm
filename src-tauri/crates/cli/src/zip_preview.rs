@@ -71,6 +71,10 @@ fn safe_error(error: CommandError) -> CommandError {
         SurfaceFailureKind::ZipSourceUnavailable => source_unavailable(),
         SurfaceFailureKind::ZipSourceChanged => source_changed(),
         SurfaceFailureKind::ZipParentRejected => parent_rejected(),
+        SurfaceFailureKind::ZipArchiveTooLarge => CommandError {
+            kind: SurfaceFailureKind::ZipArchiveRejected,
+            message: "The ZIP exceeds the 64 MiB file size limit. Choose a smaller ordinary ZIP (at most 67,108,864 bytes).".into(),
+        },
         SurfaceFailureKind::ZipArchiveRejected => error.map_message(|_| {
             "The archive was rejected. Choose an ordinary ZIP with safe, unambiguous entry names, supported compression and sizes within the limits.".into()
         }),

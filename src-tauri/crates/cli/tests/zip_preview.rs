@@ -304,3 +304,21 @@ fn binary_refuses_rejected_archives_and_stale_digests_without_writes() {
         "zipSourceUnavailable"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn binary_rejects_an_oversize_source_as_an_archive_failure_without_writes() {
+    let fixture = Fixture::new();
+    // The source read budget is enforced before inspecting ZIP headers.
+    // Set its length instead of constructing a large payload in memory.
+    let file = fs::File::create(&fixture.source).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+
+    let expected = json!({
+        "kind": "zipArchiveRejected",
+        "message": "The ZIP exceeds the 64 MiB file size limit. Choose a smaller ordinary ZIP (at most 67,108,864 bytes).",
+    });
+    assert_eq!(fixture.inspect(2), expected);
+    assert_eq!(fixture.plan(&fixture.parent, &[], 2), expected);
+}

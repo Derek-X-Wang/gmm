@@ -19,7 +19,7 @@ use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
-use common::{check_plain_zip, plan, Held, Source};
+use common::{check_plain_zip, plan, Held, ReadLimitExceeded, Source};
 use receipt::{components, is_exe, publish, stage_plain, Installed, INSTALL_RECEIPT};
 use windows_files::{sha256_hex, FileIdentity, Fingerprint};
 
@@ -87,7 +87,11 @@ impl Inspection {
 
 pub fn inspect(zip: &Path) -> CommandResult<Inspection> {
     let source = Source::open(zip).map_err(|error| CommandError {
-        kind: SurfaceFailureKind::ZipSourceUnavailable,
+        kind: if error.is::<ReadLimitExceeded>() {
+            SurfaceFailureKind::ZipArchiveTooLarge
+        } else {
+            SurfaceFailureKind::ZipSourceUnavailable
+        },
         message: error.to_string(),
     })?;
     Inspection::read(&source, zip).map_err(|error| CommandError {
