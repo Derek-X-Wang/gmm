@@ -1150,9 +1150,18 @@ fn binary_selects_only_the_reviewed_initial_candidate_and_refuses_repeat() {
 #[test]
 fn binary_selection_requires_unmodified_receipt_and_candidate_identity() {
     let fixture = Fixture::new();
-    let entries: &[(&str, &[u8])] = &[("bin/a.exe", b"inert a"), ("bin/b.exe", b"inert b")];
+    // Keep a top-level file so ZIP normalization retains the bin directory.
+    let entries: &[(&str, &[u8])] = &[
+        ("bin/a.exe", b"inert a"),
+        ("bin/b.exe", b"inert b"),
+        ("data.txt", b"inert data"),
+    ];
     let child = install_fixture(&fixture, entries);
     let other = install_fixture(&fixture, entries);
+    assert_eq!(
+        fixture.show(&child, 0)["candidates"],
+        json!(["bin/a.exe", "bin/b.exe"])
+    );
     let review = selection_plan(&fixture, &child, "bin/a.exe", 0);
     let args = selection_args(&child, "bin/a.exe", &review);
     assert_eq!(
