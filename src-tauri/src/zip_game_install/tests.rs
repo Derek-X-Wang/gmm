@@ -69,7 +69,7 @@ impl Fixture {
             fs::read(self.parent.join("unrelated.txt")).unwrap(),
             b"keep"
         );
-        assert!(self.review.attempt_path.is_file());
+        assert!(self.review.attempt_path.metadata().unwrap().is_file());
     }
 }
 
@@ -83,7 +83,7 @@ fn interrupted_before_rename_preserves_the_complete_stage_and_refuses_repeat() {
         })
         .unwrap_err();
     assert_eq!(error.kind, SurfaceFailureKind::ZipInstallUncertain);
-    assert!(!fixture.review.destination.exists());
+    assert!(!fixture.review.destination.try_exists().unwrap());
     assert_eq!(
         fs::read(fixture.review.stage_path.join("archive.zip")).unwrap(),
         fixture.bytes
@@ -94,7 +94,7 @@ fn interrupted_before_rename_preserves_the_complete_stage_and_refuses_repeat() {
         fs::read(fixture.review.stage_path.join("zip-install-v1.json")).unwrap(),
         receipt
     );
-    assert!(!fixture.review.destination.exists());
+    assert!(!fixture.review.destination.try_exists().unwrap());
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn late_final_collision_and_replaced_stage_refuse_without_publishing() {
         fs::read(&fixture.review.destination).unwrap(),
         b"unrelated collision"
     );
-    assert!(fixture.review.stage_path.is_dir());
+    assert!(fixture.review.stage_path.metadata().unwrap().is_dir());
     fixture.refuses_repeat();
 
     let fixture = Fixture::new();
@@ -132,7 +132,7 @@ fn late_final_collision_and_replaced_stage_refuse_without_publishing() {
         fs::read(fixture.review.stage_path.join("sentinel")).unwrap(),
         b"replacement"
     );
-    assert!(!fixture.review.destination.exists());
+    assert!(!fixture.review.destination.try_exists().unwrap());
     fixture.refuses_repeat();
 }
 
@@ -148,8 +148,8 @@ fn loss_after_rename_and_before_reopen_is_not_success_and_retry_is_refused() {
         })
         .unwrap_err();
     assert_eq!(error.kind, SurfaceFailureKind::ZipInstallUncertain);
-    assert!(fixture.review.destination.is_dir());
-    assert!(!fixture.review.stage_path.exists());
+    assert!(fixture.review.destination.metadata().unwrap().is_dir());
+    assert!(!fixture.review.stage_path.try_exists().unwrap());
     let opened = reopen(&fixture.review.destination).unwrap();
     assert_eq!(opened.selected(), Some("app.exe"));
     let receipt = fs::read(fixture.review.destination.join("zip-install-v1.json")).unwrap();
@@ -177,8 +177,8 @@ fn final_readback_rejects_changed_archive_non_candidate_payload_and_receipt() {
             })
             .unwrap_err();
         assert_eq!(error.kind, SurfaceFailureKind::ZipInstallUncertain);
-        assert!(path.is_file());
-        assert!(!fixture.review.stage_path.exists());
+        assert!(path.metadata().unwrap().is_file());
+        assert!(!fixture.review.stage_path.try_exists().unwrap());
         let changed_bytes = fs::read(&path).unwrap();
         fixture.refuses_repeat();
         assert_eq!(fs::read(&path).unwrap(), changed_bytes);

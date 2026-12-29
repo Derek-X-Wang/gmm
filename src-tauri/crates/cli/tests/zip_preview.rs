@@ -472,9 +472,13 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
         fs::read(installed.join("content/readme.txt")).unwrap(),
         b"description"
     );
-    assert!(installed.join("content/empty").is_dir());
-    assert!(installed.join("archives").is_dir());
-    assert!(installed.join("zip-install-v1.json").is_file());
+    assert!(installed.join("content/empty").metadata().unwrap().is_dir());
+    assert!(installed.join("archives").metadata().unwrap().is_dir());
+    assert!(installed
+        .join("zip-install-v1.json")
+        .metadata()
+        .unwrap()
+        .is_file());
     assert_eq!(
         gmm_lib::zip_game_install::reopen(&installed)
             .unwrap()
@@ -488,9 +492,9 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
             review["confirmationSha256"].as_str().unwrap()
         )
     );
-    assert!(!reviewed_path(&review, "stagePath").exists());
-    assert!(!reviewed_path(&another, "destination").exists());
-    assert!(!fixture.profile.exists());
+    assert!(!reviewed_path(&review, "stagePath").try_exists().unwrap());
+    assert!(!reviewed_path(&another, "destination").try_exists().unwrap());
+    assert!(!fixture.profile.try_exists().unwrap());
     assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 3);
     assert_preserved(&before, &fixture.root);
     assert_eq!(
@@ -505,7 +509,7 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
         fixture.unchanged(&args, false, 2)["kind"],
         "zipDestinationOccupied"
     );
-    assert!(!installed.exists());
+    assert!(!installed.try_exists().unwrap());
     assert_eq!(fs::read(moved.join("archive.zip")).unwrap(), archive);
 }
 
@@ -600,9 +604,15 @@ fn binary_reports_failed_payload_and_preserves_the_attempt_on_retry() {
         response(fixture.command(&args, false).output().unwrap(), 2)["kind"],
         "zipInstallUncertain"
     );
-    assert!(reviewed_path(&review, "attemptPath").is_file());
-    assert!(reviewed_path(&review, "stagePath").is_dir());
-    assert!(!reviewed_path(&review, "destination").exists());
+    assert!(reviewed_path(&review, "attemptPath")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert!(reviewed_path(&review, "stagePath")
+        .metadata()
+        .unwrap()
+        .is_dir());
+    assert!(!reviewed_path(&review, "destination").try_exists().unwrap());
     assert_preserved(&before, &fixture.root);
     assert_eq!(
         fixture.unchanged(&args, false, 2)["kind"],
@@ -653,9 +663,15 @@ fn concurrent_binary_confirmations_can_publish_only_once() {
         }
     }
     assert_eq!(successes, 1);
-    assert!(reviewed_path(&review, "destination").is_dir());
-    assert!(reviewed_path(&review, "attemptPath").is_file());
-    assert!(!reviewed_path(&review, "stagePath").exists());
+    assert!(reviewed_path(&review, "destination")
+        .metadata()
+        .unwrap()
+        .is_dir());
+    assert!(reviewed_path(&review, "attemptPath")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert!(!reviewed_path(&review, "stagePath").try_exists().unwrap());
     assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 3);
     assert_preserved(&before, &fixture.root);
     assert_eq!(
@@ -685,7 +701,7 @@ fn abandoning_binary_after_attempt_creation_cannot_publish_again() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if attempt.exists() || child.try_wait().unwrap().is_some() {
+        if attempt.try_exists().unwrap() || child.try_wait().unwrap().is_some() {
             break;
         }
         if Instant::now() >= deadline {
@@ -701,7 +717,7 @@ fn abandoning_binary_after_attempt_creation_cannot_publish_again() {
         let _ = child.kill();
     }
     child.wait().unwrap();
-    assert!(attempt.is_file());
+    assert!(attempt.metadata().unwrap().is_file());
     assert_preserved(&before, &fixture.root);
     assert_eq!(
         fixture.unchanged(&args, false, 2)["kind"],
