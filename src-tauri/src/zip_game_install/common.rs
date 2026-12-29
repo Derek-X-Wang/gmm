@@ -143,11 +143,16 @@ impl Source {
     }
 }
 
+/// Preserve the read-budget reason through the shared boxed-error boundary.
+#[derive(Debug, thiserror::Error)]
+#[error("larger than the limit of {} bytes", READ_LIMIT)]
+pub(super) struct ReadLimitExceeded;
+
 fn read_all(mut file: &File, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(format!("larger than the limit of {READ_LIMIT} bytes").into());
+        return Err(ReadLimitExceeded.into());
     }
     Ok(bytes)
 }

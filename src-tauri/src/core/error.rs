@@ -11,6 +11,15 @@ use thiserror::Error;
 pub enum SurfaceFailureKind {
     InvalidActiveVariant,
     AlreadyRunning,
+    UnsupportedPlatform,
+    ZipSourceUnavailable,
+    ZipArchiveRejected,
+    /// The ZIP source exceeded the read budget. The CLI presents this as an
+    /// archive rejection with a size-specific remedy.
+    ZipArchiveTooLarge,
+    ZipSourceChanged,
+    ZipParentRejected,
+    ZipDestinationOccupied,
     Other,
 }
 
