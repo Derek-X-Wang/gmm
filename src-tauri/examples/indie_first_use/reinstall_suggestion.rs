@@ -3,12 +3,12 @@
 //! explicit skip and pass any accepted inside destination to the existing
 //! separately confirmed reinstall plan.
 
-use super::*;
-use crate::reinstall_archive::{
-    self, ExternalDestination, LocalHistory, LocalSaveOrigin, Payload, SaveNeed, VerifiedArchive,
+use super::completed_archive::{
+    completed, pending, recorded_selection, verified_archive, Completed,
 };
+use super::*;
+use crate::reinstall_archive::{Payload, VerifiedArchive};
 use crate::uninstall_guard::{self, open_dir, open_file};
-use serde::de::DeserializeOwned;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Destination {
@@ -48,93 +48,6 @@ pub struct Suggestion {
     completion: Fingerprint,
 }
 
-struct Completed {
-    record: PendingReceipt,
-    operation: Ulid,
-    pending: Fingerprint,
-    completion: Fingerprint,
-    _pins: (File, File),
-}
-
-// The supported version-1 writer had no completion contract. Recognize its
-// exact schema only to exclude historical records from the default decision.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyReceipt {
-    version: u32,
-    operation: String,
-    installation: Fingerprint,
-    root: FileIdentity,
-    content: FileIdentity,
-    original: Fingerprint,
-    mode: Mode,
-    save: Save,
-    archive_name: String,
-    archive: Fingerprint,
-}
-
-fn record_bytes(output: &AnchoredDir, name: &str) -> Result<(Vec<u8>, Fingerprint, File)> {
-    let file = open_file(output, name)?;
-    // The writer's fixed-size identities, digests and bounded relative paths
-    // need much less than the archive's payload read budget.
-    if file.metadata()?.len() > 16 * 1024 {
-        return Err("history receipt exceeds its size limit".into());
-    }
-    let (fingerprint, bytes) = read_open_regular(&file)?;
-    Ok((bytes, fingerprint, file))
-}
-
-fn record<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
-    let parsed: T = serde_json::from_slice(bytes)?;
-    if serde_json::to_vec(&parsed)? != bytes {
-        return Err("history differs from the writer schema".into());
-    }
-    Ok(parsed)
-}
-
-fn pending(
-    output: &AnchoredDir,
-    operation: Ulid,
-) -> Result<Option<(PendingReceipt, Fingerprint, File)>> {
-    let (bytes, fingerprint, file) = record_bytes(output, &format!("prepare-{operation}.json"))?;
-    if serde_json::from_slice::<LegacyReceipt>(&bytes)
-        .is_ok_and(|legacy| legacy.version == 1 && legacy.operation == operation.to_string())
-    {
-        return Ok(None);
-    }
-    let pending: PendingReceipt = record(&bytes)?;
-    if pending.version != 2 || pending.completed || pending.operation != operation.to_string() {
-        return Err("unknown pending history schema or operation".into());
-    }
-    Ok(Some((pending, fingerprint, file)))
-}
-
-fn completed(
-    output: &AnchoredDir,
-    operation: Ulid,
-    pending: &PendingReceipt,
-    pending_pin: &Fingerprint,
-) -> Result<(Fingerprint, File)> {
-    if !output.is_proven_absent(&format!("stage-complete-{operation}.json"))? {
-        return Err("completion publication is uncertain".into());
-    }
-    let (bytes, completion_pin, completion_file) =
-        record_bytes(output, &format!("complete-{operation}.json"))?;
-    let completion: CompletionReceipt = record(&bytes)?;
-    if completion.version != 2
-        || !completion.completed
-        || completion.operation != operation.to_string()
-        || completion.pending != *pending_pin
-    {
-        return Err("completion does not bind an exact version-2 pending receipt".into());
-    }
-    archive::check_component(&pending.archive_name)?;
-    if !pending.archive_name.ends_with(".zip") {
-        return Err("completion does not name a ZIP".into());
-    }
-    Ok((completion_pin, completion_file))
-}
-
 fn history_operation(name: &str) -> Option<Ulid> {
     let token = name
         .strip_prefix("prepare-")
@@ -158,56 +71,6 @@ fn names(output: &AnchoredDir) -> Result<BTreeSet<String>> {
         names.insert(name);
     }
     Ok(names)
-}
-
-fn recorded_selection(save: &Save) -> bool {
-    let path = match save {
-        Save::Inside { path, .. } if path.starts_with("game/") => path,
-        Save::Outside { path, .. } if path == "external" || path.starts_with("external/") => path,
-        _ => return false,
-    };
-    archive::Budget::default().charge(path).is_ok()
-        && path
-            .split('/')
-            .all(|part| archive::check_component(part).is_ok())
-}
-
-fn verified_save(output: &AnchoredDir, item: &Completed) -> Result<(File, VerifiedArchive)> {
-    let record = &item.record;
-    let file = open_file(output, &record.archive_name)?;
-    let (actual, bytes) = read_open_regular(&file)?;
-    if actual != record.archive {
-        return Err("archive identity or bytes differ from completion".into());
-    }
-    let (origin, expected) = match &record.save {
-        Save::Inside { path, .. } => {
-            let relative = path
-                .strip_prefix("game/")
-                .ok_or("missing in-game save scope")?;
-            (
-                LocalSaveOrigin::InsideGame(relative),
-                SaveNeed::InsideGameFromHistory(relative.to_owned()),
-            )
-        }
-        Save::Outside { .. } => (
-            LocalSaveOrigin::External,
-            SaveNeed::ChooseExternalDestination,
-        ),
-        _ => return Err("save-only completion has no selected save".into()),
-    };
-    let (verified, needs) = reinstall_archive::read_saved(
-        Some(&record.archive.sha256),
-        Some(&bytes),
-        Some(LocalHistory {
-            archive_sha256: &record.archive.sha256,
-            origin,
-        }),
-        ExternalDestination::Unchosen,
-    )?;
-    if needs.new_game || needs.save != expected {
-        return Err("completed archive is not the recorded save-only payload".into());
-    }
-    Ok((file, verified))
 }
 
 /// Read a suggestion for this exact ordinary installation and selected original
@@ -304,7 +167,7 @@ pub fn suggest(installation: &Path, original_game: &Path) -> Result<Option<Sugge
         if record.mode != Mode::SaveOnly {
             continue;
         }
-        let Ok((pin, verified)) = verified_save(&output, item) else {
+        let Ok((pin, _, verified)) = verified_archive(&output, item) else {
             rejected.push(item);
             continue;
         };

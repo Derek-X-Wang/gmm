@@ -416,6 +416,19 @@ impl AnchoredDir {
             "source identity changed before native rename {from_name:?} -> {to_name:?}"
         );
 
+        self.rename_held_no_overwrite(&source, to_name)
+    }
+
+    /// The same anchored no-replace operation on a caller-held source handle.
+    /// The caller must have opened and verified this exact source relative to
+    /// this directory, with DELETE access. Keep its write/delete exclusion
+    /// across publication and final reopen.
+    pub fn rename_held_no_overwrite(
+        &self,
+        source: &File,
+        to_name: &str,
+    ) -> Result<(), RenameError> {
+        require_simple_name(to_name).expect("valid target name");
         let target_wide: Vec<u16> = OsStr::new(to_name).encode_wide().collect();
         let name_bytes = target_wide.len() * size_of::<u16>();
         let name_len = u32::try_from(name_bytes).expect("target name length fits u32");
