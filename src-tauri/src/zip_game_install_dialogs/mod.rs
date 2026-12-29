@@ -21,6 +21,8 @@ use crate::command_error::{CommandError, CommandResult};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
 use crate::zip_game_install::{self, InstallationView};
 
+mod parent_picker;
+
 static ACTIVE: Mutex<()> = Mutex::new(());
 
 /// Start a fresh native install from the actual calling main window, on a
@@ -28,9 +30,19 @@ static ACTIVE: Mutex<()> = Mutex::new(());
 pub async fn install<R: Runtime>(
     window: &WebviewWindow<R>,
 ) -> CommandResult<Option<InstallationView>> {
+    install_with_parent_hint(window, None).await
+}
+
+/// Rust-only entry for a future preference caller. The suggested directory is
+/// checked on the worker under the interaction gate and only affects where the
+/// parent picker opens. The existing unhinted entry keeps its ordinary picker.
+pub async fn install_with_parent_hint<R: Runtime>(
+    window: &WebviewWindow<R>,
+    starting_directory: Option<PathBuf>,
+) -> CommandResult<Option<InstallationView>> {
     let window = window.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        Flow::begin(NativeDialogs(&window), &ACTIVE)?.install()
+        Flow::begin(NativeDialogs(&window), &ACTIVE)?.install(starting_directory)
     })
     .await
     .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
@@ -60,7 +72,7 @@ struct Ticket {
 
 enum Prompt {
     Source,
-    Parent,
+    Parent(Option<PathBuf>),
     Confirm(String),
     Executable(PathBuf),
 }
@@ -127,12 +139,17 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         }
     }
 
-    fn install(mut self) -> CommandResult<Option<InstallationView>> {
+    fn install(
+        mut self,
+        starting_directory: Option<PathBuf>,
+    ) -> CommandResult<Option<InstallationView>> {
         let Some(source) = self.pick(Prompt::Source)? else {
             return Ok(None);
         };
         let inspection = zip_game_install::inspect(&source)?;
-        let Some(parent) = self.pick(Prompt::Parent)? else {
+        let hint =
+            starting_directory.and_then(zip_game_install::picker_locations::validated_directory);
+        let Some(parent) = self.pick(Prompt::Parent(hint))? else {
             return Ok(None);
         };
         let plan = zip_game_install::plan_install(&inspection, &parent)?;
@@ -297,6 +314,10 @@ impl<R: Runtime> Dialogs for NativeDialogs<'_, R> {
                     deliver(confirm_install(&window, ticket, message));
                     return;
                 }
+                if let Prompt::Parent(Some(ref directory)) = prompt {
+                    deliver(parent_picker::pick(&window, ticket, directory).map(Answer::Path));
+                    return;
+                }
                 // The locked Windows plugin obtains the same raw window handle
                 // as hwnd(); resolve it on the owner thread and recheck after
                 // set_parent. The picker callback is checked again by Flow.
@@ -310,7 +331,7 @@ impl<R: Runtime> Dialogs for NativeDialogs<'_, R> {
                         .set_title("Choose a local ZIP")
                         .add_filter("ZIP archive", &["zip"])
                         .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
-                    Prompt::Parent => file
+                    Prompt::Parent(None) => file
                         .set_title("Choose the parent of the new installation folder")
                         .pick_folder(move |path| deliver(local_path(path).map(Answer::Path))),
                     Prompt::Executable(content) => file
@@ -318,7 +339,7 @@ impl<R: Runtime> Dialogs for NativeDialogs<'_, R> {
                         .set_directory(content)
                         .add_filter("Executable", &["exe"])
                         .pick_file(move |path| deliver(local_path(path).map(Answer::Path))),
-                    Prompt::Confirm(_) => {
+                    Prompt::Confirm(_) | Prompt::Parent(Some(_)) => {
                         deliver(Err(CommandError::other("unexpected ZIP dialog prompt")))
                     }
                 }

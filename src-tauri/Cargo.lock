@@ -1581,6 +1581,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ulid",
+ "windows 0.61.3",
  "windows-sys 0.59.0",
  "winreg",
  "zip 2.4.2",

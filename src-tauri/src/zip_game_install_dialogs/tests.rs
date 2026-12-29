@@ -63,13 +63,13 @@ impl Fixture {
         Flow::begin(
             Fake::new(|ticket, prompt| match prompt {
                 Prompt::Source => path_reply(ticket, Some(self.source.clone())),
-                Prompt::Parent => path_reply(ticket, Some(self.parent.clone())),
+                Prompt::Parent(None) => path_reply(ticket, Some(self.parent.clone())),
                 Prompt::Confirm(message) => confirm(ticket, &message),
-                Prompt::Executable(_) => panic!("unexpected EXE picker"),
+                Prompt::Executable(_) | Prompt::Parent(Some(_)) => panic!("unexpected picker"),
             }),
             &self.gate,
         )?
-        .install()
+        .install(None)
     }
 
     fn install(&self) -> InstallationView {
@@ -159,6 +159,71 @@ fn exact_native_confirmation_consumes_the_displayed_plan_once() {
 }
 
 #[test]
+fn valid_parent_hint_does_not_replace_the_actual_chosen_parent() {
+    let fixture = Fixture::new(&[("app.exe", b"inert")]);
+    let previous = Fixture::new(&[("old.txt", b"inert")]);
+    let displayed = RefCell::new(None);
+    let result = Flow::begin(
+        Fake::new(|ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(hint) => {
+                assert_eq!(hint, Some(previous.parent.clone()));
+                path_reply(ticket, Some(fixture.parent.clone()))
+            }
+            Prompt::Confirm(message) => {
+                let destination = shown_destination(&message);
+                assert_eq!(destination.parent(), Some(fixture.parent.as_path()));
+                *displayed.borrow_mut() = Some(destination);
+                confirmed(ticket, true)
+            }
+            Prompt::Executable(_) => panic!("unexpected EXE picker"),
+        }),
+        &fixture.gate,
+    )
+    .unwrap()
+    .install(Some(previous.parent.clone()))
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.installation(), displayed.into_inner().unwrap());
+    assert_eq!(
+        zip_game_install::reopen(result.installation())
+            .unwrap()
+            .selected(),
+        Some("app.exe")
+    );
+    fixture.assert_preserved(1);
+    previous.assert_preserved(0);
+}
+
+#[test]
+fn invalid_parent_hint_uses_the_ordinary_picker_and_cancel_stops() {
+    let fixture = Fixture::new(&[("app.exe", b"inert")]);
+    let previous = Fixture::new(&[("old.txt", b"inert")]);
+    for (hint, expected) in [
+        (fixture.parent.join("missing"), None),
+        (previous.parent.clone(), Some(previous.parent.clone())),
+    ] {
+        let result = Flow::begin(
+            Fake::new(|ticket, prompt| match prompt {
+                Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+                Prompt::Parent(hint) => {
+                    assert_eq!(hint, expected);
+                    path_reply(ticket, None)
+                }
+                _ => panic!("the install continued after parent cancellation"),
+            }),
+            &fixture.gate,
+        )
+        .unwrap()
+        .install(Some(hint))
+        .unwrap();
+        assert!(result.is_none());
+        fixture.assert_preserved(0);
+        previous.assert_preserved(0);
+    }
+}
+
+#[test]
 fn cancel_at_each_prompt_writes_nothing_and_a_fresh_retry_works() {
     let fixture = Fixture::new(&[("app.exe", b"inert")]);
     for stop in 0..3 {
@@ -169,9 +234,9 @@ fn cancel_at_each_prompt_writes_nothing_and_a_fresh_retry_works() {
                 step += 1;
                 match prompt {
                     Prompt::Source if current == stop => path_reply(ticket, None),
-                    Prompt::Parent if current == stop => path_reply(ticket, None),
+                    Prompt::Parent(None) if current == stop => path_reply(ticket, None),
                     Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
-                    Prompt::Parent => path_reply(ticket, Some(fixture.parent.clone())),
+                    Prompt::Parent(None) => path_reply(ticket, Some(fixture.parent.clone())),
                     Prompt::Confirm(_) if current == stop => confirmed(ticket, false),
                     _ => panic!("the dialog sequence continued after cancellation"),
                 }
@@ -179,7 +244,7 @@ fn cancel_at_each_prompt_writes_nothing_and_a_fresh_retry_works() {
             &fixture.gate,
         )
         .unwrap()
-        .install()
+        .install(None)
         .unwrap();
         assert!(canceled.is_none());
         assert_eq!(step, stop + 1);
@@ -215,17 +280,17 @@ fn stale_cross_window_and_duplicate_prompt_replies_cannot_install() {
     let result = Flow::begin(
         Fake::new(|ticket, prompt| match prompt {
             Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
-            Prompt::Parent => {
+            Prompt::Parent(None) => {
                 prior.set(Some(ticket));
                 path_reply(ticket, Some(fixture.parent.clone()))
             }
             Prompt::Confirm(_) => confirmed(prior.get().unwrap(), true),
-            Prompt::Executable(_) => panic!("unexpected EXE picker"),
+            Prompt::Executable(_) | Prompt::Parent(Some(_)) => panic!("unexpected picker"),
         }),
         &fixture.gate,
     )
     .unwrap()
-    .install();
+    .install(None);
     assert!(result.is_err());
     fixture.assert_preserved(0);
     let accepted = Cell::new(None);
@@ -264,12 +329,12 @@ fn overlapping_requests_and_changed_window_are_refused() {
         fn ask(&mut self, ticket: Ticket, prompt: Prompt) -> CommandResult<Reply> {
             Ok(match prompt {
                 Prompt::Source => path_reply(ticket, Some(self.fixture.source.clone())),
-                Prompt::Parent => path_reply(ticket, Some(self.fixture.parent.clone())),
+                Prompt::Parent(None) => path_reply(ticket, Some(self.fixture.parent.clone())),
                 Prompt::Confirm(_) => {
                     self.window += 1;
                     confirmed(ticket, true)
                 }
-                Prompt::Executable(_) => panic!("unexpected EXE picker"),
+                Prompt::Executable(_) | Prompt::Parent(Some(_)) => panic!("unexpected picker"),
             })
         }
     }
@@ -282,7 +347,7 @@ fn overlapping_requests_and_changed_window_are_refused() {
         &fixture.gate,
     )
     .unwrap()
-    .install()
+    .install(None)
     .is_err());
     fixture.assert_preserved(0);
     fixture.install();
