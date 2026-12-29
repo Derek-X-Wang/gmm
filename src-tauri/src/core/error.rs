@@ -30,6 +30,8 @@ pub enum SurfaceFailureKind {
     ZipReceiptMalformed,
     ZipReceiptStale,
     ZipReceiptUnreadable,
+    ZipSelectionOccupied,
+    ZipSelectionUncertain,
     Other,
 }
 

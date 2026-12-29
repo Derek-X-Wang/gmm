@@ -33,6 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ARCHIVE: &str = "archive.zip";
 const CONTENT: &str = "content";
 pub const STANDALONE_SCOPE: &str = "ordinaryLocalZipInstallV1";
+const SELECTION_SCOPE: &str = "ordinaryLocalZipInitialSelectionV1";
 
 fn surface<T>(result: Result<T>) -> CommandResult<T> {
     result.map_err(|error| CommandError::other(error.to_string()))
@@ -444,13 +445,17 @@ impl InstallationView {
 pub fn reopen(installation: &Path) -> CommandResult<InstallationView> {
     Installed::open(installation)
         .and_then(|installed| InstallationView::read(&installed))
-        .map_err(|error| match error.downcast::<CommandError>() {
-            Ok(classified) => *classified,
-            Err(error) => CommandError {
-                kind: SurfaceFailureKind::ZipReceiptUnreadable,
-                message: error.to_string(),
-            },
-        })
+        .map_err(reopen_error)
+}
+
+fn reopen_error(error: Box<dyn std::error::Error>) -> CommandError {
+    match error.downcast::<CommandError>() {
+        Ok(classified) => *classified,
+        Err(error) => CommandError {
+            kind: SurfaceFailureKind::ZipReceiptUnreadable,
+            message: error.to_string(),
+        },
+    }
 }
 
 /// Refresh the view only if it still describes the same receipt. Selection
@@ -484,4 +489,82 @@ pub fn select(view: &InstallationView, program: &str) -> CommandResult<Installat
         installed.select(program)?;
         InstallationView::read(&installed)
     })())
+}
+
+/// A read-only description of one initial choice. Its digest binds consent to
+/// freshly checked native receipt and candidate evidence. It is not a grant
+/// of filesystem authority and is never deserialized by the backend.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionReview {
+    #[serde(flatten)]
+    view: InstallationView,
+    candidate: String,
+    scope: &'static str,
+    requires_confirmation: bool,
+    confirmation_sha256: String,
+}
+
+impl SelectionReview {
+    fn read(installed: &Installed, program: &str) -> Result<Self> {
+        use SurfaceFailureKind::*;
+        let view = InstallationView::read(installed)?;
+        if view.selected().is_some() {
+            return Err(receipt_failure(
+                ZipSelectionOccupied,
+                "this installation already has a verified selection",
+            ));
+        }
+        let pinned = installed.pin(program)?;
+        let bytes = serde_json::to_vec(&(
+            SELECTION_SCOPE,
+            view.installation(),
+            &view.receipt,
+            view.selected(),
+            &pinned.candidate,
+        ))?;
+        Ok(Self {
+            view,
+            candidate: program.into(),
+            scope: SELECTION_SCOPE,
+            requires_confirmation: true,
+            confirmation_sha256: sha256_hex(&bytes),
+        })
+    }
+}
+
+pub fn plan_selection(installation: &Path, program: &str) -> CommandResult<SelectionReview> {
+    let installed = Installed::open(installation).map_err(reopen_error)?;
+    SelectionReview::read(&installed, program).map_err(reopen_error)
+}
+
+/// Confirm only the exact reviewed initial selection. Keep the receipt and
+/// root pinned across reconstruction and the shared selection writer. The
+/// writer itself rechecks the candidate and current selection, and uses native
+/// create-only publication, so no concurrent choice can be overwritten.
+/// A retained partial selection is unreadable/malformed and vetoes retry.
+pub fn select_confirmed(
+    installation: &Path,
+    program: &str,
+    confirmation: &str,
+) -> CommandResult<InstallationView> {
+    let installed = Installed::open(installation).map_err(reopen_error)?;
+    let review = SelectionReview::read(&installed, program).map_err(reopen_error)?;
+    if !confirmation.eq_ignore_ascii_case(&review.confirmation_sha256) {
+        return Err(CommandError {
+            kind: SurfaceFailureKind::ZipPlanChanged,
+            message: "the confirmed initial selection does not match".into(),
+        });
+    }
+    let uncertain = |message| CommandError {
+        kind: SurfaceFailureKind::ZipSelectionUncertain,
+        message,
+    };
+    let selected = select(&review.view, program).map_err(|error| uncertain(error.message))?;
+    if selected.receipt != review.view.receipt || selected.selected() != Some(program) {
+        return Err(uncertain(
+            "the resulting selection could not be verified".into(),
+        ));
+    }
+    Ok(selected)
 }
