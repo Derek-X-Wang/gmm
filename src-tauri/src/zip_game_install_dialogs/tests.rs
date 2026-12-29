@@ -1,7 +1,10 @@
 use super::*;
+use crate::core::settings;
+use sqlx::SqlitePool;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Cursor, Write as _};
+use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -69,7 +72,7 @@ impl Fixture {
             }),
             &self.gate,
         )?
-        .install(None)
+        .install(None, None)
     }
 
     fn install(&self) -> InstallationView {
@@ -121,6 +124,331 @@ fn shown_destination(message: &str) -> PathBuf {
     let (_, tail) = message.split_once("\n\nDestination:\n").unwrap();
     let (destination, _) = tail.split_once("\n\n").unwrap();
     PathBuf::from(destination)
+}
+
+const INSTALL_PARENT: &str = "zip.lastInstallationParent";
+const ARCHIVE_OUTPUT: &str = "zip.lastArchiveOutputDirectory";
+
+// Use the real Core and a generated database alongside the fake dialogs.
+// These are worker-flow tests, not tests of a desktop or Shell window.
+struct Preferences {
+    core: Core,
+    pool: SqlitePool,
+    _temp: TempDir,
+}
+
+impl Preferences {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let root = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let url = format!("sqlite://{}/gmm.db?mode=rwc", root.display());
+        let (core, pool) = block_on(async {
+            let core = Core::new_without_recovery(root.join("library"), &url)
+                .await
+                .unwrap();
+            let pool = SqlitePool::connect(&url).await.unwrap();
+            (core, pool)
+        });
+        let preferences = Self {
+            core,
+            pool,
+            _temp: temp,
+        };
+        preferences.put(ARCHIVE_OUTPUT, Some("independent archive value"));
+        preferences.put("unrelated.preference", Some("keep"));
+        preferences
+    }
+
+    fn put(&self, key: &str, value: Option<&str>) {
+        block_on(settings::put(&self.pool, key, value)).unwrap();
+    }
+
+    fn rows(&self) -> Vec<(String, Option<String>)> {
+        block_on(
+            sqlx::query_as("SELECT key, value FROM settings ORDER BY key").fetch_all(&self.pool),
+        )
+        .unwrap()
+    }
+
+    fn execute(&self, sql: &str) {
+        block_on(sqlx::query(sql).execute(&self.pool)).unwrap();
+    }
+
+    fn run(
+        &self,
+        fixture: &Fixture,
+        ask: impl FnMut(Ticket, Prompt) -> Reply,
+    ) -> CommandResult<Option<InstallationView>> {
+        Flow::begin(Fake::new(ask), &fixture.gate)?.install(None, Some(&self.core))
+    }
+}
+
+#[test]
+fn managed_hint_is_read_at_parent_prompt_and_only_chosen_parent_is_saved() {
+    let fixture = Fixture::new(&[("app.exe", b"inert")]);
+    let previous = Fixture::new(&[("old.txt", b"inert")]);
+    let preferences = Preferences::new();
+    let initial = preferences.rows();
+    let displayed = RefCell::new(None);
+    let result = preferences
+        .run(&fixture, |ticket, prompt| {
+            assert!(fixture.gate.try_lock().is_err());
+            match prompt {
+                Prompt::Source => {
+                    // A read before the source picker would miss this setting.
+                    preferences.put(INSTALL_PARENT, previous.parent.to_str());
+                    path_reply(ticket, Some(fixture.source.clone()))
+                }
+                Prompt::Parent(hint) => {
+                    assert_eq!(hint, Some(previous.parent.clone()));
+                    path_reply(ticket, Some(fixture.parent.clone()))
+                }
+                Prompt::Confirm(message) => {
+                    assert_eq!(
+                        block_on(settings::get(&preferences.pool, INSTALL_PARENT)).unwrap(),
+                        Some(previous.parent.to_str().unwrap().to_owned())
+                    );
+                    fixture.assert_preserved(0);
+                    let destination = shown_destination(&message);
+                    assert_eq!(destination.parent(), Some(fixture.parent.as_path()));
+                    *displayed.borrow_mut() = Some(destination);
+                    confirmed(ticket, true)
+                }
+                Prompt::Executable(_) => panic!("unexpected EXE picker"),
+            }
+        })
+        .unwrap()
+        .unwrap();
+    assert!(fixture.gate.try_lock().is_ok());
+    assert_eq!(result.installation(), displayed.into_inner().unwrap());
+    assert_eq!(
+        zip_game_install::reopen(result.installation())
+            .unwrap()
+            .selected(),
+        Some("app.exe")
+    );
+    let mut expected = initial;
+    expected.push((
+        INSTALL_PARENT.to_owned(),
+        fixture.parent.to_str().map(str::to_owned),
+    ));
+    expected.sort();
+    assert_eq!(preferences.rows(), expected);
+    fixture.assert_preserved(1);
+    previous.assert_preserved(0);
+}
+
+#[test]
+fn missing_stale_and_unreadable_managed_hints_use_one_unhinted_picker() {
+    let fixture = Fixture::new(&[("app.exe", b"inert")]);
+    let preferences = Preferences::new();
+    let stale = fixture.parent.join("missing");
+    for value in [None, stale.to_str()] {
+        if value.is_some() {
+            preferences.put(INSTALL_PARENT, value);
+        }
+        let before = preferences.rows();
+        let mut parents = 0;
+        let result = preferences
+            .run(&fixture, |ticket, prompt| match prompt {
+                Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+                Prompt::Parent(None) => {
+                    parents += 1;
+                    path_reply(ticket, None)
+                }
+                _ => panic!("unexpected prompt after missing or stale hint"),
+            })
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(parents, 1);
+        assert_eq!(preferences.rows(), before);
+    }
+    let before = preferences.rows();
+    preferences.execute("ALTER TABLE settings RENAME TO hidden_settings");
+    assert!(block_on(settings::get(&preferences.pool, INSTALL_PARENT)).is_err());
+    let result = preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(None) => {
+                preferences.execute("ALTER TABLE hidden_settings RENAME TO settings");
+                assert_eq!(preferences.rows(), before);
+                path_reply(ticket, Some(fixture.parent.clone()))
+            }
+            Prompt::Confirm(_) => confirmed(ticket, true),
+            _ => panic!("unexpected prompt after failed hint read"),
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.installation().parent(),
+        Some(fixture.parent.as_path())
+    );
+    let mut expected = before;
+    expected
+        .iter_mut()
+        .find(|(key, _)| key == INSTALL_PARENT)
+        .unwrap()
+        .1 = fixture.parent.to_str().map(str::to_owned);
+    assert_eq!(preferences.rows(), expected);
+    fixture.assert_preserved(1);
+}
+
+#[test]
+fn managed_preference_is_unchanged_on_cancel_or_source_plan_and_publish_errors() {
+    let fixture = Fixture::new(&[("app.exe", b"inert")]);
+    let previous = Fixture::new(&[("old.txt", b"inert")]);
+    let preferences = Preferences::new();
+    preferences.put(INSTALL_PARENT, previous.parent.to_str());
+    let before = preferences.rows();
+    {
+        let _active = fixture.gate.lock().unwrap();
+        assert!(preferences
+            .run(&fixture, |_, _| panic!("busy interaction opened a dialog"))
+            .is_err());
+        assert_eq!(preferences.rows(), before);
+    }
+    for stop in 0..3 {
+        let mut step = 0;
+        let result = preferences
+            .run(&fixture, |ticket, prompt| {
+                let current = step;
+                step += 1;
+                match prompt {
+                    Prompt::Source if current == stop => path_reply(ticket, None),
+                    Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+                    Prompt::Parent(hint) => {
+                        assert_eq!(hint, Some(previous.parent.clone()));
+                        path_reply(ticket, (current != stop).then(|| fixture.parent.clone()))
+                    }
+                    Prompt::Confirm(_) if current == stop => confirmed(ticket, false),
+                    _ => panic!("continued after cancellation"),
+                }
+            })
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(step, stop + 1);
+        assert_eq!(preferences.rows(), before);
+        fixture.assert_preserved(0);
+    }
+    assert!(preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source =>
+                path_reply(ticket, Some(fixture.source.with_file_name("missing.zip"))),
+            _ => panic!("continued after source failure"),
+        })
+        .is_err());
+    assert_eq!(preferences.rows(), before);
+    assert!(preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(_) => path_reply(ticket, Some(fixture.parent.join("missing"))),
+            _ => panic!("continued after plan failure"),
+        })
+        .is_err());
+    assert_eq!(preferences.rows(), before);
+    fixture.assert_preserved(0);
+    assert!(preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(_) => path_reply(ticket, Some(fixture.parent.clone())),
+            Prompt::Confirm(_) => {
+                fs::write(&fixture.source, b"changed source").unwrap();
+                confirmed(ticket, true)
+            }
+            _ => panic!("unexpected prompt"),
+        })
+        .is_err());
+    fs::write(&fixture.source, &fixture.original).unwrap();
+    assert_eq!(preferences.rows(), before);
+    fixture.assert_preserved(0);
+    assert!(preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(_) => path_reply(ticket, Some(fixture.parent.clone())),
+            Prompt::Confirm(message) => {
+                let occupied = shown_destination(&message);
+                fs::create_dir(&occupied).unwrap();
+                fs::write(occupied.join("sentinel.txt"), b"keep").unwrap();
+                confirmed(ticket, true)
+            }
+            _ => panic!("unexpected prompt"),
+        })
+        .is_err());
+    assert_eq!(preferences.rows(), before);
+    fixture.assert_preserved(1);
+    let occupied = fs::read_dir(&fixture.parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("sentinel.txt").exists())
+        .unwrap();
+    assert_eq!(fs::read(occupied.join("sentinel.txt")).unwrap(), b"keep");
+    previous.assert_preserved(0);
+}
+
+#[test]
+fn managed_store_failure_keeps_verified_install_and_exe_choice_does_not_save_parent() {
+    let fixture = Fixture::new(&[("one.exe", b"one"), ("two.exe", b"two")]);
+    let previous = Fixture::new(&[("old.txt", b"inert")]);
+    let preferences = Preferences::new();
+    preferences.put(INSTALL_PARENT, previous.parent.to_str());
+    let before = preferences.rows();
+    preferences.execute("CREATE TRIGGER fail_parent_write BEFORE INSERT ON settings WHEN NEW.key = 'zip.lastInstallationParent' BEGIN SELECT RAISE(ABORT, 'generated write failure'); END");
+    assert!(block_on(settings::put(
+        &preferences.pool,
+        INSTALL_PARENT,
+        fixture.parent.to_str()
+    ))
+    .is_err());
+    let installed = preferences
+        .run(&fixture, |ticket, prompt| match prompt {
+            Prompt::Source => path_reply(ticket, Some(fixture.source.clone())),
+            Prompt::Parent(hint) => {
+                assert_eq!(hint, Some(previous.parent.clone()));
+                path_reply(ticket, Some(fixture.parent.clone()))
+            }
+            Prompt::Confirm(_) => confirmed(ticket, true),
+            _ => panic!("unexpected prompt"),
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        installed.installation().parent(),
+        Some(fixture.parent.as_path())
+    );
+    assert_eq!(
+        zip_game_install::reopen(installed.installation())
+            .unwrap()
+            .selected(),
+        None
+    );
+    assert_eq!(preferences.rows(), before);
+    preferences.execute("DROP TRIGGER fail_parent_write");
+    for candidate in [None, Some("two.exe")] {
+        let view = Flow::begin(
+            Fake::new(|ticket, prompt| match prompt {
+                Prompt::Executable(root) => {
+                    path_reply(ticket, candidate.map(|name| root.join(name)))
+                }
+                _ => panic!("unexpected prompt"),
+            }),
+            &fixture.gate,
+        )
+        .unwrap()
+        .choose_executable(&installed)
+        .unwrap();
+        assert_eq!(view.selected(), candidate);
+        assert_eq!(preferences.rows(), before);
+    }
+    assert_eq!(
+        zip_game_install::reopen(installed.installation())
+            .unwrap()
+            .selected(),
+        Some("two.exe")
+    );
+    assert_eq!(preferences.rows(), before);
+    fixture.assert_preserved(1);
+    previous.assert_preserved(0);
 }
 
 #[test]
@@ -181,7 +509,7 @@ fn valid_parent_hint_does_not_replace_the_actual_chosen_parent() {
         &fixture.gate,
     )
     .unwrap()
-    .install(Some(previous.parent.clone()))
+    .install(Some(previous.parent.clone()), None)
     .unwrap()
     .unwrap();
     assert_eq!(result.installation(), displayed.into_inner().unwrap());
@@ -215,7 +543,7 @@ fn invalid_parent_hint_uses_the_ordinary_picker_and_cancel_stops() {
             &fixture.gate,
         )
         .unwrap()
-        .install(Some(hint))
+        .install(Some(hint), None)
         .unwrap();
         assert!(result.is_none());
         fixture.assert_preserved(0);
@@ -244,7 +572,7 @@ fn cancel_at_each_prompt_writes_nothing_and_a_fresh_retry_works() {
             &fixture.gate,
         )
         .unwrap()
-        .install(None)
+        .install(None, None)
         .unwrap();
         assert!(canceled.is_none());
         assert_eq!(step, stop + 1);
@@ -290,7 +618,7 @@ fn stale_cross_window_and_duplicate_prompt_replies_cannot_install() {
         &fixture.gate,
     )
     .unwrap()
-    .install(None);
+    .install(None, None);
     assert!(result.is_err());
     fixture.assert_preserved(0);
     let accepted = Cell::new(None);
@@ -347,7 +675,7 @@ fn overlapping_requests_and_changed_window_are_refused() {
         &fixture.gate,
     )
     .unwrap()
-    .install(None)
+    .install(None, None)
     .is_err());
     fixture.assert_preserved(0);
     fixture.install();
