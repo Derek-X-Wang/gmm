@@ -1,4 +1,4 @@
-//! Generated receipts and a recording handoff. No EXE in these tests is run.
+//! Generated receipts, recording adapters and a sealed inert Windows fixture.
 
 use super::*;
 use crate::zip_game_install::{inspect, install, plan_install, reopen, select};
@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
+use super::super::windows_files;
+mod native;
+#[path = "../../../tests/support/windows_process.rs"]
+mod windows_process;
+#[path = "../../../tests/support/windows_spawn.rs"]
+mod windows_spawn;
+
 // The original recording-only handoff has no process observations at all.
 impl OwnedDrain for Arc<()> {
     fn observe(&self) -> Result<Drain> {
@@ -17,10 +24,9 @@ impl OwnedDrain for Arc<()> {
     }
 }
 
-// Generated observations from the same retained fixture, following the closed
-// #551/#552 root/helper protocol. Real native handles and queries are a future
-// adapter dependency. No process is started by these unit tests.
-#[derive(Clone, Copy)]
+// The same accounting predicate is exercised by generated samples and the
+// native fixture's independent process-handle and Job observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Sample {
     root_exited: bool,
     helper_exited: bool,
@@ -34,12 +40,32 @@ const HELPER_ACTIVE: Sample = Sample {
     active: 1,
     total: 2,
 };
+const BOTH_ACTIVE: Sample = Sample {
+    root_exited: false,
+    helper_exited: false,
+    active: 2,
+    total: 2,
+};
 const DRAINED: Sample = Sample {
     root_exited: true,
     helper_exited: true,
     active: 0,
     total: 2,
 };
+
+impl Sample {
+    fn drain(self) -> Result<Drain> {
+        let known_active = u32::from(!self.root_exited) + u32::from(!self.helper_exited);
+        if self.total != 2 || self.active != known_active {
+            return Err("contradictory fixture accounting".into());
+        }
+        Ok(if self.root_exited && self.helper_exited {
+            Drain::Drained
+        } else {
+            Drain::Active
+        })
+    }
+}
 
 struct GeneratedSession(Arc<Mutex<VecDeque<Option<Sample>>>>);
 
@@ -52,15 +78,7 @@ impl OwnedDrain for GeneratedSession {
             .pop_front()
             .flatten()
             .ok_or("lost fixture observation")?;
-        let known_active = u32::from(!sample.root_exited) + u32::from(!sample.helper_exited);
-        if sample.total != 2 || sample.active != known_active {
-            return Err("contradictory fixture accounting".into());
-        }
-        Ok(if sample.root_exited && sample.helper_exited {
-            Drain::Drained
-        } else {
-            Drain::Active
-        })
+        sample.drain()
     }
 }
 
@@ -617,28 +635,93 @@ fn managed_play_lost_reservation_response_cannot_start_or_recover_by_retry() {
 
 #[test]
 fn managed_play_rechecks_held_evidence_after_preliminary_drain() {
-    struct ChangedSelection(PathBuf);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ChangedSelection {
+        root: PathBuf,
+        change_at: usize,
+        calls: Arc<AtomicUsize>,
+    }
+    fn change_selection(path: &Path) -> Result<()> {
+        let root = windows_files::AnchoredDir::open(path)?;
+        private::write_file(&root, super::super::receipt::SELECTION, b"{}")?;
+        Ok(())
+    }
     impl OwnedDrain for ChangedSelection {
         fn observe(&self) -> Result<Drain> {
-            let root = super::super::windows_files::AnchoredDir::open(&self.0)?;
-            private::write_file(&root, super::super::receipt::SELECTION, b"{}")?;
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.change_at {
+                change_selection(&self.root)?;
+            }
+            // In particular call two succeeds if call one changed the file.
+            // The create-only write can no longer mask a missing recheck.
             Ok(Drain::Drained)
         }
     }
-    let fixture = Fixture::sole();
-    let sessions = PlaySessions::default();
-    let reservation = sessions.reserve_play(&fixture.view).unwrap();
-    sessions
-        .handoff_fixture(&reservation, |_| {
-            Ok(Box::new(ChangedSelection(fixture.root().to_owned())))
-        })
-        .unwrap();
-    assert!(sessions
-        .with_owner(&reservation, Owner::observe_completion)
-        .is_err());
-    assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
-    assert!(sessions
-        .with_owner(&reservation, Owner::observe_completion)
-        .is_err());
-    assert!(sessions.reserve_play(&fixture.view).is_err());
+    for change_at in 0..=2 {
+        let fixture = Fixture::sole();
+        let sessions = PlaySessions::default();
+        let reservation = sessions.reserve_play(&fixture.view).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        sessions
+            .handoff_fixture(&reservation, |_| {
+                Ok(Box::new(ChangedSelection {
+                    root: fixture.root().to_owned(),
+                    change_at,
+                    calls: Arc::clone(&calls),
+                }))
+            })
+            .unwrap();
+        if change_at == 0 {
+            change_selection(fixture.root()).unwrap();
+        }
+        let error = sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .unwrap_err();
+        assert_eq!(error, reopen(fixture.root()).unwrap_err());
+        assert_eq!(
+            error.kind,
+            crate::core::error::SurfaceFailureKind::ZipReceiptMalformed
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), change_at);
+        assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+        let refusal = sessions
+            .with_owner(&reservation, Owner::observe_completion)
+            .unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "ZIP Play has no unsettled retained process owner"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), change_at);
+        assert!(sessions.reserve_play(&fixture.view).is_err());
+    }
+}
+
+#[test]
+fn fixture_accounting_requires_both_positive_exit_states_and_exact_counts() {
+    for root_exited in [false, true] {
+        for helper_exited in [false, true] {
+            for total in 0..=3 {
+                for active in 0..=3 {
+                    let sample = Sample {
+                        root_exited,
+                        helper_exited,
+                        total,
+                        active,
+                    };
+                    let expected = match (root_exited, helper_exited, total, active) {
+                        (true, true, 2, 0) => Ok(Drain::Drained),
+                        (true, false, 2, 1) | (false, true, 2, 1) | (false, false, 2, 2) => {
+                            Ok(Drain::Active)
+                        }
+                        _ => Err("contradictory fixture accounting"),
+                    };
+                    assert_eq!(
+                        sample.drain().map_err(|error| error.to_string()),
+                        expected.map_err(str::to_owned)
+                    );
+                }
+            }
+        }
+    }
 }
