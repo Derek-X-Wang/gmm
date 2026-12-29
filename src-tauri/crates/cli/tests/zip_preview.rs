@@ -1181,7 +1181,7 @@ fn binary_selection_requires_unmodified_receipt_and_candidate_identity() {
         fixture.unchanged(&args, false, 2)["kind"],
         "zipReceiptStale"
     );
-    assert!(!child.join("zip-selection-v1.json").exists());
+    assert!(!child.join("zip-selection-v1.json").try_exists().unwrap());
     // Independently reviewed second candidate remains selectable only after a
     // fresh exact plan, and even byte-identical receipt replacement is refused.
     let second = selection_plan(&fixture, &child, "bin/b.exe", 0);
@@ -1202,7 +1202,7 @@ fn binary_selection_requires_unmodified_receipt_and_candidate_identity() {
         selection_plan(&fixture, &child, "bin/b.exe", 0)["confirmationSha256"],
         second["confirmationSha256"]
     );
-    assert!(!child.join("zip-selection-v1.json").exists());
+    assert!(!child.join("zip-selection-v1.json").try_exists().unwrap());
 }
 
 #[cfg(windows)]
