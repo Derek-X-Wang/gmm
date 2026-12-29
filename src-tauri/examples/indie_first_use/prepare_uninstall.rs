@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 pub enum SaveKnowledge<'a> {
     Unknown,
+    // Trusted knowledge from the closed fixture that created every save.
+    // It is not a disk scan or an inference from an absent directory.
     ConfirmedNone,
     Selected(&'a str),
 }
@@ -98,7 +100,9 @@ pub fn prepare(
     // The review is tied to the capture made before the callback, including
     // live bytes and identities. Consent alone can never renew that capture.
     guard.recheck(preparation.current()?)?;
-    preparation.run(guard, checkpoint, |mut publication, guard| {
+    let checkpoint = std::cell::RefCell::new(checkpoint);
+    let archive_checkpoint = |phase, name: &str| checkpoint.borrow_mut()(phase, name);
+    preparation.run(guard, archive_checkpoint, |mut publication, guard| {
         publication._pending.rewind()?;
         publication.stage.rewind()?;
         let (expected_pending, bytes) = read_open_regular(&publication._pending)?;
@@ -128,13 +132,29 @@ pub fn prepare(
         // against the exact completed pair and retain all pins through notice.
         let (_file, bytes, _verified) = completed_archive::verified_archive(output, &item)?;
         guard.recheck_completed(preparation.current()?, &item.record.archive, &bytes)?;
-        notify(VerifiedBackup {
+        let notice = VerifiedBackup {
             destination: request.destination.to_owned(),
             mode: item.record.mode,
             save: item.record.save.clone(),
             operation,
             archive: item.record.archive.clone(),
-        });
+        };
+        // All receipt, archive and live inventory reads above have completed.
+        // Exercise owner loss at this exact boundary while the pins stay held.
+        checkpoint.borrow_mut()(
+            Checkpoint::BeforeNotice,
+            &format!("complete-{operation}.json"),
+        )?;
+        if confirmed_save(&install.root.dir, scope)? != initial.save {
+            return Err("save scope changed before notification".into());
+        }
+        // Reobserve the original retained owner, lock and generation after
+        // the independent reads and fresh selected scope check. No further
+        // file verification or callback intervenes before the notice.
+        if fence.session(request.installation)? != initial.session {
+            return Err("session changed before notification".into());
+        }
+        notify(notice);
         Ok(())
     })
 }

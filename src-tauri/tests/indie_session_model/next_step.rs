@@ -15,6 +15,7 @@ pub(super) enum Case {
     Refusals,
     OwnerLoss,
     LossAfterCompletion,
+    LossBeforeNotice,
 }
 
 impl Case {
@@ -69,7 +70,10 @@ pub(super) fn after_drain(
     let existing = read_file(&output.join("existing.zip"));
     if case == Case::Refusals {
         refusals(child, output, observe);
-    } else if matches!(case, Case::OwnerLoss | Case::LossAfterCompletion) {
+    } else if matches!(
+        case,
+        Case::OwnerLoss | Case::LossAfterCompletion | Case::LossBeforeNotice
+    ) {
         owner_loss(case, child, output, observe, lock);
     } else {
         success(case, child, output, image, observe, lock);
@@ -322,6 +326,7 @@ fn owner_loss(
 ) {
     let destination = output.join("lost.zip");
     let completion = RefCell::new(None::<String>);
+    let mut reached_notice_boundary = false;
     let error = prepare_uninstall::prepare(
         case.request(child, &destination),
         |path| {
@@ -343,6 +348,19 @@ fn owner_loss(
                     drop(lock.borrow_mut().take().unwrap());
                 }
             }
+            if phase == Checkpoint::BeforeNotice && case == Case::LossBeforeNotice {
+                assert_eq!(completion.borrow().as_deref(), Some(name));
+                assert!(output.join(name).is_file());
+                let pending = name.replacen("complete-", "prepare-", 1);
+                // These three exact final files are still pinned at the
+                // boundary after all independent verification has succeeded.
+                for path in [&destination, &output.join(name), &output.join(pending)] {
+                    assert!(fs::OpenOptions::new().write(true).open(path).is_err());
+                }
+                reached_notice_boundary = true;
+                evidence("prepare-uninstall final reads finished; releasing original owner before notice");
+                drop(lock.borrow_mut().take().unwrap());
+            }
             Ok(())
         },
         |_| panic!("lost owner reached next step"),
@@ -352,15 +370,32 @@ fn owner_loss(
         .to_string()
         .contains("held archive observation refused"));
     let completion = completion.into_inner().unwrap();
+    assert_eq!(reached_notice_boundary, case == Case::LossBeforeNotice);
     assert_eq!(
         output.join(&completion).is_file(),
-        case == Case::LossAfterCompletion
+        matches!(case, Case::LossAfterCompletion | Case::LossBeforeNotice)
     );
     assert_eq!(
         output.join(format!("stage-{completion}")).is_file(),
         case == Case::OwnerLoss
     );
     assert!(reinstall_archive::read(&fs::read(&destination).unwrap()).is_ok());
+    if case == Case::LossBeforeNotice {
+        let operation = completion
+            .strip_prefix("complete-")
+            .unwrap()
+            .strip_suffix(".json")
+            .unwrap();
+        let (pending, bytes) = read_file(&output.join(format!("prepare-{operation}.json")));
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["archive"], json!(read_file(&destination).0));
+        assert_eq!(record["operation"], operation);
+        assert_eq!(record["completed"], false);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(output.join(&completion)).unwrap()).unwrap(),
+            json!({"version": 2, "completed": true, "operation": operation, "pending": pending})
+        );
+    }
     let before = names(output);
     assert!(prepare_uninstall::prepare(
         case.request(child, &output.join("after-loss.zip")),
@@ -405,4 +440,9 @@ fn prepare_uninstall_refuses_active_writer_and_owner_loss_before_final_completio
 #[test]
 fn prepare_uninstall_refuses_owner_loss_after_completion_before_notification() {
     held_case("save-only", false, Some(Case::LossAfterCompletion));
+}
+
+#[test]
+fn prepare_uninstall_refuses_owner_loss_after_final_reads_before_notification() {
+    held_case("save-only", false, Some(Case::LossBeforeNotice));
 }

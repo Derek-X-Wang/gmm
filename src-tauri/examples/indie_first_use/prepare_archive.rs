@@ -159,6 +159,8 @@ pub enum Checkpoint {
     BeforePersist,
     BeforeReadback,
     BeforeFinalRecheck,
+    #[cfg(test)]
+    BeforeNotice,
 }
 
 /// Ordinary command path. The session gate fails before opening even a
