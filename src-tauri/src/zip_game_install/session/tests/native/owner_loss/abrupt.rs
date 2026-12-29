@@ -253,13 +253,11 @@ fn prove(image: &[u8], window: Window) {
     let directory = private::create(&generated, "owner-role").unwrap();
     let pinned = private::fixtures::pin_executable(&directory, OWNER_IMAGE, image).unwrap();
     let owner_image = regular_identity(&pinned).unwrap();
-    let installed = windows_files::AnchoredDir::open(fixture.root()).unwrap();
-    let content = private::open_directory(&installed, "content").unwrap();
-    let selected = private::open_file(&content, IMAGE).unwrap();
-    let (selected_fingerprint, selected_bytes) = read_open_regular(&selected).unwrap();
-    assert_eq!(selected_bytes.as_slice(), image);
-    drop(selected_bytes);
-    let selected_image = selected_fingerprint.identity;
+    // Ordinary installed payload uses the canonical receipt/selection pin,
+    // not the private-record ACL policy used for the sacrificial owner copy.
+    let watchdog_play = HeldPlay::open(&fixture.view).unwrap();
+    let selected_image = watchdog_play.pinned.candidate.file.identity;
+    fixture_dir(&watchdog_play, selected_image).unwrap();
     assert_ne!(owner_image, selected_image);
     let dir = Path::new(directory.canonical.strip_prefix(r"\\?\").unwrap());
 
@@ -420,8 +418,8 @@ fn prove(image: &[u8], window: Window) {
     assert_eq!(outer.process_counts().unwrap(), (2, 0));
     let (fingerprint, claim) = read_open_regular(&File::open(fixture.claim()).unwrap()).unwrap();
     assert_eq!((fingerprint, &claim), (ready.claim, &ready.claim_bytes));
-    let held = HeldPlay::open(&fixture.view).unwrap();
-    let expected = ClaimEvidence::new(&held, &ready.token);
+    watchdog_play.recheck().unwrap();
+    let expected = ClaimEvidence::new(&watchdog_play, &ready.token);
     assert!(serde_json::from_slice::<ClaimEvidence>(&claim).unwrap() == expected);
     assert_eq!(
         ready.root,
@@ -445,7 +443,10 @@ fn prove(image: &[u8], window: Window) {
         .message
         .contains("reservation already exists"));
     assert!(terminal::reopen_terminal(&fixture.view).is_err());
-    assert_eq!(regular_identity(&selected).unwrap(), selected_image);
+    assert_eq!(
+        regular_identity(&watchdog_play.pinned._file).unwrap(),
+        selected_image
+    );
     assert_eq!(inventory(fixture.root()), before);
     assert_eq!(fs::read(&fixture.source).unwrap(), source);
     evidence(&format!("abrupt-owner window={window:?} exact owner and member exited, unchanged pending denial and payload"));
