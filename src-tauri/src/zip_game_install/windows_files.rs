@@ -416,6 +416,19 @@ impl AnchoredDir {
             "source identity changed before native rename {from_name:?} -> {to_name:?}"
         );
 
+        self.rename_held_no_overwrite(&source, to_name)
+    }
+
+    /// The same anchored no-replace operation on a caller-held source handle.
+    /// The caller must have opened and verified this exact source relative to
+    /// this directory, with DELETE access. Keep its write/delete exclusion
+    /// across publication and final reopen.
+    pub fn rename_held_no_overwrite(
+        &self,
+        source: &File,
+        to_name: &str,
+    ) -> Result<(), RenameError> {
+        require_simple_name(to_name).expect("valid target name");
         let target_wide: Vec<u16> = OsStr::new(to_name).encode_wide().collect();
         let name_bytes = target_wide.len() * size_of::<u16>();
         let name_len = u32::try_from(name_bytes).expect("target name length fits u32");
@@ -536,16 +549,6 @@ pub fn create_pinned(
     name: &str,
     bytes: &[u8],
 ) -> io::Result<(File, Fingerprint)> {
-    create_pinned_with_security(dir, name, bytes, ptr::null())
-}
-
-pub(super) fn create_pinned_with_security(
-    dir: &AnchoredDir,
-    name: &str,
-    bytes: &[u8],
-    security: *const c_void,
-) -> io::Result<(File, Fingerprint)> {
-    require_simple_name(name)?;
     const READ: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     const OPTIONS: u32 =
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
@@ -556,7 +559,7 @@ pub(super) fn create_pinned_with_security(
             FILE_SHARE_READ,
             FILE_CREATE,
             OPTIONS,
-            security,
+            ptr::null(),
         )
         .map_err(ntstatus_to_io)?;
     let created = regular_identity(&writer)?;
@@ -568,14 +571,12 @@ pub(super) fn create_pinned_with_security(
         .nt_open_relative(name, READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPTIONS)
         .map_err(ntstatus_to_io)?;
     drop(writer);
-    let pin = dir
+    let mut pin = dir
         .nt_open_relative(name, READ, FILE_SHARE_READ, OPTIONS)
         .map_err(ntstatus_to_io)?;
     drop(bridge);
     let mut pinned = Vec::new();
-    (&pin)
-        .take(bytes.len() as u64 + 1)
-        .read_to_end(&mut pinned)?;
+    pin.read_to_end(&mut pinned)?;
     if regular_identity(&pin)? != created || pinned != bytes {
         return Err(io::Error::other("pinned file is not the created file"));
     }

@@ -18,8 +18,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -253,18 +253,48 @@ pub fn open_directory(parent: &AnchoredDir, name: &str) -> io::Result<AnchoredDi
 /// Hold a regular file against writing and deletion. Verify its owner and
 /// DACL before the caller reads any bytes through this handle.
 pub fn open_file(parent: &AnchoredDir, name: &str) -> io::Result<File> {
+    open_file_with(parent, name, READ_FILE, FILE_SHARE_READ)
+}
+
+fn open_file_with(parent: &AnchoredDir, name: &str, access: u32, share: u32) -> io::Result<File> {
     require_simple_name(name)?;
     let file = parent
-        .nt_open_relative(name, READ_FILE, FILE_SHARE_READ, OPEN_FILE)
+        .nt_open_relative(name, access, share, OPEN_FILE)
         .map_err(ntstatus_to_io)?;
     regular_identity(&file)?;
     verify_handle(&file, false, true)?;
     Ok(file)
 }
 
+/// Reopen a closed private stage with the access needed for the native rename.
+/// Its share mode excludes competing writers and deleters through publication.
+#[allow(dead_code)] // Used by the archive export experiment.
+pub fn open_for_publish(parent: &AnchoredDir, name: &str) -> io::Result<File> {
+    open_file_with(parent, name, READ_FILE | DELETE, FILE_SHARE_READ)
+}
+
+/// Reopen the final name while the publishing handle is still held. It has
+/// DELETE access, so this reader must share deletion; the publisher's own
+/// share mode continues to exclude competing writers and deleters.
+#[allow(dead_code)] // Used by the archive export experiment.
+pub fn reopen_published(parent: &AnchoredDir, name: &str) -> io::Result<File> {
+    open_file_with(parent, name, READ_FILE, FILE_SHARE_READ | FILE_SHARE_DELETE)
+}
+
 /// New backups have an explicit owner and owner-only DACL from creation.
 /// Verify it before writing the first byte, then read back on that same handle.
 pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<Fingerprint> {
+    write_file_with(parent, name, bytes, |file| file.write_all(bytes))
+}
+
+/// The same create-only private writer, with a write seam for generated
+/// interrupted-copy tests. Every successful write must read back exact bytes.
+pub fn write_file_with(
+    parent: &AnchoredDir,
+    name: &str,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<Fingerprint> {
     let user = current_user()?;
     let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
     require_simple_name(name)?;
@@ -280,7 +310,7 @@ pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<
         .map_err(ntstatus_to_io)?;
     regular_identity(&file)?;
     verify_handle(&file, false, true)?;
-    file.write_all(bytes)?;
+    write(&mut file)?;
     file.sync_all()?;
     file.rewind()?;
     let (fingerprint, readback) = read_open_regular(&file)?;
@@ -288,28 +318,6 @@ pub fn write_file(parent: &AnchoredDir, name: &str, bytes: &[u8]) -> io::Result<
         return Err(io::Error::other("write readback mismatch"));
     }
     Ok(fingerprint)
-}
-
-/// Create a private copy with a continuous no-delete pin, then keep the final
-/// read pin open. The explicit owner-only policy applies from creation.
-#[allow(dead_code)] // The generated archive export experiment uses this seam.
-pub fn write_pinned(
-    parent: &AnchoredDir,
-    name: &str,
-    bytes: &[u8],
-) -> io::Result<(File, Fingerprint)> {
-    let user = current_user()?;
-    let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
-    let (pin, fingerprint) =
-        super::windows_files::create_pinned_with_security(parent, name, bytes, security.0)?;
-    // Reopen through the private policy checker, which also requests READ_CONTROL.
-    let checked = open_file(parent, name)?;
-    let (actual, readback) = read_open_regular(&checked)?;
-    if actual != fingerprint || readback != bytes {
-        return Err(io::Error::other("private pinned copy differs"));
-    }
-    drop(pin);
-    Ok((checked, actual))
 }
 
 #[cfg(test)]

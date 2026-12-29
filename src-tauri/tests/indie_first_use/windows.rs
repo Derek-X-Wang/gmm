@@ -2454,7 +2454,7 @@ fn export_completed_archives_copies_exact_bytes_with_no_new_authority() {
     use super::flow::install_play::{
         install,
         prepare_archive::{
-            archive_export::{export, generated_export, plan},
+            archive_export::{export, generated_export, plan, ExportCheckpoint},
             generated_command, Checkpoint, GeneratedSession,
         },
     };
@@ -2478,7 +2478,7 @@ fn export_completed_archives_copies_exact_bytes_with_no_new_authority() {
     let archives = child.join("archives");
     let session = Mutex::new(GeneratedSession::new(Session::Idle(1)));
     let gate = session.lock().unwrap();
-    let prepare = |mode, name, complete| {
+    let prepare = |mode, name, complete: bool| {
         let mut operation = None;
         let result = generated_command(
             &child,
@@ -2526,12 +2526,30 @@ fn export_completed_archives_copies_exact_bytes_with_no_new_authority() {
         let expected = destination.join(format!("gmm-archive-{operation}.zip"));
         assert_eq!(selected.destination(), expected);
         assert!(!expected.exists());
-        let copied = generated_export(selected, |path| {
-            assert_eq!(path, expected);
-            assert!(fs::rename(&destination, root.join("moved-during-copy")).is_err());
-            assert!(fs::rename(path, destination.join("moved.zip")).is_err());
-            assert!(OpenOptions::new().write(true).open(path).is_err());
-            assert!(OpenOptions::new().write(true).open(&source_path).is_err());
+        let mut stage_pin = None;
+        let copied = generated_export(selected, |phase, path| {
+            match phase {
+                ExportCheckpoint::StagePartial => {
+                    assert_eq!(path.extension().unwrap(), "partial");
+                    assert!(!expected.exists());
+                }
+                ExportCheckpoint::BeforePublish => {
+                    assert_eq!(path.extension().unwrap(), "partial");
+                    assert!(!expected.exists());
+                    assert!(fs::rename(path, destination.join("moved-stage.partial")).is_err());
+                    assert!(OpenOptions::new().write(true).open(path).is_err());
+                    let (fingerprint, staged_bytes) = read_open_regular(&fs::File::open(path)?)?;
+                    assert_eq!(staged_bytes, source_bytes);
+                    stage_pin = Some(fingerprint);
+                }
+                ExportCheckpoint::Published => {
+                    assert_eq!(path, expected);
+                    assert!(fs::rename(&destination, root.join("moved-during-copy")).is_err());
+                    assert!(fs::rename(path, destination.join("moved.zip")).is_err());
+                    assert!(OpenOptions::new().write(true).open(path).is_err());
+                    assert!(OpenOptions::new().write(true).open(&source_path).is_err());
+                }
+            }
             Ok(())
         })
         .unwrap();
@@ -2542,6 +2560,7 @@ fn export_completed_archives_copies_exact_bytes_with_no_new_authority() {
                 .unwrap();
         let (copied_fingerprint, copied_bytes) = read_open_regular(&file).unwrap();
         assert_ne!(source_fingerprint.identity, copied_fingerprint.identity);
+        assert_eq!(stage_pin.unwrap(), copied_fingerprint);
         assert_eq!(source_fingerprint.sha256, copied_fingerprint.sha256);
         assert_eq!(source_bytes, copied_bytes);
         let verified = super::reinstall_archive::read(&copied_bytes).unwrap();
@@ -2603,7 +2622,7 @@ fn export_rejects_stale_or_bad_source_and_uncertain_final_observation() {
     use super::flow::install_play::{
         install,
         prepare_archive::{
-            archive_export::{export, generated_export, plan},
+            archive_export::{export, generated_export, plan, ExportCheckpoint},
             generated_command, Checkpoint, GeneratedSession,
         },
     };
@@ -2652,14 +2671,78 @@ fn export_rejects_stale_or_bad_source_and_uncertain_final_observation() {
     let archive = archives.join("human.zip");
     let (archive_pin, bytes) =
         super::windows_files::read_open_regular(&fs::File::open(&archive).unwrap()).unwrap();
+    // An actual partial write to a newly created private stage cannot create
+    // the final backup name. Retry publishes a new stage and retains the bad one.
+    let interrupted = root.join("interrupted");
+    fs::create_dir(&interrupted).unwrap();
+    let selected = plan(&child, operation, &interrupted).unwrap();
+    let expected = selected.destination();
+    let before = snapshot(&child);
+    let mut partial = None;
+    let error = generated_export(selected, |phase, path| {
+        assert!(phase == ExportCheckpoint::StagePartial);
+        assert_eq!(path.extension().unwrap(), "partial");
+        assert!(!expected.exists());
+        partial = Some(path.to_owned());
+        Err("generated interrupted write".into())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("generated interrupted write"));
+    let partial = partial.unwrap();
+    assert!(!expected.exists());
+    assert_eq!(names(&interrupted).len(), 1);
+    assert_eq!(fs::read(&partial).unwrap(), bytes[..bytes.len() / 2]);
+    let partial_before = snapshot(&interrupted);
+    assert_eq!(
+        export(plan(&child, operation, &interrupted).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&expected).unwrap(), bytes);
+    let mut after_retry = snapshot(&interrupted);
+    assert!(after_retry.remove(&expected).is_some());
+    assert_eq!(after_retry, partial_before);
+    assert_eq!(snapshot(&child), before);
+
+    // A collision appearing after the verified stage is held must be refused
+    // by the native no-replace publication, preserving the exact existing file.
+    let collision = root.join("late-collision");
+    fs::create_dir(&collision).unwrap();
+    let selected = plan(&child, operation, &collision).unwrap();
+    let expected = selected.destination();
+    let mut stage_path = None;
+    let mut collision_before = None;
+    let error = generated_export(selected, |phase, path| {
+        if phase == ExportCheckpoint::BeforePublish {
+            assert!(!expected.exists());
+            stage_path = Some(path.to_owned());
+            fs::write(&expected, b"generated pre-existing final bytes")?;
+            collision_before = Some(snapshot(&collision));
+        }
+        assert!(phase != ExportCheckpoint::Published);
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("publication failed"));
+    assert!(error.to_string().contains("Collision"));
+    assert_eq!(snapshot(&collision), collision_before.unwrap());
+    assert_eq!(names(&collision).len(), 2);
+    assert_eq!(fs::read(stage_path.unwrap()).unwrap(), bytes);
+    assert_eq!(
+        fs::read(&expected).unwrap(),
+        b"generated pre-existing final bytes"
+    );
+    assert_eq!(snapshot(&child), before);
+
     // A final uncertainty reports failure even though the copy is readable.
     let selected = plan(&child, operation, &destination).unwrap();
     let final_path = selected.destination();
     let archive_dir = AnchoredDir::open(&archives).unwrap();
     let marker = format!("stage-complete-{operation}.json");
     let before = snapshot(&child);
-    assert!(generated_export(selected, |_| {
-        super::private::write_file(&archive_dir, &marker, b"generated uncertainty")?;
+    assert!(generated_export(selected, |phase, _| {
+        if phase == ExportCheckpoint::Published {
+            super::private::write_file(&archive_dir, &marker, b"generated uncertainty")?;
+        }
         Ok(())
     })
     .is_err());

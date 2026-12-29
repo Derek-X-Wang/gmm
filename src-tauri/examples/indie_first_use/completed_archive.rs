@@ -20,6 +20,7 @@ pub(super) struct Completed {
 // exact schema only to exclude historical records from the default decision.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Parse all legacy fields to recognize the schema; never use them as authority.
 struct LegacyReceipt {
     version: u32,
     operation: String,

@@ -6,6 +6,7 @@ use super::completed_archive::{
 };
 use super::*;
 use crate::uninstall_guard::{online, open_dir, open_file};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 struct HeldCompletion {
@@ -98,24 +99,32 @@ pub fn plan(installation: &Path, operation: Ulid, directory: &Path) -> Result<Ex
     })
 }
 
-/// Copy exact held bytes to a create-only name. A write or final verification
-/// failure may leave the newly created file for inspection, but returns no
-/// successful export. The output never receives a preparation receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportCheckpoint {
+    StagePartial,
+    BeforePublish,
+    Published,
+}
+
+/// Write only to a clearly incomplete private stage. The final name is
+/// published once, without replacement, after the stage is closed and its
+/// exact identity and bytes are verified again under the publishing handle.
+/// Failed stages stay for inspection. No output receives a preparation receipt.
 pub fn export(plan: ExportPlan) -> Result<PathBuf> {
-    copy(plan, |_| Ok(()))
+    copy(plan, |_, _| Ok(()))
 }
 
 #[cfg(test)]
 pub fn generated_export(
     plan: ExportPlan,
-    before_final_reopen: impl FnOnce(&Path) -> Result<()>,
+    checkpoint: impl FnMut(ExportCheckpoint, &Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    copy(plan, before_final_reopen)
+    copy(plan, checkpoint)
 }
 
 fn copy(
     plan: ExportPlan,
-    before_final_reopen: impl FnOnce(&Path) -> Result<()>,
+    mut checkpoint: impl FnMut(ExportCheckpoint, &Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let source = HeldCompletion::open(&plan.installation, plan.operation)?;
     if source.item.pending != plan.pending || source.item.completion != plan.completion {
@@ -132,23 +141,68 @@ fn copy(
     if !destination.dir.is_proven_absent(&name)? {
         return Err("export destination already exists".into());
     }
-    let (_pin, written) = private::write_pinned(&destination.dir, &name, &bytes)?;
-    before_final_reopen(&plan.destination())?;
-    // A new exact spelling reopen, while both source and copy are pinned.
-    let final_file = open_file(&destination.dir, &name)?;
-    let (actual, readback) = read_open_regular(&final_file)?;
+    let stage_name = format!("gmm-archive-incomplete-{}.partial", Ulid::new());
+    let stage_path = plan.directory.join(&stage_name);
+    let written = private::write_file_with(&destination.dir, &stage_name, &bytes, |file| {
+        let (prefix, suffix) = bytes.split_at(bytes.len() / 2);
+        file.write_all(prefix)?;
+        checkpoint(ExportCheckpoint::StagePartial, &stage_path)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        file.write_all(suffix)
+    })
+    .map_err(|error| format!("export stage {stage_name} was not completed: {error}"))?;
+
+    // The writer is closed. Open the exact stage with DELETE access, denying
+    // other writes and deletion. Recheck bytes and identity across that close
+    // before using this very handle for the existing anchored native rename.
+    let publisher = private::open_for_publish(&destination.dir, &stage_name)?;
+    online(&publisher)?;
+    let (staged, readback) = read_open_regular(&publisher)?;
+    if Path::new(&normalized_handle_path(&publisher)?) != destination.dir.path.join(&stage_name)
+        || staged != written
+        || staged.identity == source.item.record.archive.identity
+        || staged.identity.volume_serial != destination.dir.identity.volume_serial
+        || staged.sha256 != source.item.record.archive.sha256
+        || readback != bytes
+    {
+        return Err("export stage identity or bytes differ".into());
+    }
+    checkpoint(ExportCheckpoint::BeforePublish, &stage_path)?;
     let reopened_dir = crate::flow::picker_locations::open_directory(&plan.directory)?;
     if reopened_dir.dir.identity != plan.directory_identity
-        || actual != written
-        || actual.identity == source.item.record.archive.identity
-        || actual.sha256 != source.item.record.archive.sha256
-        || readback != bytes
         || !source
             .output
             .is_proven_absent(&format!("stage-complete-{}.json", plan.operation))?
     {
-        return Err("final export verification differs".into());
+        return Err("export directory or source completion changed before publication".into());
     }
-    // The exact bytes have already passed the independent archive reader.
+    destination
+        .dir
+        .rename_held_no_overwrite(&publisher, &name)
+        .map_err(|error| format!("export stage {stage_name} publication failed: {error:?}"))?;
+
+    // The final name now exists, but success still requires an independent
+    // anchored reopen. The publishing handle continues to deny competing
+    // writes/deletion; the new reader shares only its existing DELETE access.
+    let final_result = (|| -> Result<()> {
+        checkpoint(ExportCheckpoint::Published, &plan.destination())?;
+        let final_file = private::reopen_published(&destination.dir, &name)?;
+        online(&final_file)?;
+        let (actual, readback) = read_open_regular(&final_file)?;
+        let reopened_dir = crate::flow::picker_locations::open_directory(&plan.directory)?;
+        if Path::new(&normalized_handle_path(&final_file)?) != destination.dir.path.join(&name)
+            || reopened_dir.dir.identity != plan.directory_identity
+            || actual != written
+            || readback != bytes
+            || !source
+                .output
+                .is_proven_absent(&format!("stage-complete-{}.json", plan.operation))?
+        {
+            return Err("final export verification differs".into());
+        }
+        Ok(())
+    })();
+    final_result
+        .map_err(|error| format!("export published but final verification failed: {error}"))?;
     Ok(plan.destination())
 }
