@@ -37,8 +37,9 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
-The two ordinary ZIP preview commands use explicit local paths and do not
-resolve or lock a profile. They accept `--data-dir` for compatibility and ignore it.
+The ordinary ZIP commands use explicit local paths and do not resolve or lock
+a profile. The two previews accept `--data-dir` for compatibility and ignore
+it; `zip-install` refuses it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -59,6 +60,7 @@ before using the CLI against the same data directory.
 | `import-zip` | `--game CODE --archive PATH --name NAME` | Imported local Mod |
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
+| `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
 | `enable` | `--mod-id ID` | Updated Mod |
 | `disable` | `--mod-id ID` | Updated Mod |
@@ -72,13 +74,15 @@ Game paths and Model Importers are configured in the window; installing an
 Importer, browsing Sources, recovery actions, and other window operations are
 outside this command surface.
 
-## Ordinary local ZIP preview (Windows)
+## Ordinary local ZIP installation (Windows)
 
 For an ordinary game ZIP, use the existing full, exact local NTFS paths of
 the archive and chosen parent directory. Supply the parent explicitly. These
-commands are intrinsically read-only and take no `--dry-run`, `--confirm` or
-`--allow-attention` flags. They work independently of the profile and create
-no files, directories, lock, settings, installation or receipt.
+inspection and planning commands are intrinsically read-only. They work
+independently of the profile and create no files, directories, lock, settings,
+installation or receipt. None of the ordinary ZIP commands accepts
+`--dry-run`, `--confirm` or `--allow-attention`. The previews continue to
+ignore a supplied `--data-dir`; the installation command refuses that option.
 
 ```powershell
 gmm-cli zip-inspect --archive "C:\Test\game.zip"
@@ -89,19 +93,48 @@ Pass the inspection's `archiveSha256` as `--expected-sha256` on the plan
 command when reviewing the same archive bytes in a separate invocation.
 The optional value is 64 hexadecimal digits. Each command freshly inspects
 the supplied ZIP. A plan also rechecks the inspected source and verifies that
-the proposed installation and staging names are absent under the chosen parent.
+the proposed installation, staging and attempt names are absent under the chosen
+parent.
 
-Successful results contain `readOnly: true`, `sourcePath`, `archiveSha256`,
+Successful previews contain `readOnly: true`, `sourcePath`, `archiveSha256`,
 `directories`, `files` and `candidates`. Inventory paths are relative to the
 would-be content directory after GMM's usual ZIP normalization. Candidates are
 filenames ending in `.exe`, case-insensitive. Zero candidates means no proposed
 EXE; multiple candidates would require a choice. `assessment` is
 `inventoryValidated` for inspection or `freshDestinationAvailable` for a plan.
-The plan also contains `parentPath` and `destination`, the proposed new child.
+The plan also contains `parentPath` and `destination`, the proposed new child,
+`stagePath`, `attemptPath`, `installId`, `confirmationSha256`, `scope`
+(`ordinaryLocalZipInstallV1`) and `requiresConfirmation: true`.
 `payloadVerified: false` indicates that this is header/inventory validation;
 payload decompression, CRC validation, write permissions and program safety
-remain unverified. The plan is discarded before exit. Its destination and hash
-are review information only, and a later plan can propose a different child.
+remain unverified. Nothing is reserved. Each new review has a fresh ID.
+
+Review the exact archive, inventory, parent, child and attempt paths. After
+explicit agreement to this plan, supply its exact archive and parent paths,
+canonical uppercase ULID from `installId`, and `confirmationSha256` as
+`--confirm-plan`. For example, substituting the reviewed values:
+
+```powershell
+gmm-cli zip-install --archive "C:\Test\game.zip" --parent "C:\Test\Games" --install-id REVIEWED_ID --confirm-plan REVIEWED_SHA256
+```
+
+The installer rebuilds the plan from the current ZIP bytes and native source
+and parent identities before accepting that confirmation. It rechecks the
+plan with held handles before writing. The checksum binds the review; the
+normal filesystem ownership checks still apply. The explicitly selected parent
+is the only destination. The installer creates a private, create-only attempt
+record there, stages and verifies the archive, and publishes the reviewed
+child without replacement. The original ZIP is retained. The attempt record
+remains in place after success or failure to prevent another publication under
+the same confirmation, even if the installation child is moved.
+
+A successful result has `installation`, `sourcePath`, `archiveSha256`,
+`candidates`, `selected`, `installId`, `scope`,
+`assessment: "installedAndReopened"`, `readOnly: false` and
+`payloadVerified: true`. The final archive, content inventory, file
+fingerprints and receipt were read back. A sole candidate is preselected;
+otherwise `selected` is null. This verifies the installed bytes at that time
+and does not assess the safety of executing any file.
 
 Use the JSON error `kind` and exit code 2 for operation failures:
 
@@ -112,15 +145,22 @@ Use the JSON error `kind` and exit code 2 for operation failures:
 | `zipArchiveRejected` | Choose a supported ordinary ZIP (unambiguous headers, safe names, stored or deflate entries, limits of 256 entries and 64 MiB compressed/uncompressed). GMM package envelopes are excluded. |
 | `zipSourceChanged` | Inspect again and review the newly reported digest before planning. |
 | `zipParentRejected` | Choose an existing exact full directory outside prior installations and stages. |
-| `zipDestinationOccupied` | Request a fresh plan and preserve the existing contents. |
+| `zipDestinationOccupied` | Preserve existing entries. During install this may be a completed or interrupted attempt; inspect the exact reviewed paths before reviewing a different attempt. |
+| `zipPlanChanged` | The confirmation no longer matches. Review the current inputs and scope again. |
+| `zipInstallUncertain` | The attempt did not return a verified result. Its claim, stage or installation may exist. Preserve and inspect those paths. |
 
-These commands perform only inspection and planning. `import-zip` remains the
-Mod Library import command. Ordinary ZIP installation, selection and launch
-have no CLI command in this slice.
+Repeating a consumed confirmation refuses rather than guessing whether it
+succeeded, resuming it, cleaning it up or choosing another child. If an attempt
+was never created and both destination names remain absent, the same confirmed
+request can still begin its first attempt. Retain the attempt record and any
+stage or final content after interruption. This protection depends on the
+retained filesystem evidence. It cannot recover history removed outside GMM.
+The standalone command has no profile, settings, Library, candidate selection
+or launch effect. `import-zip` remains the Mod Library import command.
 
 ## Profile operations
 
-All seven state-changing commands accept `--dry-run`. The result describes the
+All seven profile state-changing commands accept `--dry-run`. The result describes the
 requested action, destination, relevant identifiers, confirmation requirement,
 and current attention report. It performs no download, extraction, copy,
 Junction change, launch, migration, or recovery. A fresh dry run creates no

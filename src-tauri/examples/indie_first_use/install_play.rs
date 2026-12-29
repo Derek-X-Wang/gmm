@@ -172,20 +172,29 @@ fn publish(
     staged: StagedInstall,
     archive: Option<ArchiveSave>,
 ) -> Result<PathBuf> {
-    receipt::publish(
+    let installed = receipt::publish(
         source,
         parent,
         stage_name,
         final_name,
         staged,
         archive,
-        || {
-            if std::env::var_os(INTERRUPT).is_some() {
+        |phase| {
+            if phase == receipt::PublishPhase::BeforeRename && std::env::var_os(INTERRUPT).is_some()
+            {
                 eprintln!("test switch: ending before installation is published");
                 std::process::exit(INTERRUPTED);
             }
+            Ok(())
         },
-    )
+    )?;
+    Ok(PathBuf::from(
+        installed
+            .record
+            .root_path
+            .strip_prefix(r"\\?\")
+            .ok_or("expected local path")?,
+    ))
 }
 
 fn prepare_play(install: &Installed) -> Result<Pinned> {

@@ -20,6 +20,8 @@ pub enum SurfaceFailureKind {
     ZipSourceChanged,
     ZipParentRejected,
     ZipDestinationOccupied,
+    ZipPlanChanged,
+    ZipInstallUncertain,
     Other,
 }
 

@@ -223,7 +223,7 @@ impl State {
                 {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(RenameError::Other { io, .. }) => {
+                Err(RenameError::Other { io, .. } | RenameError::SourceRefused(io)) => {
                     return Err(format!("could not publish {name}: {io}").into())
                 }
             }

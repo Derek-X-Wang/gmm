@@ -592,6 +592,11 @@ fn run_child_role(mode: &str) {
                     let _ = io::stderr().flush();
                     std::process::exit(EXIT_UNEXPECTED);
                 }
+                Err(RenameError::SourceRefused(io)) => {
+                    eprintln!("unexpected source refusal: {io}");
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(EXIT_UNEXPECTED);
+                }
                 Ok(()) => {
                     eprintln!("second rename unexpectedly succeeded over late colliding file");
                     let _ = io::stderr().flush();

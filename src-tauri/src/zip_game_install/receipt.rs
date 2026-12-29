@@ -179,6 +179,12 @@ pub(super) enum StagedSave {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishPhase {
+    BeforeRename,
+    BeforeReopen,
+}
+
 pub(super) fn publish(
     mut source: Source,
     parent: Held,
@@ -186,8 +192,8 @@ pub(super) fn publish(
     final_name: &str,
     staged: StagedInstall,
     gmm_archive_v1: Option<ArchiveSave>,
-    before_publish: impl FnOnce(),
-) -> Result<PathBuf> {
+    mut checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+) -> Result<Installed> {
     let StagedInstall {
         stage,
         content,
@@ -243,12 +249,11 @@ pub(super) fn publish(
     }
     let bytes = serde_json::to_vec(&installation)?;
     let receipt = private::write_file(&stage, INSTALL_RECEIPT, &bytes)?;
-    let expected_tree = (installation.gmm_archive_v1.is_some()
-        || installation.save_import.is_some())
-    .then(|| (tree.directories.clone(), tree.files.clone()));
+    let directories = tree.directories.clone();
+    let files = tree.files.clone();
     drop((tree, pin, save_pin, content, stage));
 
-    before_publish();
+    checkpoint(PublishPhase::BeforeRename)?;
 
     // A failed attempt leaves its private stage for inspection. Never replace
     // an existing child, even if its name happens to match this fresh token.
@@ -267,7 +272,9 @@ pub(super) fn publish(
             {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(RenameError::Other { io, .. }) => return Err(io.into()),
+            Err(RenameError::Other { io, .. } | RenameError::SourceRefused(io)) => {
+                return Err(io.into())
+            }
         }
     }
     let path = PathBuf::from(
@@ -276,33 +283,32 @@ pub(super) fn publish(
             .strip_prefix(r"\\?\")
             .ok_or("expected local path")?,
     );
+    checkpoint(PublishPhase::BeforeReopen)?;
     let opened = Installed::open(&path)?;
     if opened.record != installation || opened.receipt != receipt {
         return Err("the published installation changed".into());
     }
-    if let Some((directories, files)) = expected_tree {
-        let archive_copy = private::open_file(&opened.root.dir, ARCHIVE)?;
-        let (_, archive_bytes) = read_open_regular(&archive_copy)?;
-        if archive_bytes != source.bytes {
-            return Err("published archive copy differs from verified source".into());
-        }
-        if let Some(save_source) = &save_source {
-            let save_copy = private::open_file(&opened.root.dir, SAVE_ARCHIVE)?;
-            let (_, save_bytes) = read_open_regular(&save_copy)?;
-            if save_bytes != save_source.bytes {
-                return Err("published save archive differs from verified source".into());
-            }
-        }
-        let content = private::open_directory(&opened.root.dir, CONTENT)?;
-        let tree = Tree::hold(&content)?;
-        if content.identity != installation.content
-            || tree.directories != directories
-            || tree.files != files
-        {
-            return Err("published game differs from verified archive inventory or bytes".into());
+    let archive_copy = private::open_file(&opened.root.dir, ARCHIVE)?;
+    let (_, archive_bytes) = read_open_regular(&archive_copy)?;
+    if archive_bytes != source.bytes {
+        return Err("published archive copy differs from verified source".into());
+    }
+    if let Some(save_source) = &save_source {
+        let save_copy = private::open_file(&opened.root.dir, SAVE_ARCHIVE)?;
+        let (_, save_bytes) = read_open_regular(&save_copy)?;
+        if save_bytes != save_source.bytes {
+            return Err("published save archive differs from verified source".into());
         }
     }
-    Ok(path)
+    let content = private::open_directory(&opened.root.dir, CONTENT)?;
+    let tree = Tree::hold(&content)?;
+    if content.identity != installation.content
+        || tree.directories != directories
+        || tree.files != files
+    {
+        return Err("published game differs from verified archive inventory or bytes".into());
+    }
+    Ok(opened)
 }
 
 pub(super) fn installation_name(name: &str) -> Result<()> {

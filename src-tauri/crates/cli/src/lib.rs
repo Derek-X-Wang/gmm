@@ -104,6 +104,7 @@ impl Args {
             "import-zip" => &["--game", "--archive", "--name"],
             "zip-inspect" => &["--archive"],
             "zip-install-plan" => &["--archive", "--parent"],
+            "zip-install" => &["--archive", "--parent", "--install-id", "--confirm-plan"],
             "adopt" => &["--game", "--from", "--name"],
             _ => return Err(format!("unknown command {command}")),
         };
@@ -127,10 +128,33 @@ impl Args {
         if command == "import" && gamebanana::parse_url_or_id(&values["--source"]).is_none() {
             return Err("--source must be a GameBanana Mod URL or submission ID".into());
         }
-        if values.get("--expected-sha256").is_some_and(|digest| {
-            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
-            return Err("--expected-sha256 must be a 64-digit hexadecimal SHA-256".into());
+        for key in ["--expected-sha256", "--confirm-plan"] {
+            if values.get(key).is_some_and(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) {
+                return Err(format!("{key} must be a 64-digit hexadecimal SHA-256"));
+            }
+        }
+        if command == "zip-install" {
+            if values.contains_key("--data-dir") {
+                return Err(
+                    "zip-install does not accept --data-dir; supply the exact parent".into(),
+                );
+            }
+            let id = values["--install-id"].as_bytes();
+            if id.len() != 26
+                || !(b'0'..=b'7').contains(&id[0])
+                || !id
+                    .iter()
+                    .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(byte))
+            {
+                return Err("--install-id must be a canonical uppercase ULID".into());
+            }
+            if dry_run || confirm || allow_attention {
+                return Err(
+                    "zip-install requires --confirm-plan; use zip-install-plan for review".into(),
+                );
+            }
         }
         let changing = matches!(
             command.as_str(),
@@ -175,7 +199,7 @@ impl Args {
     }
 }
 
-/// Parse and perform one bounded operation. Ordinary ZIP previews use only
+/// Parse and perform one bounded operation. Ordinary ZIP commands use only
 /// explicitly supplied paths, before resolving or locking a profile. All
 /// profile operations hold the instance lock through pool close and launch.
 pub async fn run(argv: Vec<String>) -> Outcome {
@@ -183,7 +207,10 @@ pub async fn run(argv: Vec<String>) -> Outcome {
         Ok(args) => args,
         Err(message) => return Outcome::failure(CommandError::other(message), 1),
     };
-    if matches!(args.command.as_str(), "zip-inspect" | "zip-install-plan") {
+    if matches!(
+        args.command.as_str(),
+        "zip-inspect" | "zip-install-plan" | "zip-install"
+    ) {
         return match zip_preview::execute(&args) {
             Ok(result) => Outcome::success(result),
             Err(error) => Outcome::failure(error, 2),
