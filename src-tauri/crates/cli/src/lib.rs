@@ -16,6 +16,8 @@ use gmm_lib::runtime::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
+mod zip_preview;
+
 #[derive(Debug, Serialize)]
 pub struct Outcome {
     pub ok: bool,
@@ -49,7 +51,7 @@ impl Outcome {
 struct Args {
     command: String,
     values: HashMap<String, String>,
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
     dry_run: bool,
     confirm: bool,
     allow_attention: bool,
@@ -100,6 +102,8 @@ impl Args {
             "set-variant" => &["--mod-id", "--variant-id"],
             "import" => &["--game", "--source"],
             "import-zip" => &["--game", "--archive", "--name"],
+            "zip-inspect" => &["--archive"],
+            "zip-install-plan" => &["--archive", "--parent"],
             "adopt" => &["--game", "--from", "--name"],
             _ => return Err(format!("unknown command {command}")),
         };
@@ -112,6 +116,7 @@ impl Args {
             if key != "--data-dir"
                 && !required.contains(&key.as_str())
                 && !(command == "mods" && key == "--game")
+                && !(command == "zip-install-plan" && key == "--expected-sha256")
             {
                 return Err(format!("{command} does not accept {key}"));
             }
@@ -121,6 +126,11 @@ impl Args {
         }
         if command == "import" && gamebanana::parse_url_or_id(&values["--source"]).is_none() {
             return Err("--source must be a GameBanana Mod URL or submission ID".into());
+        }
+        if values.get("--expected-sha256").is_some_and(|digest| {
+            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err("--expected-sha256 must be a 64-digit hexadecimal SHA-256".into());
         }
         let changing = matches!(
             command.as_str(),
@@ -133,11 +143,9 @@ impl Args {
             );
         }
         let data_dir = match values.remove("--data-dir") {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
+            Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
             Some(_) => return Err("--data-dir must not be empty".into()),
-            None => dirs::data_dir()
-                .ok_or("could not resolve OS data directory")?
-                .join("GMM"),
+            None => None,
         };
         Ok(Self {
             command,
@@ -167,23 +175,39 @@ impl Args {
     }
 }
 
-/// Parse, acquire the instance lock, perform one bounded operation, and map
-/// typed failures. All invocations acquire the lock before opening the database;
-/// the lock is held through pool close, and through the entire launched session.
+/// Parse and perform one bounded operation. Ordinary ZIP previews use only
+/// explicitly supplied paths, before resolving or locking a profile. All
+/// profile operations hold the instance lock through pool close and launch.
 pub async fn run(argv: Vec<String>) -> Outcome {
     let args = match Args::parse(argv) {
         Ok(args) => args,
         Err(message) => return Outcome::failure(CommandError::other(message), 1),
     };
-    let _lock = match instance_lock::acquire(&args.data_dir) {
+    if matches!(args.command.as_str(), "zip-inspect" | "zip-install-plan") {
+        return match zip_preview::execute(&args) {
+            Ok(result) => Outcome::success(result),
+            Err(error) => Outcome::failure(error, 2),
+        };
+    }
+    let Some(data_dir) = args
+        .data_dir
+        .clone()
+        .or_else(|| dirs::data_dir().map(|path| path.join("GMM")))
+    else {
+        return Outcome::failure(
+            CommandError::other("could not resolve OS data directory"),
+            1,
+        );
+    };
+    let _lock = match instance_lock::acquire(&data_dir) {
         Ok(lock) => lock,
         Err(error) => return Outcome::failure(error.into(), 2),
     };
     if args.writes_game() && !args.dry_run && !args.confirm {
         return Outcome::failure(CommandError::other("This command writes inside the Game directory. Review --dry-run, then pass --confirm."), 2);
     }
-    let library = args.data_dir.join("library");
-    let db_url = format!("sqlite://{}", args.data_dir.join("gmm.db").display());
+    let library = data_dir.join("library");
+    let db_url = format!("sqlite://{}", data_dir.join("gmm.db").display());
     let core = if args.changing() && !args.dry_run {
         Core::new_without_recovery(library, &db_url).await
     } else {

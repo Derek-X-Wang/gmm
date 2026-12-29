@@ -11,6 +11,12 @@ use thiserror::Error;
 pub enum SurfaceFailureKind {
     InvalidActiveVariant,
     AlreadyRunning,
+    UnsupportedPlatform,
+    ZipSourceUnavailable,
+    ZipArchiveRejected,
+    ZipSourceChanged,
+    ZipParentRejected,
+    ZipDestinationOccupied,
     Other,
 }
 
