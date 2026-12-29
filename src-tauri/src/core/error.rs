@@ -22,6 +22,14 @@ pub enum SurfaceFailureKind {
     ZipDestinationOccupied,
     ZipPlanChanged,
     ZipInstallUncertain,
+    ZipInstallationPathRejected,
+    ZipInstallationMissing,
+    ZipInstallationUnavailable,
+    ZipInstallationUnsupported,
+    ZipReceiptMissing,
+    ZipReceiptMalformed,
+    ZipReceiptStale,
+    ZipReceiptUnreadable,
     Other,
 }
 
