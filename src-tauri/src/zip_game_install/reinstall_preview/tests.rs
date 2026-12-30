@@ -21,6 +21,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_payload("data.dat")
+    }
+
+    fn with_payload(name: &str) -> Self {
+        let payload_path = format!("game/{name}");
         let temp = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(temp.path()).unwrap();
         let root = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
@@ -44,7 +49,7 @@ impl Fixture {
                     sha256: None,
                 },
                 Entry {
-                    path: "game/data.dat".into(),
+                    path: payload_path.clone(),
                     bytes: Some(payload.len() as u64),
                     sha256: Some(sha256_hex(payload)),
                 },
@@ -57,7 +62,7 @@ impl Fixture {
         zip.write_all(&serde_json::to_vec(&manifest).unwrap())
             .unwrap();
         zip.add_directory("game/", options).unwrap();
-        zip.start_file("game/data.dat", options).unwrap();
+        zip.start_file(payload_path, options).unwrap();
         zip.write_all(payload).unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         fs::write(&source, &bytes).unwrap();
@@ -258,4 +263,56 @@ fn full_reinstall_confirmation_keeps_original_v1_digest_serialization() {
     ))
     .unwrap();
     assert_eq!(fixture.confirmation, sha256_hex(&bytes));
+}
+
+#[test]
+fn archive_choice_uncertain_after_create_preserves_exact_record_and_denies_replay() {
+    use crate::zip_game_install::archive_installed::select_archive_confirmed_with_hook;
+    use crate::zip_game_install::{
+        inspect_archive_installed, plan_archive_selection, select_archive_confirmed,
+    };
+
+    let fixture = Fixture::with_payload("inert.exe");
+    fixture.apply(|_| Ok(())).unwrap();
+    let choice = plan_archive_selection(&fixture.destination, "inert.exe").unwrap();
+    let receipt = fs::read(fixture.destination.join(INSTALL_RECEIPT)).unwrap();
+    let attempt = fs::read(&fixture.attempt).unwrap();
+    let error = select_archive_confirmed_with_hook(
+        &fixture.destination,
+        "inert.exe",
+        &choice.confirmation_sha256,
+        || Err("generated loss after writing choice".into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ZipSelectionUncertain);
+    let selection = fixture.destination.join("zip-archive-selection-v1.json");
+    let bytes = fs::read(&selection).unwrap();
+    let view =
+        serde_json::to_value(inspect_archive_installed(&fixture.destination).unwrap()).unwrap();
+    assert_eq!(view["selected"], "inert.exe");
+    assert_eq!(
+        select_archive_confirmed(
+            &fixture.destination,
+            "inert.exe",
+            &choice.confirmation_sha256
+        )
+        .unwrap_err()
+        .kind,
+        ZipSelectionOccupied
+    );
+    assert_eq!(fs::read(selection).unwrap(), bytes);
+    assert_eq!(
+        fs::read(fixture.destination.join(INSTALL_RECEIPT)).unwrap(),
+        receipt
+    );
+    assert_eq!(fs::read(&fixture.attempt).unwrap(), attempt);
+    assert_eq!(
+        fs::read(fixture.destination.join("archive.zip")).unwrap(),
+        fixture.bytes
+    );
+    assert_eq!(
+        fs::read(fixture.destination.join("content/inert.exe")).unwrap(),
+        b"generated inert payload"
+    );
+    fixture.refuses_replay();
 }
