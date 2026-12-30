@@ -18,7 +18,9 @@ mod receipt;
 mod reinstall_archive;
 mod reinstall_layout;
 mod reinstall_preview;
-pub use reinstall_preview::{preview_reinstall, ReinstallPreview, SaveChoice};
+pub use reinstall_preview::{
+    preview_reinstall, reinstall_confirmed, ReinstallPreview, ReinstalledArchive, SaveChoice,
+};
 mod session;
 pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]

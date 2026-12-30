@@ -104,6 +104,7 @@ impl Args {
             "import-zip" => &["--game", "--archive", "--name"],
             "zip-inspect" | "zip-archive-show" => &["--archive"],
             "zip-reinstall-plan" => &["--archive", "--destination"],
+            "zip-reinstall" => &["--archive", "--destination", "--confirm-plan"],
             "zip-install-plan" => &["--archive", "--parent"],
             "zip-show" => &["--installation"],
             "zip-select-plan" => &["--installation", "--candidate"],
@@ -166,10 +167,12 @@ impl Args {
                 "zip-archive-show does not accept --data-dir; supply the exact archive".into(),
             );
         }
+        if matches!(command.as_str(), "zip-reinstall-plan" | "zip-reinstall")
+            && values.contains_key("--data-dir")
+        {
+            return Err(format!("{command} does not accept --data-dir"));
+        }
         if command == "zip-reinstall-plan" {
-            if values.contains_key("--data-dir") {
-                return Err("zip-reinstall-plan does not accept --data-dir".into());
-            }
             for key in ["--game-archive", "--save-destination"] {
                 if values.get(key).is_some_and(|value| value.trim().is_empty()) {
                     return Err(format!("{key} must not be empty"));
@@ -267,6 +270,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
         "zip-inspect"
             | "zip-archive-show"
             | "zip-reinstall-plan"
+            | "zip-reinstall"
             | "zip-install-plan"
             | "zip-install"
             | "zip-show"

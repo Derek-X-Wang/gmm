@@ -1948,13 +1948,38 @@ fn assert_preview_boundary(result: &Value, destination: &Path) {
     assert_eq!(result["currentSaveState"], "unknown");
     assert_eq!(result["sessionState"], "notAssessed");
     assert_eq!(result["completionEvidence"], "notAssessed");
-    for field in [
-        "confirmationSha256",
-        "confirmPlan",
-        "installId",
-        "attemptPath",
-        "stagePath",
-    ] {
+    let supported = result["archive"]["mode"] == "game_and_save"
+        && result["layoutAssessment"] == "literalLayoutVerified";
+    assert_eq!(result["executionSupported"], supported);
+    if supported {
+        assert_eq!(result["scope"], "fullGmmArchiveReinstallV1");
+        assert_eq!(result["requiresConfirmation"], true);
+        let digest = result["confirmationSha256"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let name = destination.file_name().unwrap().to_str().unwrap();
+        let parent = destination.parent().unwrap();
+        assert_eq!(
+            result["stagePath"],
+            json!(parent.join(format!("stage-{name}")))
+        );
+        let token = name.strip_prefix("zip-install-").unwrap();
+        assert_eq!(
+            result["attemptPath"],
+            json!(parent.join(format!("zip-install-attempt-{token}.claim")))
+        );
+    } else {
+        for field in [
+            "confirmationSha256",
+            "attemptPath",
+            "stagePath",
+            "scope",
+            "requiresConfirmation",
+        ] {
+            assert!(result.get(field).is_none(), "unexpected {field}");
+        }
+    }
+    for field in ["confirmPlan", "installId"] {
         assert!(result.get(field).is_none(), "unexpected {field}");
     }
     assert_eq!(
@@ -2375,4 +2400,387 @@ fn reinstall_preview_refuses_occupied_unsafe_and_malformed_inputs_without_writes
     );
     drop(held);
     assert_preview_boundary(&reinstall_preview(&fixture, &fresh, &skip, 0), &fresh);
+}
+
+fn reinstall_args<'a>(
+    fixture: &'a Fixture,
+    destination: &'a Path,
+    confirmation: &'a str,
+) -> [&'a str; 7] {
+    [
+        "zip-reinstall",
+        "--archive",
+        fixture.source.to_str().unwrap(),
+        "--destination",
+        destination.to_str().unwrap(),
+        "--confirm-plan",
+        confirmation,
+    ]
+}
+
+#[test]
+fn reinstall_execution_requires_explicit_confirmation_and_rejects_other_routes() {
+    let fixture = Fixture::new();
+    let destination = reinstall_destination(&fixture);
+    let args = reinstall_args(&fixture, &destination, ABC_SHA256);
+    assert_eq!(fixture.unchanged(&args[..5], false, 1)["kind"], "other");
+    for extra in [
+        vec!["--data-dir", fixture.profile.to_str().unwrap()],
+        vec!["--confirm"],
+        vec!["--dry-run"],
+        vec!["--allow-attention"],
+        vec!["--game-archive", "original.zip"],
+        vec!["--save-destination", "saves"],
+        vec!["--save-choice", "skip"],
+        vec!["--overwrite", "yes"],
+        vec!["--expected-sha256", ABC_SHA256],
+        vec!["--confirm-plan", ABC_SHA256],
+    ] {
+        let mut command = args.to_vec();
+        command.extend(extra);
+        assert_eq!(fixture.unchanged(&command, false, 1)["kind"], "other");
+    }
+    assert_eq!(
+        fixture.unchanged(&reinstall_args(&fixture, &destination, "bad"), false, 1)["kind"],
+        "other"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn reinstall_execution_refuses_unsupported_platform_without_profile() {
+    let fixture = Fixture::new();
+    let destination = reinstall_destination(&fixture);
+    assert_eq!(
+        fixture.unchanged(
+            &reinstall_args(&fixture, &destination, ABC_SHA256),
+            false,
+            2
+        )["kind"],
+        "unsupportedPlatform"
+    );
+}
+
+#[cfg(windows)]
+fn generated_full_backup(fixture: &Fixture, saves: bool) {
+    let empty = &b""[..];
+    let mut entries = vec![
+        ("game/", empty, None),
+        ("game/wrapper/", empty, None),
+        ("game/wrapper/a.exe", &b"abc"[..], Some(ABC_SHA256)),
+        ("game/wrapper/b.exe", &b"abc"[..], Some(ABC_SHA256)),
+        ("game/wrapper/desktop.ini", &b"abc"[..], Some(ABC_SHA256)),
+        ("game/wrapper/empty/", empty, None),
+    ];
+    if saves {
+        entries.extend([
+            ("game/wrapper/saves/", empty, None),
+            ("game/wrapper/saves/slot.dat", &b"abc"[..], Some(ABC_SHA256)),
+        ]);
+    }
+    gmm_zip(
+        &fixture.source,
+        1,
+        "game_and_save",
+        Some("game"),
+        saves.then_some("game/wrapper/saves"),
+        &entries,
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn full_reinstall_executes_exact_review_and_reopens_unchanged_literal_payload() {
+    for saves in [false, true] {
+        let fixture = Fixture::new();
+        generated_full_backup(&fixture, saves);
+        let external = fixture.root.join("external-save.dat");
+        fs::write(&external, b"externally managed save").unwrap();
+        let destination = reinstall_destination(&fixture);
+        let inspection = fixture.archive_show(&fixture.source, 0);
+        let digest = inspection["archiveSha256"].as_str().unwrap();
+        let preview = reinstall_preview(&fixture, &destination, &["--expected-sha256", digest], 0);
+        assert_preview_boundary(&preview, &destination);
+        let confirmation = preview["confirmationSha256"].as_str().unwrap();
+        let args = reinstall_args(&fixture, &destination, confirmation);
+        let before = snapshot(&fixture.root);
+        let result = response(fixture.command(&args, false).output().unwrap(), 0);
+        assert_eq!(result["assessment"], "reinstalledAndReopened");
+        assert_eq!(result["payloadVerified"], true);
+        assert_eq!(result["receiptReopened"], true);
+        assert_eq!(result["readOnly"], false);
+        assert_eq!(result["installation"], json!(destination));
+        assert_eq!(
+            result["receiptPath"],
+            json!(destination.join("zip-install-v1.json"))
+        );
+        assert_eq!(result["archiveSha256"], digest);
+        assert_eq!(result["contentDirectories"], preview["contentDirectories"]);
+        assert_eq!(result["contentFiles"], preview["contentFiles"]);
+        assert_eq!(result["saveAssessment"], preview["saveAssessment"]);
+        assert_eq!(
+            result["saveDestinationRelative"],
+            preview["saveDestinationRelative"]
+        );
+        assert_eq!(result["currentSaveState"], "unknown");
+        assert_eq!(result["compatibility"], "unknown");
+        assert_eq!(result["externalSaveAccess"], "notAccessed");
+        assert_eq!(result["removalAuthority"], false);
+        assert_eq!(result["attemptPath"], preview["attemptPath"]);
+        assert_preserved(&before, &fixture.root);
+        assert_eq!(fs::read(&external).unwrap(), b"externally managed save");
+        assert_eq!(
+            fs::read(destination.join("archive.zip")).unwrap(),
+            fs::read(&fixture.source).unwrap()
+        );
+        for name in preview["contentFiles"].as_array().unwrap() {
+            assert_eq!(
+                fs::read(destination.join("content").join(name.as_str().unwrap())).unwrap(),
+                b"abc"
+            );
+        }
+        assert!(destination
+            .join("content/wrapper/empty")
+            .metadata()
+            .unwrap()
+            .is_dir());
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(destination.join("zip-install-v1.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["archive_sha256"], digest);
+        assert_eq!(
+            receipt["gmm_archive_v1"],
+            if saves {
+                json!({"included_in_game":"wrapper/saves"})
+            } else {
+                json!("no_save")
+            }
+        );
+        assert!(receipt.get("save_import").is_none());
+        assert_eq!(receipt["preselected"], Value::Null);
+        assert_eq!(receipt["candidates"].as_array().unwrap().len(), 2);
+        assert!(!destination
+            .join("zip-selection-v1.json")
+            .try_exists()
+            .unwrap());
+        assert!(!reviewed_path(&preview, "stagePath").try_exists().unwrap());
+        assert!(reviewed_path(&preview, "attemptPath")
+            .metadata()
+            .unwrap()
+            .is_file());
+        assert_eq!(
+            fixture.show(&destination, 2)["kind"],
+            "zipInstallationUnsupported"
+        );
+        assert_eq!(
+            fixture.unchanged(&args, false, 2)["kind"],
+            "zipDestinationOccupied"
+        );
+        assert_eq!(
+            reinstall_preview(&fixture, &destination, &[], 2)["kind"],
+            "zipDestinationOccupied"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn full_reinstall_rejects_stale_native_inputs_and_changed_review_without_writes() {
+    for change in [
+        "bytes",
+        "archiveIdentity",
+        "parentIdentity",
+        "destination",
+        "confirmation",
+    ] {
+        let fixture = Fixture::new();
+        generated_full_backup(&fixture, false);
+        let destination = reinstall_destination(&fixture);
+        let preview = reinstall_preview(&fixture, &destination, &[], 0);
+        let mut confirmation = preview["confirmationSha256"].as_str().unwrap();
+        let mut chosen = destination.clone();
+        match change {
+            "bytes" => generated_full_backup(&fixture, true),
+            "archiveIdentity" => {
+                let bytes = fs::read(&fixture.source).unwrap();
+                fs::rename(&fixture.source, fixture.root.join("retained source.zip")).unwrap();
+                fs::write(&fixture.source, bytes).unwrap();
+            }
+            "parentIdentity" => {
+                fs::rename(&fixture.parent, fixture.root.join("retained parent")).unwrap();
+                fs::create_dir(&fixture.parent).unwrap();
+            }
+            "destination" => {
+                chosen = fixture
+                    .parent
+                    .join("zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAW")
+            }
+            "confirmation" => confirmation = ABC_SHA256,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            fixture.unchanged(&reinstall_args(&fixture, &chosen, confirmation), false, 2)["kind"],
+            "zipPlanChanged",
+            "{change}"
+        );
+    }
+    let fixture = Fixture::new();
+    generated_full_backup(&fixture, false);
+    let destination = reinstall_destination(&fixture);
+    let preview = reinstall_preview(&fixture, &destination, &[], 0);
+    let confirmation = preview["confirmationSha256"].as_str().unwrap();
+    fs::write(&fixture.source, b"generated corrupt backup").unwrap();
+    assert_eq!(
+        fixture.unchanged(
+            &reinstall_args(&fixture, &destination, confirmation),
+            false,
+            2
+        )["kind"],
+        "zipArchiveRejected"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn full_reinstall_refuses_occupied_names_and_unsupported_save_routes() {
+    for name in ["destination", "stagePath", "attemptPath"] {
+        let fixture = Fixture::new();
+        generated_full_backup(&fixture, false);
+        let destination = reinstall_destination(&fixture);
+        let preview = reinstall_preview(&fixture, &destination, &[], 0);
+        let path = reviewed_path(&preview, name);
+        let alias = path.with_file_name(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_uppercase(),
+        );
+        fs::write(&alias, b"occupied alias").unwrap();
+        assert_eq!(
+            fixture.unchanged(
+                &reinstall_args(
+                    &fixture,
+                    &destination,
+                    preview["confirmationSha256"].as_str().unwrap()
+                ),
+                false,
+                2
+            )["kind"],
+            "zipDestinationOccupied",
+            "{name}"
+        );
+    }
+    let fixture = Fixture::new();
+    let destination = reinstall_destination(&fixture);
+    generated_save_backup(&fixture);
+    let game = fixture.root.join("original.zip");
+    write_zip(&game, &[("game.exe", b"abc")]);
+    let preview = reinstall_preview(
+        &fixture,
+        &destination,
+        &[
+            "--game-archive",
+            game.to_str().unwrap(),
+            "--save-choice",
+            "skip",
+        ],
+        0,
+    );
+    assert_preview_boundary(&preview, &destination);
+    assert_eq!(preview["executionSupported"], false);
+    assert_eq!(
+        fixture.unchanged(
+            &reinstall_args(&fixture, &destination, ABC_SHA256),
+            false,
+            2
+        )["kind"],
+        "zipArchiveRejected"
+    );
+    gmm_zip(
+        &fixture.source,
+        1,
+        "game_and_save",
+        Some("game"),
+        Some("save"),
+        &[
+            ("game/", b"", None),
+            ("game/one.exe", b"abc", Some(ABC_SHA256)),
+            ("save/", b"", None),
+            ("save/slot.dat", b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    let preview = reinstall_preview(&fixture, &destination, &[], 0);
+    assert_preview_boundary(&preview, &destination);
+    assert_eq!(preview["executionSupported"], false);
+    assert_eq!(
+        fixture.unchanged(
+            &reinstall_args(&fixture, &destination, ABC_SHA256),
+            false,
+            2
+        )["kind"],
+        "zipArchiveRejected"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_full_reinstall_confirmations_publish_only_once() {
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    generated_full_backup(&fixture, true);
+    let destination = reinstall_destination(&fixture);
+    let preview = reinstall_preview(&fixture, &destination, &[], 0);
+    let args = reinstall_args(
+        &fixture,
+        &destination,
+        preview["confirmationSha256"].as_str().unwrap(),
+    );
+    let before = snapshot(&fixture.root);
+    let spawn = || {
+        fixture
+            .command(&args, false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn();
+    let second = spawn();
+    let mut successes = 0;
+    for output in [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ] {
+        if output.status.success() {
+            let result = response(output, 0);
+            assert_eq!(result["installation"], json!(destination));
+            assert_eq!(result["payloadVerified"], true);
+            successes += 1;
+        } else {
+            let error = response(output, 2);
+            assert!(
+                matches!(
+                    error["kind"].as_str().unwrap(),
+                    "zipDestinationOccupied" | "zipInstallUncertain"
+                ),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(successes, 1);
+    assert_eq!(
+        fs::read(destination.join("content/wrapper/saves/slot.dat")).unwrap(),
+        b"abc"
+    );
+    assert_preserved(&before, &fixture.root);
+    assert!(reviewed_path(&preview, "attemptPath")
+        .metadata()
+        .unwrap()
+        .is_file());
+    assert!(!reviewed_path(&preview, "stagePath").try_exists().unwrap());
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipDestinationOccupied"
+    );
 }
