@@ -194,29 +194,36 @@ fn reinstall_preview(args: &Args) -> CommandResult<Value> {
 
 #[cfg(windows)]
 fn reinstall_execution(args: &Args) -> CommandResult<Value> {
-    use gmm_lib::zip_game_install::reinstall_confirmed;
+    use gmm_lib::zip_game_install::{reinstall_confirmed, reinstall_pair_confirmed};
     use serde_json::json;
     use std::path::Path;
     use SurfaceFailureKind::*;
 
     let backup = Path::new(args.value("--archive"));
     let destination = Path::new(args.value("--destination"));
-    if !full_dos_path(backup) {
+    let original = args.values.get("--game-archive").map(Path::new);
+    if !full_dos_path(backup) || original.is_some_and(|path| !full_dos_path(path)) {
         return Err(source_unavailable());
     }
     if !full_dos_path(destination) {
         return Err(parent_rejected());
     }
-    let installed = reinstall_confirmed(backup, destination, args.value("--confirm-plan"))
+    let confirmation = args.value("--confirm-plan");
+    let installed = match original {
+        Some(original) => reinstall_pair_confirmed(
+            backup, original, destination, args.value("--save-destination"), confirmation,
+        ),
+        None => reinstall_confirmed(backup, destination, confirmation),
+    }
         .map_err(|error| match error.kind {
-            ZipPlanChanged => error.map_message(|_| "The confirmation no longer matches the reviewed full backup, destination identity or scope. Review the exact inputs again.".into()),
+            ZipPlanChanged => error.map_message(|_| "The confirmation no longer matches the reviewed archive inputs, explicit placement, destination identity or scope. Review the exact inputs again.".into()),
             ZipDestinationOccupied => error.map_message(|_| "The reviewed installation, stage or attempt name is occupied. Preserve and inspect all reviewed paths; do not automatically retry.".into()),
             ZipInstallUncertain => reinstall_uncertain(),
             ZipSourceUnavailable => source_unavailable(),
             ZipSourceChanged => source_changed(),
-            ZipArchiveTooLarge | ZipArchiveRejected => CommandError {
+            ZipArchiveTooLarge => CommandError {
                 kind: ZipArchiveRejected,
-                message: "Choose one verified full GMM backup with included in-game save or no declared save, within supported archive limits. Saves-only and external-save routes remain preview only.".into(),
+                message: "Choose a complete GMM backup within the supported archive size limit.".into(),
             },
             _ => error,
         })?;
@@ -233,6 +240,13 @@ fn reinstall_execution(args: &Args) -> CommandResult<Value> {
     result["sessionState"] = json!("notAssessed");
     result["externalSaveAccess"] = json!("notAccessed");
     result["removalAuthority"] = json!(false);
+    if original.is_some() {
+        result["saveOrigin"] = json!("unknown");
+        result["playSupported"] = json!(false);
+        result["replayAuthority"] = json!(false);
+        result["restoreAuthority"] = json!(false);
+        result["actionable"] = json!(false);
+    }
     Ok(result)
 }
 

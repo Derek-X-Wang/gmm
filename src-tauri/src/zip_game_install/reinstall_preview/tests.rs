@@ -1,4 +1,4 @@
-//! Generated full-backup publication boundary faults, with no game execution.
+//! Generated reinstall publication boundary faults, no game execution.
 
 use super::*;
 use crate::zip_game_install::reinstall_archive::{Entry, Manifest};
@@ -10,6 +10,7 @@ use zip::write::SimpleFileOptions;
 struct Fixture {
     _temp: TempDir,
     source: PathBuf,
+    original: Option<PathBuf>,
     parent: PathBuf,
     destination: PathBuf,
     external: PathBuf,
@@ -21,11 +22,18 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_payload("data.dat")
+        Self::with_mode(Mode::GameAndSave)
     }
 
     fn with_payload(name: &str) -> Self {
-        let payload_path = format!("game/{name}");
+        Self::with_mode_and_payload(Mode::GameAndSave, name)
+    }
+
+    fn with_mode(mode: Mode) -> Self {
+        Self::with_mode_and_payload(mode, "data.dat")
+    }
+
+    fn with_mode_and_payload(mode: Mode, name: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(temp.path()).unwrap();
         let root = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
@@ -37,19 +45,26 @@ impl Fixture {
         fs::write(&external, b"keep external save").unwrap();
         let destination = parent.join("zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV");
         let payload = b"generated inert payload";
+        let paired = mode == Mode::SaveOnly;
+        let archive_root = if paired { "save" } else { "game" };
+        let archive_file = if paired {
+            "save/slot.dat".to_owned()
+        } else {
+            format!("game/{name}")
+        };
         let manifest = Manifest {
             version: 1,
-            mode: Mode::GameAndSave,
-            game_root: Some("game".into()),
-            save_root: None,
+            mode,
+            game_root: (!paired).then(|| "game".into()),
+            save_root: paired.then(|| "save".into()),
             entries: vec![
                 Entry {
-                    path: "game".into(),
+                    path: archive_root.into(),
                     bytes: None,
                     sha256: None,
                 },
                 Entry {
-                    path: payload_path.clone(),
+                    path: archive_file.clone(),
                     bytes: Some(payload.len() as u64),
                     sha256: Some(sha256_hex(payload)),
                 },
@@ -61,16 +76,29 @@ impl Fixture {
         zip.start_file("manifest.json", options).unwrap();
         zip.write_all(&serde_json::to_vec(&manifest).unwrap())
             .unwrap();
-        zip.add_directory("game/", options).unwrap();
-        zip.start_file(payload_path, options).unwrap();
+        zip.add_directory(format!("{archive_root}/"), options)
+            .unwrap();
+        zip.start_file(archive_file, options).unwrap();
         zip.write_all(payload).unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         fs::write(&source, &bytes).unwrap();
+        let original = paired.then(|| {
+            let path = root.join("original.zip");
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("game.exe", options).unwrap();
+            zip.write_all(b"generated original game").unwrap();
+            fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+            path
+        });
         let preview = preview_reinstall(
             &source,
-            None,
+            original.as_deref(),
             &destination,
-            SaveChoice::Unchosen,
+            if paired {
+                SaveChoice::Relative("saves")
+            } else {
+                SaveChoice::Unchosen
+            },
             None,
             None,
         )
@@ -80,6 +108,7 @@ impl Fixture {
         Self {
             _temp: temp,
             source,
+            original,
             parent,
             destination,
             external,
@@ -94,12 +123,23 @@ impl Fixture {
         &self,
         checkpoint: impl FnMut(PublishPhase) -> Result<()>,
     ) -> CommandResult<ReinstalledArchive> {
-        reinstall_confirmed_with_hook(
-            &self.source,
-            &self.destination,
-            &self.confirmation,
-            checkpoint,
-        )
+        if let Some(original) = &self.original {
+            confirm_reinstall(
+                &self.source,
+                Some(original),
+                &self.destination,
+                SaveChoice::Relative("saves"),
+                &self.confirmation,
+                checkpoint,
+            )
+        } else {
+            reinstall_confirmed_with_hook(
+                &self.source,
+                &self.destination,
+                &self.confirmation,
+                checkpoint,
+            )
+        }
     }
 
     fn refuses_replay(&self) {
@@ -263,6 +303,88 @@ fn full_reinstall_confirmation_keeps_original_v1_digest_serialization() {
     ))
     .unwrap();
     assert_eq!(fixture.confirmation, sha256_hex(&bytes));
+}
+
+#[test]
+fn paired_reinstall_faults_keep_both_archives_claim_and_deny_replay() {
+    for fault in [
+        "beforeRename",
+        "lateCollision",
+        "corruptSaveCopy",
+        "corruptGameCopy",
+    ] {
+        let fixture = Fixture::with_mode(Mode::SaveOnly);
+        let original = fixture.original.as_ref().unwrap();
+        let original_bytes = fs::read(original).unwrap();
+        let alias = fixture.destination.with_file_name(
+            fixture
+                .destination
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_uppercase(),
+        );
+        let error = fixture
+            .apply(|phase| {
+                match (fault, phase) {
+                    ("beforeRename", PublishPhase::BeforeRename) => {
+                        return Err("generated loss before publication".into())
+                    }
+                    ("lateCollision", PublishPhase::BeforeRename) => {
+                        fs::write(&alias, b"keep late collision")?
+                    }
+                    ("corruptSaveCopy", PublishPhase::BeforeReopen) => {
+                        fs::write(fixture.destination.join(SAVE_ARCHIVE), b"changed copy")?
+                    }
+                    ("corruptGameCopy", PublishPhase::BeforeReopen) => {
+                        fs::write(fixture.destination.join(ARCHIVE), b"changed copy")?
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ZipInstallUncertain, "{fault}");
+        let staged = matches!(fault, "beforeRename" | "lateCollision");
+        let retained = if staged {
+            &fixture.stage
+        } else {
+            &fixture.destination
+        };
+        if fault == "lateCollision" {
+            assert_eq!(fs::read(&alias).unwrap(), b"keep late collision");
+        }
+        assert_eq!(
+            fs::read(retained.join(ARCHIVE)).unwrap(),
+            if fault == "corruptGameCopy" {
+                b"changed copy".as_slice()
+            } else {
+                original_bytes.as_slice()
+            }
+        );
+        assert_eq!(
+            fs::read(retained.join(SAVE_ARCHIVE)).unwrap(),
+            if fault == "corruptSaveCopy" {
+                b"changed copy".as_slice()
+            } else {
+                fixture.bytes.as_slice()
+            }
+        );
+        assert_eq!(
+            fs::read(retained.join("content/game.exe")).unwrap(),
+            b"generated original game"
+        );
+        assert_eq!(
+            fs::read(retained.join("content/saves/slot.dat")).unwrap(),
+            b"generated inert payload"
+        );
+        let receipt = fs::read(retained.join(INSTALL_RECEIPT)).unwrap();
+        fixture.refuses_replay();
+        assert_eq!(fs::read(retained.join(INSTALL_RECEIPT)).unwrap(), receipt);
+        assert_eq!(fs::read(original).unwrap(), original_bytes);
+        assert_eq!(fixture.stage.try_exists().unwrap(), staged);
+    }
 }
 
 #[test]
