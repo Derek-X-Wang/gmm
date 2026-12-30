@@ -1210,6 +1210,17 @@ impl ImporterEvacuationWitness {
     }
 }
 
+/// Presence is enough to refuse a recorded-state preview. Do not decode
+/// witness paths here: their validated loader may canonicalize paths.
+/// No identity or authority is inferred from an unvalidated row.
+pub(super) async fn has_recorded_reinstall(connection: &mut SqliteConnection) -> Result<bool> {
+    let query = format!("SELECT EXISTS(SELECT 1 FROM {REINSTALL_SWAPS_TABLE})");
+    Ok(sqlx::query_scalar(&query)
+        .persistent(false)
+        .fetch_one(connection)
+        .await?)
+}
+
 pub(super) async fn load_reinstall_swap_witnesses(
     connection: &mut SqliteConnection,
 ) -> Result<Vec<ReinstallSwapWitness>> {

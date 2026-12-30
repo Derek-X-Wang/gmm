@@ -177,11 +177,7 @@ impl Core {
         // Loading reinstall witnesses can canonicalize their recorded paths.
         // Refuse any such row in the same read snapshot before the shared
         // Library listing encounters it.
-        let recorded_reinstall: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reinstall_swaps)")
-                .fetch_one(&mut *transaction)
-                .await?;
-        if recorded_reinstall {
+        if super::library_mutation::has_recorded_reinstall(&mut transaction).await? {
             return Err(Error::PresetPreviewRefused(
                 "A Library reinstall needs attention. Resolve it in GMM before previewing a preset.".into(),
             ));
