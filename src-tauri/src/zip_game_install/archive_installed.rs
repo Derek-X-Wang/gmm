@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::archive_inspection::inspect_archive_held;
 use super::common::{refuse_nested, split, Held, Tree, INSTALL_RECEIPT};
 use super::receipt::{
     archive_game_entries, candidates, full_archive_save, receipt_failure, write_archive_file,
@@ -635,6 +636,172 @@ fn read_paired(installation: &Path) -> Result<HeldArchive<PairedInstalledView>> 
     };
     view.selected = evidence.read_choice(choice_present)?;
     Ok(HeldArchive { view, evidence })
+}
+
+/// A read-only comparison against the exact current imported save subtree.
+/// The observation names existing paths only; an unobserved path is not a
+/// proven available destination for a future write.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCollisionPreview {
+    installation: PathBuf,
+    incoming_archive_sha256: String,
+    retained_save_archive_sha256: String,
+    save_destination_relative: String,
+    incoming_entry_count: usize,
+    observed_paths: Vec<SavePathObservation>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavePathObservation {
+    incoming_relative: String,
+    existing_relative: String,
+    assessment: &'static str,
+}
+
+/// Require the caller to explicitly select a backup digest, exact paired
+/// installation and its recorded relative save destination. Both archives
+/// and every listed current file stay held during the comparison. There is
+/// no user-selected external tree, writer handoff or import authority.
+pub fn preview_save_collisions(
+    backup: &Path,
+    expected_sha256: &str,
+    installation: &Path,
+    destination: &str,
+) -> CommandResult<SaveCollisionPreview> {
+    let (_, mut source, incoming) = inspect_archive_held(backup)?;
+    if incoming.manifest.mode != Mode::SaveOnly {
+        return Err(CommandError {
+            kind: ZipArchiveRejected,
+            message: "Choose a verified save-only backup.".into(),
+        });
+    }
+    if !incoming.digest.eq_ignore_ascii_case(expected_sha256) {
+        return Err(CommandError {
+            kind: ZipSourceChanged,
+            message: "The selected backup differs from the reviewed digest.".into(),
+        });
+    }
+    let held = read_paired(installation).map_err(reopen_error)?;
+    if destination != held.view.save_destination_relative {
+        return Err(CommandError {
+            kind: ZipArchiveRejected,
+            message:
+                "Choose the exact relative save destination recorded in this paired reinstall."
+                    .into(),
+        });
+    }
+    let evidence = &held.evidence;
+    if source
+        .held
+        .is_or_is_below(evidence.installed.root.dir.identity)
+    {
+        return Err(CommandError {
+            kind: ZipArchiveRejected,
+            message: "Choose a separate backup outside the checked installation.".into(),
+        });
+    }
+    let observations =
+        observe_save_paths(&evidence.tree, destination, &incoming).map_err(|_| CommandError {
+            kind: ZipArchiveRejected,
+            message: "The proposed save paths exceed the supported literal layout limits.".into(),
+        })?;
+    source.check_unchanged().map_err(|_| CommandError {
+        kind: ZipSourceChanged,
+        message: "The selected backup could not be rechecked.".into(),
+    })?;
+    let (_, name) = split(installation).map_err(reopen_error)?;
+    let (stage, _) = reinstall_names(name).map_err(reopen_error)?;
+    recheck_tree(
+        &evidence._content,
+        &evidence.tree,
+        &evidence._parent,
+        &stage,
+    )
+    .map_err(reopen_error)?;
+    if check_root(&evidence.installed.root.dir, ChoiceRoute::Paired).map_err(reopen_error)?
+        != evidence.choice.is_some()
+    {
+        return Err(reopen_error(stale(
+            "the paired folder changed during inspection",
+        )));
+    }
+    let incoming_entry_count = incoming.payload().len() - 1;
+    Ok(SaveCollisionPreview {
+        installation: installation.to_owned(),
+        incoming_archive_sha256: incoming.digest,
+        retained_save_archive_sha256: held.view.save_archive_sha256,
+        save_destination_relative: destination.to_owned(),
+        incoming_entry_count,
+        observed_paths: observations,
+    })
+}
+
+fn observe_save_paths(
+    tree: &Tree,
+    destination: &str,
+    incoming: &reinstall_archive::VerifiedArchive,
+) -> Result<Vec<SavePathObservation>> {
+    let existing: BTreeMap<_, _> = tree
+        .directories
+        .iter()
+        .map(|path| (path.to_ascii_lowercase(), (path.as_str(), None)))
+        .chain(tree.files.iter().map(|file| {
+            (
+                file.path.to_ascii_lowercase(),
+                (file.path.as_str(), Some(file.file.sha256.as_str())),
+            )
+        }))
+        .collect();
+    let mut observed = Vec::new();
+    let mut budget = archive::Budget::default();
+    for (incoming_path, payload) in incoming.payload() {
+        if incoming_path == "save" {
+            continue;
+        }
+        let relative = incoming_path
+            .strip_prefix("save/")
+            .ok_or("unexpected save path")?;
+        let target = format!("{destination}/{relative}");
+        budget.charge(&target)?;
+        let observation = if let Some(&(path, digest)) = existing.get(&target.to_ascii_lowercase())
+        {
+            let assessment = if path != target {
+                "caseAlias"
+            } else {
+                match (payload, digest) {
+                    (Payload::Directory, None) => "existingDirectory",
+                    (Payload::File(bytes), Some(digest)) if sha256_hex(bytes) == digest => {
+                        "matchingFileDigest"
+                    }
+                    (Payload::File(_), Some(_)) => "differentFileDigest",
+                    _ => "fileDirectoryConflict",
+                }
+            };
+            Some((path, assessment))
+        } else {
+            target.match_indices('/').find_map(|(slash, _)| {
+                let ancestor = &target[..slash];
+                let &(path, digest) = existing.get(&ancestor.to_ascii_lowercase())?;
+                if digest.is_some() {
+                    Some((path, "ancestorFile"))
+                } else if path != ancestor {
+                    Some((path, "ancestorCaseAlias"))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((path, assessment)) = observation {
+            observed.push(SavePathObservation {
+                incoming_relative: relative.to_owned(),
+                existing_relative: path.to_owned(),
+                assessment,
+            });
+        }
+    }
+    Ok(observed)
 }
 
 /// Consent preview for one explicit eligible path. It carries no live authority.

@@ -48,7 +48,7 @@ a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
 `zip-archive-show`, `zip-archive-installed-show`, `zip-paired-installed-show`,
 `zip-archive-select-plan`, `zip-archive-select`, `zip-paired-select-plan`,
-`zip-paired-select`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
+`zip-paired-select`, `zip-paired-save-collisions`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -78,6 +78,7 @@ before using the CLI against the same data directory.
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
 | `zip-archive-installed-show` | `--installation PATH` | Current verified full-reinstall inventory and archive choice |
 | `zip-paired-installed-show` | `--installation PATH` | Current verified paired reinstall inventory, including imported save files |
+| `zip-paired-save-collisions` | `--archive PATH --expected-sha256 HEX --installation PATH --save-destination RELATIVE` | Read-only observed existing paths in the exact current imported save subtree |
 | `zip-archive-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible full-reinstall EXE |
 | `zip-archive-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Create and verify one isolated archive choice |
 | `zip-paired-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible paired-reinstall game EXE |
@@ -355,6 +356,41 @@ an imported save. The paired result grants no launch, replay or removal
 authority. Any failure after attempting publication is uncertain, so preserve
 both originals and all reviewed paths; there is no alternate destination or
 automatic retry.
+
+## Compare a verified save backup with a confirmed paired installation (Windows)
+
+```powershell
+gmm-cli zip-archive-show --archive "C:\Test\another-save.zip"
+gmm-cli zip-paired-save-collisions --archive "C:\Test\another-save.zip" --expected-sha256 REVIEWED_SHA256 --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --save-destination "wrapper/saves"
+```
+
+Choose the verified save-only backup and its displayed digest, one exact existing
+paired installation, and the relative save destination recorded by that
+installation. The reader reopens both retained ZIPs, receipt, claim and exact
+current payload with the existing paired consistency checks. It independently
+verifies and holds the incoming backup and refuses an archive inside the
+installation, the wrong route or a different relative destination. Any missing,
+changed, ambiguous or unavailable evidence, including an already-open writer,
+refuses the comparison. An installation whose saved contents changed since the
+confirmed restore is outside this supported route.
+
+`observedPaths` lists only proven existing paths, with `incomingRelative`
+relative to the incoming save root and `existingRelative` relative to the
+installation content root. Assessments distinguish `matchingFileDigest`,
+`differentFileDigest`, `existingDirectory`, `fileDirectoryConflict`,
+`caseAlias`, `ancestorFile` and `ancestorCaseAlias`. A matching digest is still
+an occupied file. Incoming paths with no observed existing path are omitted;
+this is no proof of future availability, including alternate native aliases.
+The explicit choices are `keepExistingAndSkip` (keep the entire current save
+and import nothing) or `chooseAnotherSupportedDestination` (return to a new
+explicit review, for example the existing fresh-child reinstall route).
+
+No confirmation, write path, replacement, merge or actual import is provided.
+The result does not assess game/save compatibility, historical provenance,
+other current save locations, external profiles, or session state. Held handles
+and repeat inventory checks support the current observation only; a later
+operation requires independent new evidence. No restore or overwrite authority
+is conveyed even if the observed list is empty.
 
 ## Inspect a confirmed paired save-only reinstall (Windows)
 

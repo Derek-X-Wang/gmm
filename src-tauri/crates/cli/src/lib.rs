@@ -104,6 +104,12 @@ impl Args {
             "import" => &["--game", "--source"],
             "import-zip" => &["--game", "--archive", "--name"],
             "zip-inspect" | "zip-archive-show" => &["--archive"],
+            "zip-paired-save-collisions" => &[
+                "--archive",
+                "--expected-sha256",
+                "--installation",
+                "--save-destination",
+            ],
             "zip-reinstall-plan" => &["--archive", "--destination"],
             "zip-reinstall" => &["--archive", "--destination", "--confirm-plan"],
             "zip-install-plan" => &["--archive", "--parent"],
@@ -167,6 +173,7 @@ impl Args {
             "zip-show"
                 | "zip-archive-installed-show"
                 | "zip-paired-installed-show"
+                | "zip-paired-save-collisions"
                 | "zip-select-plan"
                 | "zip-select"
                 | "zip-archive-select-plan"
@@ -310,6 +317,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             | "zip-show"
             | "zip-archive-installed-show"
             | "zip-paired-installed-show"
+            | "zip-paired-save-collisions"
             | "zip-select-plan"
             | "zip-select"
             | "zip-archive-select-plan"

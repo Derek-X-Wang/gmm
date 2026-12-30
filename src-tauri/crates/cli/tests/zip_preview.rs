@@ -4948,3 +4948,458 @@ fn paired_choice_cli_competing_confirmations_create_at_most_one_record() {
     assert_preserved(&before, &fixture.root);
     assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
 }
+
+fn save_collision_args<'a>(
+    backup: &'a Path,
+    digest: &'a str,
+    installation: &'a Path,
+    destination: &'a str,
+) -> [&'a str; 9] {
+    [
+        "zip-paired-save-collisions",
+        "--archive",
+        backup.to_str().unwrap(),
+        "--expected-sha256",
+        digest,
+        "--installation",
+        installation.to_str().unwrap(),
+        "--save-destination",
+        destination,
+    ]
+}
+
+#[test]
+fn paired_save_collision_requires_explicit_inputs_and_refuses_mutation_options() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    let args = save_collision_args(&fixture.source, ABC_SHA256, &child, "saves");
+    for index in [1, 3, 5, 7] {
+        let mut missing = args.to_vec();
+        missing.drain(index..index + 2);
+        assert_eq!(fixture.unchanged(&missing, false, 1)["kind"], "other");
+    }
+    assert_eq!(fixture.unchanged(&args, true, 1)["kind"], "other");
+    for extra in [
+        vec!["--confirm"],
+        vec!["--dry-run"],
+        vec!["--allow-attention"],
+        vec!["--confirm-plan", ABC_SHA256],
+        vec!["--save-choice", "external"],
+        vec!["--game-archive", "other.zip"],
+        vec!["--candidate", "game.exe"],
+    ] {
+        let mut command = args.to_vec();
+        command.extend(extra);
+        assert_eq!(fixture.unchanged(&command, false, 1)["kind"], "other");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn paired_save_collision_refuses_unsupported_platform_without_profile() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    let args = save_collision_args(&fixture.source, ABC_SHA256, &child, "saves");
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "unsupportedPlatform"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_save_collision_observes_exact_existing_paths_without_writes() {
+    let fixture = Fixture::new();
+    let (child, _, _) = restore_for_paired_view(&fixture, &[("wrapper/game.exe", b"game")]);
+    let backup = fixture.root.join("different verified backup.zip");
+    let relative = "wrapper/SaveRoot/new";
+    gmm_zip(
+        &backup,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            ("save/deep/", b"", None),
+            ("save/deep/slot.EXE", b"abc", Some(ABC_SHA256)),
+            ("save/empty/", b"", None),
+            ("save/new.dat", b"abc", Some(ABC_SHA256)),
+            (
+                "save/slot.dat",
+                b"xyz",
+                Some("3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282"),
+            ),
+        ],
+    );
+    let verified = fixture.archive_show(&backup, 0);
+    let digest = verified["archiveSha256"].as_str().unwrap();
+    let result = fixture.unchanged(
+        &save_collision_args(&backup, digest, &child, relative),
+        false,
+        0,
+    );
+    assert_eq!(result["scope"], "pairedGmmSaveCollisionObservationV1");
+    assert_eq!(result["installation"], json!(child));
+    assert_eq!(result["saveDestinationRelative"], relative);
+    assert_eq!(result["incomingArchiveSha256"], digest);
+    let view = fixture.unchanged(&paired_installed_args(&child), false, 0);
+    assert_eq!(
+        result["retainedSaveArchiveSha256"],
+        view["saveArchiveSha256"]
+    );
+    assert_eq!(result["incomingEntryCount"], 5);
+    assert_eq!(
+        result["observedPaths"],
+        json!([
+            {"incomingRelative":"deep","existingRelative":"wrapper/SaveRoot/new/deep","assessment":"existingDirectory"},
+            {"incomingRelative":"deep/slot.EXE","existingRelative":"wrapper/SaveRoot/new/deep/slot.EXE","assessment":"matchingFileDigest"},
+            {"incomingRelative":"empty","existingRelative":"wrapper/SaveRoot/new/empty","assessment":"existingDirectory"},
+            {"incomingRelative":"slot.dat","existingRelative":"wrapper/SaveRoot/new/slot.dat","assessment":"differentFileDigest"}
+        ])
+    );
+    assert_eq!(result["readOnly"], true);
+    assert_eq!(result["incomingPayloadVerified"], true);
+    assert_eq!(
+        result["targetConsistency"],
+        "exactPairedReceiptAndHeldPayload"
+    );
+    assert_eq!(result["restoreAuthority"], false);
+    assert_eq!(result["overwriteSupported"], false);
+    assert_eq!(result["externalSaveAccess"], "notAccessed");
+    assert_eq!(result["unobservedPaths"], "notAssessedForFutureWrites");
+    assert_eq!(
+        result["choices"],
+        json!(["keepExistingAndSkip", "chooseAnotherSupportedDestination"])
+    );
+    assert!(result.get("confirmationSha256").is_none());
+
+    // Both archives remain independently verified, but their layouts disagree.
+    let aliases = fixture.root.join("conflicting backup.zip");
+    gmm_zip(
+        &aliases,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            ("save/DEEP/", b"", None),
+            ("save/DEEP/other.dat", b"abc", Some(ABC_SHA256)),
+            ("save/empty", b"abc", Some(ABC_SHA256)),
+            ("save/slot.dat/", b"", None),
+            ("save/slot.dat/child.dat", b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    let verified = fixture.archive_show(&aliases, 0);
+    let result = fixture.unchanged(
+        &save_collision_args(
+            &aliases,
+            verified["archiveSha256"].as_str().unwrap(),
+            &child,
+            relative,
+        ),
+        false,
+        0,
+    );
+    assert_eq!(
+        result["observedPaths"],
+        json!([
+            {"incomingRelative":"DEEP","existingRelative":"wrapper/SaveRoot/new/deep","assessment":"caseAlias"},
+            {"incomingRelative":"DEEP/other.dat","existingRelative":"wrapper/SaveRoot/new/deep","assessment":"ancestorCaseAlias"},
+            {"incomingRelative":"empty","existingRelative":"wrapper/SaveRoot/new/empty","assessment":"fileDirectoryConflict"},
+            {"incomingRelative":"slot.dat","existingRelative":"wrapper/SaveRoot/new/slot.dat","assessment":"fileDirectoryConflict"},
+            {"incomingRelative":"slot.dat/child.dat","existingRelative":"wrapper/SaveRoot/new/slot.dat","assessment":"ancestorFile"}
+        ])
+    );
+    assert_eq!(result["restoreAuthority"], false);
+
+    let unobserved = fixture.root.join("unobserved backup.zip");
+    gmm_zip(
+        &unobserved,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            ("save/new.dat", b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    let verified = fixture.archive_show(&unobserved, 0);
+    let result = fixture.unchanged(
+        &save_collision_args(
+            &unobserved,
+            verified["archiveSha256"].as_str().unwrap(),
+            &child,
+            relative,
+        ),
+        false,
+        0,
+    );
+    assert_eq!(result["observedPaths"], json!([]));
+    assert_eq!(result["unobservedPaths"], "notAssessedForFutureWrites");
+    assert_eq!(result["restoreAuthority"], false);
+    assert_eq!(result["overwriteSupported"], false);
+    assert!(result.get("confirmationSha256").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_save_collision_refuses_changed_or_unheld_evidence_without_writes() {
+    let fixture = Fixture::new();
+    let (child, _, _) = restore_for_paired_view(&fixture, &[("wrapper/game.exe", b"game")]);
+    let backup = fixture.root.join("verified backup.zip");
+    fs::copy(&fixture.source, &backup).unwrap();
+    let checked = fixture.archive_show(&backup, 0);
+    let digest = checked["archiveSha256"].as_str().unwrap();
+    let relative = "wrapper/SaveRoot/new";
+    let args = save_collision_args(&backup, digest, &child, relative);
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    // A valid archive reached through an alternate parent spelling must refuse
+    // without disclosing the underlying spelling (or any other native path).
+    let alternate_backup = fixture.parent.join("alias backup.zip");
+    fs::copy(&backup, &alternate_backup).unwrap();
+    let alternate_parent = fixture.root.join("CHOSEN PARENT");
+    let backup_alias = alternate_parent.join("alias backup.zip");
+    let child_alias = alternate_parent.join(child.file_name().unwrap());
+    assert_eq!(
+        fs::canonicalize(&backup_alias).unwrap(),
+        fs::canonicalize(&alternate_backup).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(&child_alias).unwrap(),
+        fs::canonicalize(&child).unwrap()
+    );
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&backup_alias, digest, &child, relative),
+            false,
+            2
+        ),
+        json!({
+            "kind": "zipSourceUnavailable",
+            "message": "Use the exact full local NTFS path of an existing regular ZIP file and close any program writing it."
+        })
+    );
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&backup, digest, &child_alias, relative),
+            false,
+            2
+        ),
+        json!({
+            "kind": "zipInstallationUnavailable",
+            "message": "The supplied child could not be opened with the required exact local NTFS spelling, directory identity and private access. Its state is uncertain."
+        })
+    );
+    // The incoming path fits the archive budget but exceeds it when mapped
+    // under the actual recorded destination. No destination is probed/written.
+    let long_backup = fixture.root.join("layout budget backup.zip");
+    let long_path = format!("save/{}", "x".repeat(230));
+    gmm_zip(
+        &long_backup,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            (long_path.as_str(), b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    let verified = fixture.archive_show(&long_backup, 0);
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(
+                &long_backup,
+                verified["archiveSha256"].as_str().unwrap(),
+                &child,
+                relative
+            ),
+            false,
+            2
+        ),
+        json!({
+            "kind": "zipArchiveRejected",
+            "message": "Choose a separate complete-format GMM save-only ZIP with matching manifest and payload and the exact recorded relative save destination. Keep the proposed paths and sizes within the supported layout limits. Preserve uncertain evidence."
+        })
+    );
+    // Use a separate disposable fixture for the oversize input so subsequent
+    // current-target snapshots do not reread a large generated file.
+    let oversize = Fixture::new();
+    let file = fs::File::create(&oversize.source).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let before = snapshot(&fixture.root);
+    assert_eq!(
+        oversize.unchanged(
+            &save_collision_args(&oversize.source, digest, &child, relative),
+            false,
+            2
+        ),
+        json!({
+            "kind": "zipArchiveRejected",
+            "message": "The GMM archive exceeds the 64 MiB file size limit. Preserve it and choose a smaller supported archive (at most 67,108,864 bytes)."
+        })
+    );
+    assert_eq!(before, snapshot(&fixture.root));
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    for bad_relative in [
+        "wrapper/SaveRoot/other",
+        "wrapper/saveroot/new",
+        "../external.dat",
+    ] {
+        assert_eq!(
+            fixture.unchanged(
+                &save_collision_args(&backup, digest, &child, bad_relative),
+                false,
+                2
+            )["kind"],
+            "zipArchiveRejected"
+        );
+    }
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&backup, ABC_SHA256, &child, relative),
+            false,
+            2
+        )["kind"],
+        "zipSourceChanged"
+    );
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&fixture.root.join("missing.zip"), digest, &child, relative),
+            false,
+            2,
+        )["kind"],
+        "zipSourceUnavailable"
+    );
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&child.join("save-archive.zip"), digest, &child, relative),
+            false,
+            2
+        )["kind"],
+        "zipArchiveRejected"
+    );
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(&backup, digest, &fixture.parent, relative),
+            false,
+            2,
+        )["kind"],
+        "zipInstallationPathRejected"
+    );
+    let writer = fs::OpenOptions::new().write(true).open(&backup).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipSourceUnavailable"
+    );
+    drop(writer);
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    let slot = child.join("content/wrapper/SaveRoot/new/slot.dat");
+    let writer = fs::OpenOptions::new().write(true).open(&slot).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptUnreadable"
+    );
+    drop(writer);
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    let retained = child.join("save-archive.zip");
+    let old = fs::read(&retained).unwrap();
+    fs::write(&retained, b"corrupt retained archive").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptStale"
+    );
+    fs::write(&retained, old).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    let receipt = child.join("zip-install-v1.json");
+    let old = fs::read(&receipt).unwrap();
+    fs::write(&receipt, b"corrupt receipt").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptMalformed"
+    );
+    fs::write(&receipt, old).unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 0)["restoreAuthority"],
+        false
+    );
+    fs::write(&slot, b"changed current save").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipReceiptStale"
+    );
+    assert_eq!(fs::read(&slot).unwrap(), b"changed current save");
+    fs::write(&backup, b"corrupt backup").unwrap();
+    assert_eq!(
+        fixture.unchanged(&args, false, 2)["kind"],
+        "zipArchiveRejected"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_save_collision_refuses_full_archive_or_full_installation() {
+    let fixture = Fixture::new();
+    generated_full_backup(&fixture, false);
+    let child = reinstall_destination(&fixture);
+    restore_for_archive_view(&fixture, &child);
+    let backup = fixture.root.join("verified save only.zip");
+    gmm_zip(
+        &backup,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            ("save/slot.dat", b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    let verified = fixture.archive_show(&backup, 0);
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(
+                &backup,
+                verified["archiveSha256"].as_str().unwrap(),
+                &child,
+                "saves"
+            ),
+            false,
+            2
+        )["kind"],
+        "zipInstallationUnsupported"
+    );
+    let verified = fixture.archive_show(&fixture.source, 0);
+    assert_eq!(
+        fixture.unchanged(
+            &save_collision_args(
+                &fixture.source,
+                verified["archiveSha256"].as_str().unwrap(),
+                &child,
+                "saves"
+            ),
+            false,
+            2
+        )["kind"],
+        "zipArchiveRejected"
+    );
+}

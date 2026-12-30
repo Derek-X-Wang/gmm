@@ -12,8 +12,9 @@ mod archive_inspection;
 mod archive_installed;
 pub use archive_installed::{
     inspect_archive_installed, inspect_paired_installed, plan_archive_selection,
-    plan_paired_selection, select_archive_confirmed, select_paired_confirmed, ArchiveInstalledView,
-    ArchiveSelectionReview, PairedInstalledView, PairedSelectionReview,
+    plan_paired_selection, preview_save_collisions, select_archive_confirmed,
+    select_paired_confirmed, ArchiveInstalledView, ArchiveSelectionReview, PairedInstalledView,
+    PairedSelectionReview, SaveCollisionPreview,
 };
 mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};

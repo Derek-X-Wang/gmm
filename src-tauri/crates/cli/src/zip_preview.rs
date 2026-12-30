@@ -15,6 +15,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
         } else if args.command == "zip-archive-show" {
             "GMM archive inspection requires Windows and local NTFS paths."
+        } else if args.command == "zip-paired-save-collisions" {
+            "GMM paired save collision inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall-plan" {
             "GMM reinstall preview requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall" {
@@ -42,6 +44,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
 
     if args.command == "zip-archive-show" {
         return archive_show(Path::new(args.value("--archive")));
+    }
+    if args.command == "zip-paired-save-collisions" {
+        return save_collisions(args);
     }
     if args.command == "zip-reinstall-plan" {
         return reinstall_preview(args);
@@ -134,6 +139,57 @@ fn archive_show(path: &std::path::Path) -> CommandResult<Value> {
     result["sessionState"] = json!("notAssessed");
     result["removalAuthority"] = json!(false);
     result["destinationAssessment"] = json!("notChecked");
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn save_collisions(args: &Args) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::preview_save_collisions;
+    use serde_json::json;
+    use std::path::Path;
+    use SurfaceFailureKind::*;
+    let backup = Path::new(args.value("--archive"));
+    let installation = Path::new(args.value("--installation"));
+    if !full_dos_path(backup) {
+        return Err(source_unavailable());
+    }
+    if !full_dos_path(installation) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let preview = preview_save_collisions(
+        backup,
+        args.value("--expected-sha256"),
+        installation,
+        args.value("--save-destination"),
+    )
+    .map_err(|error| {
+        let message = match error.kind {
+            ZipSourceUnavailable => return source_unavailable(),
+            ZipSourceChanged => "The selected backup no longer matches the reviewed digest or could not be rechecked. Inspect the exact selected backup again.",
+            ZipArchiveTooLarge => return CommandError {
+                kind: ZipArchiveRejected,
+                message: "The GMM archive exceeds the 64 MiB file size limit. Preserve it and choose a smaller supported archive (at most 67,108,864 bytes).".into(),
+            },
+            ZipArchiveRejected => "Choose a separate complete-format GMM save-only ZIP with matching manifest and payload and the exact recorded relative save destination. Keep the proposed paths and sizes within the supported layout limits. Preserve uncertain evidence.",
+            ZipInstallationUnsupported => "Choose the exact new folder from a confirmed paired save-only reinstall.",
+            ZipInstallationPathRejected | ZipInstallationMissing | ZipInstallationUnavailable => return receipt_error(error.kind),
+            ZipReceiptMissing => "The installation receipt is missing. Preserve the folder, both archives and attempt.",
+            _ => "The paired folder, both retained archives, receipt, attempt or literal payload could not be verified together. Preserve the reviewed paths and close any writer before another inspection.",
+        };
+        error.map_message(|_| message.into())
+    })?;
+    let mut result = serde_json::to_value(preview)
+        .map_err(|_| CommandError::other("could not describe save collision evidence"))?;
+    result["scope"] = json!("pairedGmmSaveCollisionObservationV1");
+    result["assessment"] = json!("existingPathsObserved");
+    result["readOnly"] = json!(true);
+    result["incomingPayloadVerified"] = json!(true);
+    result["targetConsistency"] = json!("exactPairedReceiptAndHeldPayload");
+    result["restoreAuthority"] = json!(false);
+    result["overwriteSupported"] = json!(false);
+    result["externalSaveAccess"] = json!("notAccessed");
+    result["unobservedPaths"] = json!("notAssessedForFutureWrites");
+    result["choices"] = json!(["keepExistingAndSkip", "chooseAnotherSupportedDestination"]);
     Ok(result)
 }
 
