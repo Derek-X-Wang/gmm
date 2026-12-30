@@ -3611,9 +3611,16 @@ impl Core {
     /// Read the active variant ID for a mod (None if no variants or
     /// none active).
     pub async fn active_variant_id(&self, mod_id: &str) -> Result<Option<String>> {
+        Self::active_variant_id_with(mod_id, &self.pool).await
+    }
+
+    async fn active_variant_id_with<'e>(
+        mod_id: &str,
+        executor: impl Executor<'e, Database = Sqlite>,
+    ) -> Result<Option<String>> {
         let row = sqlx::query("SELECT active_variant_id FROM mods WHERE id = ?")
             .bind(mod_id)
-            .fetch_one(&self.pool)
+            .fetch_one(executor)
             .await?;
         Ok(row.try_get::<Option<String>, _>("active_variant_id")?)
     }
@@ -3745,9 +3752,16 @@ impl Core {
     /// Read the persisted install path for a game (None until the user
     /// has picked one or slice 2 has auto-detected one).
     pub async fn game_install_path(&self, game: GameCode) -> Result<Option<PathBuf>> {
+        Self::game_install_path_with(game, &self.pool).await
+    }
+
+    async fn game_install_path_with<'e>(
+        game: GameCode,
+        executor: impl Executor<'e, Database = Sqlite>,
+    ) -> Result<Option<PathBuf>> {
         let row = sqlx::query("SELECT install_path FROM games WHERE code = ?")
             .bind(game.as_str())
-            .fetch_one(&self.pool)
+            .fetch_one(executor)
             .await?;
         let install_path: Option<String> = row.try_get("install_path")?;
         Ok(install_path.map(PathBuf::from))
@@ -4818,26 +4832,32 @@ impl Core {
 
     /// List every Mod for a given game, ordered by creation time ascending.
     pub async fn list_mods(&self, game: GameCode) -> Result<Vec<Mod>> {
-        let mut recoveries: std::collections::HashMap<_, _> = self
-            .reinstall_swap_witnesses()
-            .await?
-            .into_iter()
-            .filter_map(|witness| {
-                let mod_id = witness.mod_id().to_string();
-                witness.recovery().map(|recovery| (mod_id, recovery))
-            })
-            .collect();
-        let mut enabled_transition_recoveries: std::collections::HashMap<_, _> = {
-            let mut connection = self.pool.acquire().await?;
-            library_mutation::load_enabled_transition_witnesses(&mut connection)
+        let mut connection = self.pool.acquire().await?;
+        Self::list_mods_with(game, &mut connection).await
+    }
+
+    async fn list_mods_with(
+        game: GameCode,
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<Mod>> {
+        let mut recoveries: std::collections::HashMap<_, _> =
+            library_mutation::load_reinstall_swap_witnesses(connection)
                 .await?
                 .into_iter()
                 .filter_map(|witness| {
                     let mod_id = witness.mod_id().to_string();
                     witness.recovery().map(|recovery| (mod_id, recovery))
                 })
-                .collect()
-        };
+                .collect();
+        let mut enabled_transition_recoveries: std::collections::HashMap<_, _> =
+            library_mutation::load_enabled_transition_witnesses(connection)
+                .await?
+                .into_iter()
+                .filter_map(|witness| {
+                    let mod_id = witness.mod_id().to_string();
+                    witness.recovery().map(|recovery| (mod_id, recovery))
+                })
+                .collect();
         let rows = sqlx::query(
             "SELECT m.id, m.game_code, m.name, m.source, m.library_path, m.enabled,
                     m.gamebanana_id, m.source_url, m.author, m.version, m.screenshot_url
@@ -4846,7 +4866,7 @@ impl Core {
              ORDER BY m.created_at ASC",
         )
         .bind(game.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(connection)
         .await?;
 
         rows.into_iter()

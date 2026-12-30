@@ -40,9 +40,9 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
-The `catalog` command requires the existing database and instance lock,
-opens both read-only, and refuses missing, stale, or WAL-mode stores without
-creating a profile, running migrations, or detecting game paths.
+The `catalog` and `preset-plan` commands require the existing database and
+instance lock, open both read-only, and refuse missing, stale, or WAL-mode
+stores without creating a profile, running migrations, or detecting game paths.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
@@ -61,6 +61,7 @@ before using the CLI against the same data directory.
 | --- | --- | --- |
 | `games` | None | Supported Games, detected paths, configured install paths |
 | `catalog` | Optional `--game CODE` | Known Game codes, configured-path flags, saved Preset IDs and recorded enabled Mod/Variant IDs |
+| `preset-plan` | `--game CODE --preset-id ID` | Preview recorded enabled and Variant states before and after a saved Preset |
 | `mods` | Optional `--game CODE` | Mods with enabled state, Variants, active selection |
 | `importer` | `--game CODE` | Installed version, installed Origin, Importer Pin |
 | `status` | None | All attention reports and `safeToProceed` |
@@ -120,6 +121,33 @@ uncertain; the catalog performs no filesystem inspection. An initialized
 profile can have empty Preset and Mod lists. For a missing profile, open and
 close GMM first or supply the existing `--data-dir`. Ordinary ZIP installation
 receipts are separate and do not appear in this catalog.
+
+## Preview a saved Preset
+
+```powershell
+gmm-cli preset-plan --game gimi --preset-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
+```
+
+Use a Game code and saved Preset ID from `catalog`. The command returns a
+read-only recorded-state preview in one database snapshot, sorted by Mod ID.
+The complete Preset enables its captured Mods with their saved Variant
+selections. A captured null selection clears the current Variant. Mods
+absent from the Preset are disabled and retain their recorded Variant.
+
+Illustrative generated result:
+
+```json
+{"ok":true,"result":{"game":"gimi","presetId":"01ARZ3NDEKTSV4RRFFQ69G5FAV","previewOnly":true,"recordedStateOnly":true,"deploymentChecked":false,"mods":[{"modId":"01ARZ3NDEKTSV4RRFFQ69G5FAW","before":{"enabled":false,"activeVariantId":null},"after":{"enabled":true,"activeVariantId":"01ARZ3NDEKTSV4RRFFQ69G5FAX"}}]}}
+```
+
+The preview refuses an unavailable Preset, a missing or wrong-Game Mod,
+invalid current or captured Variant, recorded session or launch, unresolved
+Library recovery, or missing recorded install path. It shares the desktop's
+recorded target planner but cannot establish whether the Mods directory,
+Library files, or deployed Junctions are consistent. No detection, conflict
+scan, process inspection, deployment or mutation takes place. The output
+does not authorize or guarantee a future apply; applying remains a separate
+desktop operation with its own validation and recovery checks.
 
 ## Inspect a GMM backup archive (Windows)
 
