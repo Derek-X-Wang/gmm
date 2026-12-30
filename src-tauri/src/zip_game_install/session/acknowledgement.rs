@@ -1,7 +1,7 @@
 //! Rust-only answer to one deliberate Play request. A successful reply comes
 //! from the still-held generation after durable readback, never from history.
-//! Until a real native adapter is qualified, the application requests no
-//! execution. Only the sealed unit-test adapter can prove a selected start.
+//! Until a real native adapter is qualified, the application cannot cross
+//! the reservation boundary. Only the sealed unit-test adapter can do so.
 
 #![allow(dead_code)] // The application interaction is not registered.
 
@@ -15,6 +15,11 @@ pub(super) const RECORD: &str = "zip-play-start-v1.json";
 /// status. An ambiguous reply must not trigger a second Play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlayAcknowledgement {
+    // This request did not reach claim creation. It says nothing about an
+    // earlier request's outcome and carries no permission to replay it.
+    NotAttempted {
+        reason: String,
+    },
     NoExecutionRequested {
         selected: String,
     },
@@ -44,6 +49,52 @@ impl PlayAcknowledgement {
     }
 }
 
+/// Distinguish a definite pre-claim refusal from evidence that is already
+/// uncertain (including an old witness or a poisoned owner/interaction).
+pub(crate) enum PlayPreflightFailure {
+    NotAttempted(CommandError),
+    Ambiguous(CommandError),
+}
+
+impl PlayPreflightFailure {
+    pub(crate) fn into_error(self) -> CommandError {
+        match self {
+            Self::NotAttempted(error) | Self::Ambiguous(error) => error,
+        }
+    }
+
+    pub(crate) fn into_acknowledgement(self) -> PlayAcknowledgement {
+        match self {
+            Self::NotAttempted(error) => PlayAcknowledgement::NotAttempted {
+                reason: error.message,
+            },
+            Self::Ambiguous(error) => PlayAcknowledgement::ambiguous(error.message),
+        }
+    }
+}
+
+/// An owned, non-replayable adapter qualification. There is no constructible
+/// production adapter yet. The only test variant refuses before any spawn.
+/// A future real one needs the reviewed native owner handoff, not a flag.
+pub(crate) enum QualifiedPlayAdapter {
+    #[cfg(test)]
+    NoExecutionFixture,
+}
+
+impl QualifiedPlayAdapter {
+    fn acknowledge(self, owner: &mut Owner) -> CommandResult<PlayAcknowledgement> {
+        #[cfg(not(test))]
+        let _ = owner;
+        match self {
+            #[cfg(test)]
+            Self::NoExecutionFixture => {
+                owner.refuse_before_spawn()?;
+                owner.acknowledge_play()
+            }
+        }
+    }
+}
+
 /// Only the private owner adapter can supply a fresh observation. The
 /// identity is historical evidence if persisted; it cannot reopen a process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,17 +116,35 @@ pub(super) struct StartEvidence {
 }
 
 impl PlaySessions {
-    /// One explicit Rust-owned request. In this unregistered slice the
-    /// execution adapter is deliberately unavailable, so only a positively
-    /// pre-spawn refusal may be reported as no execution requested.
-    pub(crate) fn request_play(&self, expected: &InstallationView) -> PlayAcknowledgement {
-        let result = self.reserve_play(expected).and_then(|reservation| {
-            self.with_owner(&reservation, |owner| {
-                owner.refuse_before_spawn()?;
-                owner.acknowledge_play()
-            })
-        });
-        PlayAcknowledgement::from_result(result)
+    /// One explicit Rust-owned request. Hold the existing selection and
+    /// registry, check old evidence, and require a locally owned adapter
+    /// before creation. The interaction check is read-only and revalidates
+    /// the window immediately before the held reservation is committed.
+    pub(crate) fn request_play(
+        &self,
+        expected: &InstallationView,
+        adapter: Option<QualifiedPlayAdapter>,
+        check_interaction: impl FnOnce() -> CommandResult<()>,
+    ) -> PlayAcknowledgement {
+        let prepared = match self.prepare_reservation(expected) {
+            Ok(prepared) => prepared,
+            Err(error) => return error.into_acknowledgement(),
+        };
+        let Some(adapter) = adapter else {
+            return PlayAcknowledgement::NotAttempted {
+                reason: "ZIP Play has no qualified execution adapter".to_owned(),
+            };
+        };
+        if let Err(error) = check_interaction() {
+            return PlayPreflightFailure::NotAttempted(error).into_acknowledgement();
+        }
+        let reservation = match prepared.commit() {
+            Ok(reservation) => reservation,
+            Err(error) => return error.into_acknowledgement(),
+        };
+        PlayAcknowledgement::from_result(
+            self.with_owner(&reservation, |owner| adapter.acknowledge(owner)),
+        )
     }
 }
 
