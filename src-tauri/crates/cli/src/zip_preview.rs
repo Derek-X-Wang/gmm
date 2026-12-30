@@ -17,6 +17,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "GMM archive inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall-plan" {
             "GMM reinstall preview requires Windows and local NTFS paths."
+        } else if args.command == "zip-reinstall" {
+            "GMM reinstall requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
@@ -39,6 +41,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     }
     if args.command == "zip-reinstall-plan" {
         return reinstall_preview(args);
+    }
+    if args.command == "zip-reinstall" {
+        return reinstall_execution(args);
     }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
@@ -158,6 +163,7 @@ fn reinstall_preview(args: &Args) -> CommandResult<Value> {
     })?;
     let mut result = serde_json::to_value(preview)
         .map_err(|_| CommandError::other("could not describe the reinstall preview"))?;
+    result["executionSupported"] = json!(result.get("confirmationSha256").is_some());
     result["assessment"] = json!("reinstallPreviewOnly");
     result["readOnly"] = json!(true);
     result["payloadVerified"] = json!(true);
@@ -171,6 +177,58 @@ fn reinstall_preview(args: &Args) -> CommandResult<Value> {
     result["removalAuthority"] = json!(false);
     result["actionable"] = json!(false);
     Ok(result)
+}
+
+#[cfg(windows)]
+fn reinstall_execution(args: &Args) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::reinstall_confirmed;
+    use serde_json::json;
+    use std::path::Path;
+    use SurfaceFailureKind::*;
+
+    let backup = Path::new(args.value("--archive"));
+    let destination = Path::new(args.value("--destination"));
+    if !full_dos_path(backup) {
+        return Err(source_unavailable());
+    }
+    if !full_dos_path(destination) {
+        return Err(parent_rejected());
+    }
+    let installed = reinstall_confirmed(backup, destination, args.value("--confirm-plan"))
+        .map_err(|error| match error.kind {
+            ZipPlanChanged => error.map_message(|_| "The confirmation no longer matches the reviewed full backup, destination identity or scope. Review the exact inputs again.".into()),
+            ZipDestinationOccupied => error.map_message(|_| "The reviewed installation, stage or attempt name is occupied. Preserve and inspect all reviewed paths; do not automatically retry.".into()),
+            ZipInstallUncertain => reinstall_uncertain(),
+            ZipSourceUnavailable => source_unavailable(),
+            ZipSourceChanged => source_changed(),
+            ZipArchiveTooLarge | ZipArchiveRejected => CommandError {
+                kind: ZipArchiveRejected,
+                message: "Choose one verified full GMM backup with included in-game save or no declared save, within supported archive limits. Saves-only and external-save routes remain preview only.".into(),
+            },
+            _ => error,
+        })?;
+    let mut result = serde_json::to_value(installed).map_err(|_| reinstall_uncertain())?;
+    result["assessment"] = json!("reinstalledAndReopened");
+    result["readOnly"] = json!(false);
+    result["payloadVerified"] = json!(true);
+    result["receiptReopened"] = json!(true);
+    result["destinationAssessment"] = json!("publishedAndReopened");
+    result["provenance"] = json!("artifactOnly");
+    result["completionEvidence"] = json!("notAssessed");
+    result["currentSaveState"] = json!("unknown");
+    result["compatibility"] = json!("unknown");
+    result["sessionState"] = json!("notAssessed");
+    result["externalSaveAccess"] = json!("notAccessed");
+    result["removalAuthority"] = json!(false);
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn reinstall_uncertain() -> CommandError {
+    CommandError {
+        kind: SurfaceFailureKind::ZipInstallUncertain,
+        message: "The reinstall attempt did not return verified success. The reviewed attempt, stage or new installation may exist. Preserve and inspect all reviewed paths before any new review; no alternative destination was attempted.".into(),
+    }
 }
 
 #[cfg(windows)]

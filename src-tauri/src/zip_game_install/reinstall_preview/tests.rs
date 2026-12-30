@@ -1,0 +1,233 @@
+//! Generated full-backup publication boundary faults, with no game execution.
+
+use super::*;
+use crate::zip_game_install::reinstall_archive::{Entry, Manifest};
+use std::fs;
+use std::io::{Cursor, Write as _};
+use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+
+struct Fixture {
+    _temp: TempDir,
+    source: PathBuf,
+    parent: PathBuf,
+    destination: PathBuf,
+    external: PathBuf,
+    stage: PathBuf,
+    attempt: PathBuf,
+    confirmation: String,
+    bytes: Vec<u8>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let root = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let source = root.join("backup.zip");
+        let external = root.join("outside-save.dat");
+        let parent = root.join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("unrelated.txt"), b"keep").unwrap();
+        fs::write(&external, b"keep external save").unwrap();
+        let destination = parent.join("zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let payload = b"generated inert payload";
+        let manifest = Manifest {
+            version: 1,
+            mode: Mode::GameAndSave,
+            game_root: Some("game".into()),
+            save_root: None,
+            entries: vec![
+                Entry {
+                    path: "game".into(),
+                    bytes: None,
+                    sha256: None,
+                },
+                Entry {
+                    path: "game/data.dat".into(),
+                    bytes: Some(payload.len() as u64),
+                    sha256: Some(sha256_hex(payload)),
+                },
+            ],
+        };
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.add_directory("game/", options).unwrap();
+        zip.start_file("game/data.dat", options).unwrap();
+        zip.write_all(payload).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        fs::write(&source, &bytes).unwrap();
+        let preview = preview_reinstall(
+            &source,
+            None,
+            &destination,
+            SaveChoice::Unchosen,
+            None,
+            None,
+        )
+        .unwrap();
+        let review = preview.confirmation.unwrap();
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        Self {
+            _temp: temp,
+            source,
+            parent,
+            destination,
+            external,
+            stage: review.stage_path,
+            attempt: review.attempt_path,
+            confirmation: review.confirmation_sha256,
+            bytes,
+        }
+    }
+
+    fn apply(
+        &self,
+        checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+    ) -> CommandResult<ReinstalledArchive> {
+        reinstall_confirmed_with_hook(
+            &self.source,
+            &self.destination,
+            &self.confirmation,
+            checkpoint,
+        )
+    }
+
+    fn refuses_replay(&self) {
+        let claim = fs::read(&self.attempt).unwrap();
+        assert_eq!(
+            self.apply(|_| panic!("consumed attempt reached publication"))
+                .unwrap_err()
+                .kind,
+            ZipDestinationOccupied
+        );
+        assert_eq!(fs::read(&self.attempt).unwrap(), claim);
+        assert_eq!(fs::read(&self.source).unwrap(), self.bytes);
+        assert_eq!(fs::read(&self.external).unwrap(), b"keep external save");
+        assert_eq!(
+            fs::read(self.parent.join("unrelated.txt")).unwrap(),
+            b"keep"
+        );
+    }
+}
+
+#[test]
+fn full_reinstall_interruption_preserves_claim_and_complete_stage_without_replay() {
+    let fixture = Fixture::new();
+    let error = fixture
+        .apply(|phase| {
+            assert!(phase == PublishPhase::BeforeRename);
+            Err("generated loss before publication".into())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ZipInstallUncertain);
+    assert!(!fixture.destination.try_exists().unwrap());
+    assert_eq!(
+        fs::read(fixture.stage.join("archive.zip")).unwrap(),
+        fixture.bytes
+    );
+    assert_eq!(
+        fs::read(fixture.stage.join("content/data.dat")).unwrap(),
+        b"generated inert payload"
+    );
+    let receipt = fs::read(fixture.stage.join(INSTALL_RECEIPT)).unwrap();
+    fixture.refuses_replay();
+    assert_eq!(
+        fs::read(fixture.stage.join(INSTALL_RECEIPT)).unwrap(),
+        receipt
+    );
+    assert!(!fixture.destination.try_exists().unwrap());
+}
+
+#[test]
+fn full_reinstall_late_collision_and_replaced_stage_preserve_both_objects() {
+    let fixture = Fixture::new();
+    let alias = fixture.destination.with_file_name(
+        fixture
+            .destination
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_ascii_uppercase(),
+    );
+    let error = fixture
+        .apply(|phase| {
+            assert!(phase == PublishPhase::BeforeRename);
+            fs::write(&alias, b"generated collision")?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ZipInstallUncertain);
+    assert_eq!(fs::read(&alias).unwrap(), b"generated collision");
+    assert_eq!(
+        fs::read(fixture.stage.join("archive.zip")).unwrap(),
+        fixture.bytes
+    );
+    fixture.refuses_replay();
+
+    let fixture = Fixture::new();
+    let retained = fixture.parent.join("retained-stage");
+    let error = fixture
+        .apply(|phase| {
+            assert!(phase == PublishPhase::BeforeRename);
+            fs::rename(&fixture.stage, &retained)?;
+            fs::create_dir(&fixture.stage)?;
+            fs::write(fixture.stage.join("sentinel"), b"replacement stage")?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ZipInstallUncertain);
+    assert_eq!(
+        fs::read(retained.join("archive.zip")).unwrap(),
+        fixture.bytes
+    );
+    assert_eq!(
+        fs::read(fixture.stage.join("sentinel")).unwrap(),
+        b"replacement stage"
+    );
+    assert!(!fixture.destination.try_exists().unwrap());
+    fixture.refuses_replay();
+}
+
+#[test]
+fn full_reinstall_published_but_unverified_result_is_not_success() {
+    for corrupt in [false, true] {
+        let fixture = Fixture::new();
+        let error = fixture
+            .apply(|phase| {
+                if phase == PublishPhase::BeforeReopen {
+                    if corrupt {
+                        fs::write(
+                            fixture.destination.join("content/data.dat"),
+                            b"generated changed payload",
+                        )?;
+                    } else {
+                        return Err("generated loss after publication".into());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ZipInstallUncertain);
+        assert!(fixture.destination.metadata().unwrap().is_dir());
+        assert_eq!(
+            fs::read(fixture.destination.join("archive.zip")).unwrap(),
+            fixture.bytes
+        );
+        assert_eq!(
+            fs::read(fixture.destination.join("content/data.dat")).unwrap(),
+            if corrupt {
+                &b"generated changed payload"[..]
+            } else {
+                &b"generated inert payload"[..]
+            }
+        );
+        assert!(!fixture.stage.try_exists().unwrap());
+        fixture.refuses_replay();
+    }
+}

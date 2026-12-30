@@ -60,14 +60,7 @@ fn full_archive(source: &Source, expected_sha256: &str) -> Result<(VerifiedArchi
         None,
         ExternalDestination::Unchosen,
     )?;
-    if !needs.new_game {
-        return Err("save-only archive is unsupported; nothing restored".into());
-    }
-    let save = match needs.save {
-        SaveNeed::NoSave => ArchiveSave::NoSave,
-        SaveNeed::IncludedInGame(path) => ArchiveSave::IncludedInGame(path),
-        _ => return Err("separate save restoration is unsupported; nothing restored".into()),
-    };
+    let save = full_archive_save(needs)?;
     Ok((verified, save))
 }
 
@@ -90,78 +83,8 @@ pub fn reinstall(zip: &Path, expected_sha256: &str, destination: &Path) -> Resul
         return Err("installation child already exists".into());
     }
     let stage_name = format!("stage-zip-install-{}", Ulid::new());
-    let stage = private::create(&parent.dir, &stage_name)?;
-    let content = private::create(&stage, CONTENT)?;
-    let (pin, _) = write_archive_file(&stage, ARCHIVE, &source.bytes)?;
-    let tree = stage_archive_game(&content, &verified)?;
-    publish(
-        source,
-        parent,
-        &stage_name,
-        final_name,
-        StagedInstall {
-            stage,
-            content,
-            pin,
-            tree,
-            save: None,
-        },
-        Some(save),
-    )
-}
-
-/// The reader already verified every entry, including explicit parents.
-/// Strip exactly the game root and create every entry once, using those bytes.
-fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Result<Tree> {
-    let entries = verified
-        .payload()
-        .iter()
-        .filter(|(path, payload)| !(path.as_str() == "game" && **payload == Payload::Directory))
-        .map(|(path, payload)| {
-            Ok((
-                path.strip_prefix("game/")
-                    .ok_or("unexpected non-game payload")?
-                    .to_owned(),
-                payload,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    stage_payload(content, entries)
-}
-
-fn stage_payload(content: &AnchoredDir, entries: BTreeMap<String, &Payload>) -> Result<Tree> {
-    let mut directories = BTreeMap::new();
-    let mut files = Vec::new();
-    let mut pins = Vec::new();
-    for (relative, payload) in entries {
-        let (parent, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
-        let parent = if parent.is_empty() {
-            content
-        } else {
-            directories
-                .get(parent)
-                .ok_or("verified parent directory is missing")?
-        };
-        match payload {
-            Payload::Directory => {
-                let dir = private::create(parent, name)?;
-                directories.insert(relative, dir);
-            }
-            Payload::File(bytes) => {
-                let (pin, file) = write_archive_file(parent, name, bytes)?;
-                pins.push(pin);
-                files.push(GameFile {
-                    path: relative,
-                    file,
-                });
-            }
-        }
-    }
-    let tree = Tree::hold(content)?;
-    if !tree.directories.iter().eq(directories.keys()) || tree.files != files {
-        return Err("staged game differs from verified archive inventory or bytes".into());
-    }
-    Ok(tree)
+    let staged = stage_full_archive(&source, &parent, &stage_name, &verified)?;
+    publish(source, parent, &stage_name, final_name, staged, Some(save))
 }
 
 fn publish(
