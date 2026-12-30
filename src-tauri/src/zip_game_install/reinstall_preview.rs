@@ -1,15 +1,18 @@
-//! A read-only description of an explicitly selected reinstall route.
+//! Review an explicit reinstall route and confirm only supported full backups.
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::archive_inspection::{inspect_archive_held, ArchiveInspection};
-use super::common::{refuse_nested, split, ReadLimitExceeded, Source};
-use super::receipt::installation_name;
-use super::reinstall_archive::{Mode, Payload};
+use super::common::{refuse_nested, split, Held, ReadLimitExceeded, Source, INSTALL_RECEIPT};
+use super::receipt::{
+    full_archive_save, installation_name, publish, stage_full_archive, write_archive_file,
+    ArchiveSave, PublishPhase,
+};
+use super::reinstall_archive::{ExternalDestination, Mode, Payload, VerifiedArchive};
 use super::reinstall_layout::{combined_payload, game_payload};
-use super::{archive, open_parent, sha256_hex};
+use super::{archive, open_parent, sha256_hex, Result};
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind::*;
 
@@ -37,6 +40,48 @@ pub struct ReinstallPreview {
     save_assessment: &'static str,
     save_destination_relative: Option<String>,
     requirements: &'static str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    confirmation: Option<FullReinstallReview>,
+}
+
+const FULL_REINSTALL_SCOPE: &str = "fullGmmArchiveReinstallV1";
+
+/// Only a supported full backup can supply this create-only review. The
+/// receipt, native identities and layout are rebuilt at confirmation time.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FullReinstallReview {
+    scope: &'static str,
+    requires_confirmation: bool,
+    confirmation_sha256: String,
+    stage_path: PathBuf,
+    attempt_path: PathBuf,
+}
+
+struct PreparedReinstall {
+    preview: ReinstallPreview,
+    source: Source,
+    verified: VerifiedArchive,
+    parent: Held,
+    final_name: String,
+    stage_name: String,
+    attempt_name: String,
+    full_save: Option<ArchiveSave>,
+}
+
+/// Result only after publication and full receipt, archive and tree readback.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReinstalledArchive {
+    installation: PathBuf,
+    receipt_path: PathBuf,
+    archive_sha256: String,
+    scope: &'static str,
+    content_directories: Vec<String>,
+    content_files: Vec<String>,
+    save_assessment: &'static str,
+    save_destination_relative: Option<String>,
+    attempt_path: PathBuf,
 }
 
 fn rejected(message: &str) -> CommandError {
@@ -98,6 +143,25 @@ pub fn preview_reinstall(
     expected_backup: Option<&str>,
     expected_original: Option<&str>,
 ) -> CommandResult<ReinstallPreview> {
+    prepare_reinstall(
+        backup,
+        original,
+        destination,
+        choice,
+        expected_backup,
+        expected_original,
+    )
+    .map(|prepared| prepared.preview)
+}
+
+fn prepare_reinstall(
+    backup: &Path,
+    original: Option<&Path>,
+    destination: &Path,
+    choice: SaveChoice<'_>,
+    expected_backup: Option<&str>,
+    expected_original: Option<&str>,
+) -> CommandResult<PreparedReinstall> {
     let (inspection, mut backup_source, verified) =
         inspect_archive_held(backup).map_err(|error| match error.kind {
             ZipArchiveRejected => rejected(
@@ -149,6 +213,7 @@ pub fn preview_reinstall(
         save_destination_relative: None,
         requirements:
             "Game and save compatibility and current save locations need independent verification.",
+        confirmation: None,
     };
     let mut add = |path: &str, payload: &Payload| match payload {
         Payload::Directory => preview.content_directories.push(path.to_owned()),
@@ -242,7 +307,134 @@ pub fn preview_reinstall(
         recheck(game)?;
     }
     check_destination()?;
-    Ok(preview)
+    let full_save = if verified.manifest.mode == Mode::GameAndSave
+        && verified.manifest.save_root.as_deref() != Some("save")
+    {
+        let needs = verified
+            .destination_needs(None, ExternalDestination::Unchosen)
+            .map_err(|error| rejected(&error.to_string()))?;
+        let save = full_archive_save(needs).map_err(|error| rejected(&error.to_string()))?;
+        // Domain-separate from ordinary ZIP install and initial selection.
+        // The complete archive digest covers every manifest and payload byte;
+        // bind the exact native file/parent identities and reviewed names too.
+        let bytes = serde_json::to_vec(&(
+            FULL_REINSTALL_SCOPE,
+            &backup_source.path,
+            backup_source.identity,
+            &verified.digest,
+            parent_path,
+            parent.dir.identity,
+            destination,
+            &stage,
+            &attempt,
+            &save,
+            &preview.content_directories,
+            &preview.content_files,
+        ))
+        .map_err(|error| CommandError::other(error.to_string()))?;
+        preview.confirmation = Some(FullReinstallReview {
+            scope: FULL_REINSTALL_SCOPE,
+            requires_confirmation: true,
+            confirmation_sha256: sha256_hex(&bytes),
+            stage_path: parent_path.join(&stage),
+            attempt_path: parent_path.join(&attempt),
+        });
+        Some(save)
+    } else {
+        None
+    };
+    Ok(PreparedReinstall {
+        preview,
+        source: backup_source,
+        verified,
+        parent,
+        final_name: name.to_owned(),
+        stage_name: stage,
+        attempt_name: attempt,
+        full_save,
+    })
+}
+
+/// Rebuild the read-only preview for one exact full backup and new child.
+/// The explicit hash binds consent to held inputs but creates no authority
+/// over any existing installation, save or destination.
+pub fn reinstall_confirmed(
+    backup: &Path,
+    destination: &Path,
+    confirmation: &str,
+) -> CommandResult<ReinstalledArchive> {
+    reinstall_confirmed_with_hook(backup, destination, confirmation, |_| Ok(()))
+}
+
+fn reinstall_confirmed_with_hook(
+    backup: &Path,
+    destination: &Path,
+    confirmation: &str,
+    checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+) -> CommandResult<ReinstalledArchive> {
+    let changed = || {
+        CommandError {
+        kind: ZipPlanChanged,
+        message: "The full backup, destination or confirmation differs from the reviewed reinstall plan. Review the exact inputs again.".into(),
+    }
+    };
+    if confirmation.len() != 64 || !confirmation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(changed());
+    }
+    let PreparedReinstall {
+        preview,
+        source,
+        verified,
+        parent,
+        final_name,
+        stage_name,
+        attempt_name,
+        full_save,
+    } = prepare_reinstall(backup, None, destination, SaveChoice::Unchosen, None, None)?;
+    let (Some(review), Some(save)) = (preview.confirmation, full_save) else {
+        return Err(rejected("Only a full GMM backup with an included in-game save or no declared save can be reinstalled. Preserve any separately archived external save."));
+    };
+    if !confirmation.eq_ignore_ascii_case(&review.confirmation_sha256) {
+        return Err(changed());
+    }
+    // A claim is denial-only, just as for ordinary standalone ZIP install.
+    // Create exclusively, hold the exact record, and leave it even on partial
+    // failure so a replay cannot attempt a second publication.
+    let result = (|| -> Result<ReinstalledArchive> {
+        let claim = format!(
+            "{FULL_REINSTALL_SCOPE}\n{}\n",
+            confirmation.to_ascii_lowercase()
+        );
+        let _attempt = write_archive_file(&parent.dir, &attempt_name, claim.as_bytes())?;
+        let staged = stage_full_archive(&source, &parent, &stage_name, &verified)?;
+        let _installed = publish(
+            source,
+            parent,
+            &stage_name,
+            &final_name,
+            staged,
+            Some(save),
+            checkpoint,
+        )?;
+        // publish independently verifies the exact new installation receipt,
+        // archive copy and complete literal content. The ordinary ZIP view
+        // remains unavailable for archive receipts; no selection is changed.
+        Ok(ReinstalledArchive {
+            installation: preview.destination,
+            receipt_path: destination.join(INSTALL_RECEIPT),
+            archive_sha256: verified.digest,
+            scope: FULL_REINSTALL_SCOPE,
+            content_directories: preview.content_directories,
+            content_files: preview.content_files,
+            save_assessment: preview.save_assessment,
+            save_destination_relative: preview.save_destination_relative,
+            attempt_path: review.attempt_path,
+        })
+    })();
+    result.map_err(|error| CommandError {
+        kind: ZipInstallUncertain,
+        message: error.to_string(),
+    })
 }
 
 fn destination_rejected() -> CommandError {
@@ -251,3 +443,6 @@ fn destination_rejected() -> CommandError {
         message: "Choose an exact full local NTFS zip-install-<canonical ULID> child under an existing parent outside installations and stages. Destination absence must be verifiable.".into(),
     }
 }
+
+#[cfg(test)]
+mod tests;

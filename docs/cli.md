@@ -3,7 +3,8 @@
 `gmm-cli` lets a local agent inspect GMM, apply Mods discovered elsewhere,
 and inspect, install, reopen or select an EXE for an ordinary local game ZIP.
 It can also inspect a single explicitly selected GMM backup archive and preview
-an explicitly requested reinstall.
+an explicitly requested reinstall. A reviewed full GMM backup can also be
+reinstalled into an explicitly chosen fresh installation child.
 
 GMM performs no Mod search by design. Discovery on a Source is the caller's
 job; GMM applies the discovered Mod by URL or submission ID.
@@ -63,7 +64,8 @@ before using the CLI against the same data directory.
 | `import-zip` | `--game CODE --archive PATH --name NAME` | Imported local Mod |
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
 | `zip-archive-show` | `--archive PATH` | Independently verified GMM archive payload and reinstall requirements |
-| `zip-reinstall-plan` | `--archive PATH --destination NEW_CHILD` (save-only also requires `--game-archive PATH`) | Read-only literal reinstall layout, destination observation and outstanding requirements |
+| `zip-reinstall-plan` | `--archive PATH --destination NEW_CHILD` (save-only also requires `--game-archive PATH`) | Read-only literal reinstall layout, destination observation and supported full-backup confirmation |
+| `zip-reinstall` | `--archive PATH --destination NEW_CHILD --confirm-plan HEX` | Confirmed fresh installation from one supported full GMM backup |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
@@ -197,12 +199,59 @@ All successful previews have `assessment: "reinstallPreviewOnly"`,
 "absentAtInspection"`, `destinationReserved: false`, `actionable: false`,
 `restoreAuthority: false`, and `removalAuthority: false`. `compatibility` and
 `currentSaveState` are `unknown`. `completionEvidence` and `sessionState` are
-`notAssessed`. The result supplies no confirmation token or overwrite
-permission. It makes no local history or current-game assessment. The
-command rejects profile, mutation and history options before any state opens.
-No install, restore, receipt, settings, profile, external save or other write
-occurs. Errors contain no preview result. Standard JSON and exit statuses
+`notAssessed`. The preview makes no local history or current-game assessment.
+The command rejects profile, mutation and history options before any state
+opens. No install, restore, receipt, settings, profile, external save or other
+write occurs. Errors contain no preview result. Standard JSON and exit statuses
 apply.
+
+A full backup with an included in-game save or no declared save returns
+`executionSupported: true`, `scope: "fullGmmArchiveReinstallV1"`, the exact
+`stagePath` and `attemptPath`, `requiresConfirmation: true`, and a
+`confirmationSha256` for the reviewed backup, native source and parent
+identities, destination, mode and literal layout. All other routes return
+`executionSupported: false` with no confirmation token. The save-only and
+separate external-save previews remain available for review.
+
+## Confirm a full backup reinstall (Windows)
+
+Review the full backup and the explicitly chosen **new** child in
+`zip-reinstall-plan`. Check the literal paths and save disposition, then supply
+the exact same backup and destination and the returned 64-digit digest.
+
+```powershell
+gmm-cli zip-reinstall --archive "C:\Test\full-backup.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --confirm-plan REVIEWED_SHA256
+```
+
+This command supports only a full GMM backup declaring an included in-game
+save or no selected save. It accepts exactly the archive, destination and
+confirmation. Save-only restoration, selecting another original game ZIP,
+external-save placement, explicit save mixing, and profile or mutation options
+are outside this route. No separate external save is opened or changed.
+The archive declaration establishes only the included layout; current save
+locations and game/save compatibility remain unknown.
+
+The command independently rebuilds the review from the current held native
+source and parent identities and verified archive bytes. It refuses changed
+inputs, unsafe or occupied names, and mismatched consent before creating
+anything. After confirmation it creates the exact reviewed attempt record
+exclusively to deny replay, stages the literal full-archive payload using the
+existing archive reinstall writer, and publishes the new child with the
+existing no-replace rename. A successful result (`reinstalledAndReopened`,
+`payloadVerified: true`, `receiptReopened: true`) follows independent readback
+of the full archive copy, content inventory and installation receipt. The
+original backup and previous files are preserved. The existing receipt
+convention retains sole candidate metadata; no optional EXE choice, launch,
+profile setting or registration is performed. The ordinary `zip-show` and
+`zip-select` entry points continue to refuse archive-install receipts.
+
+A mismatch is `zipPlanChanged`; an already occupied reviewed name is
+`zipDestinationOccupied`. If publication or readback fails after the claim
+stage is reached, `zipInstallUncertain` reports that the exact attempt, stage
+or final child may exist. Existing children are never replaced, including
+late collisions. Preserve and inspect those paths and the backup before any
+new review. The command attempts no alternative location or automatic retry.
+All operation errors use exit code 2 and contain no success result.
 
 ## Ordinary local ZIP installation (Windows)
 
