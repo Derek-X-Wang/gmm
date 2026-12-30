@@ -17,6 +17,7 @@ enum Window {
     CleanupBaseline,
     Armed,
     Disarmed,
+    BeforeControlTransfer,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +37,7 @@ struct Ready {
     child_process: usize,
     child_thread: usize,
     inner_job: usize,
+    observation_only: bool,
     root: RootKey,
     token: String,
     claim: Fingerprint,
@@ -66,6 +68,29 @@ fn check_suspended(native: &OwnerLoss) -> Result<()> {
         return Err("sacrificial owner lost exact suspended custody".into());
     }
     Ok(())
+}
+
+// The creator can disclose a copy that can only be queried or waited on.
+// Its original process, thread and Job handles stay private until exit.
+fn local_observation(handle: HANDLE, rights: u32) -> Result<OwnedHandle> {
+    let mut result = std::ptr::null_mut();
+    // SAFETY: the source is a continuously held, verified fixture handle in
+    // this process. The explicit access mask excludes control rights.
+    checked(unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle,
+            GetCurrentProcess(),
+            &mut result,
+            rights,
+            0,
+            0,
+        )
+    })?;
+    // SAFETY: successful duplication returned a new owned handle.
+    let duplicate = unsafe { OwnedHandle::from_raw_handle(result) };
+    non_inherited(duplicate.as_raw_handle())?;
+    Ok(duplicate)
 }
 
 fn sacrificial_owner(exe: &Path) {
@@ -129,14 +154,44 @@ fn sacrificial_owner(exe: &Path) {
             owner.recheck().map_err(reopen_error)?;
             check_suspended(native).map_err(reopen_error)?;
             let child = native.process.as_ref().unwrap();
+            let thread = native.thread.as_ref().unwrap().as_raw_handle();
+            // The pre-transfer fault exposes only observation copies, never
+            // the remote values of the original control handles. Retain the
+            // copies in the creator until its actual process exit.
+            let observation = if request.window == Window::BeforeControlTransfer {
+                Some((
+                    local_observation(
+                        child.handle.as_raw_handle(),
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    )
+                    .map_err(reopen_error)?,
+                    local_observation(
+                        thread,
+                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+                    )
+                    .map_err(reopen_error)?,
+                    local_observation(native.job.handle(), JOB_QUERY).map_err(reopen_error)?,
+                ))
+            } else {
+                None
+            };
+            let (process, thread, job) = match &observation {
+                Some((process, thread, job)) => (
+                    process.as_raw_handle(),
+                    thread.as_raw_handle(),
+                    job.as_raw_handle(),
+                ),
+                None => (child.handle.as_raw_handle(), thread, native.job.handle()),
+            };
             let ready = Ready {
                 challenge: request.challenge.clone(),
                 owner_pid: std::process::id(),
                 child_pid: child.pid,
                 child_created: child.created.unwrap(),
-                child_process: child.handle.as_raw_handle() as usize,
-                child_thread: native.thread.as_ref().unwrap().as_raw_handle() as usize,
-                inner_job: native.job.handle() as usize,
+                child_process: process as usize,
+                child_thread: thread as usize,
+                inner_job: job as usize,
+                observation_only: observation.is_some(),
                 root: reservation.root,
                 token: reservation.token.clone(),
                 claim: owner.claim.fingerprint.clone(),
@@ -171,6 +226,13 @@ fn sacrificial_owner(exe: &Path) {
             } else {
                 check_suspended(native).map_err(reopen_error)?;
             }
+            if request.window == Window::BeforeControlTransfer {
+                native
+                    .job
+                    .verify_fixture_creation_cleanup()
+                    .map_err(|error| reopen_error(error.into()))?;
+                marker(&message("abrupt-pretransfer-armed", &request));
+            }
             marker(&message("abrupt-exiting", &request));
             // Exit the entire sacrificial process, skipping Rust destructors
             // while the reservation, Job, child and thread are still held.
@@ -183,13 +245,22 @@ fn sacrificial_owner(exe: &Path) {
 // Duplicate only from the continuous, verified watchdog-created owner.
 // Unlike the older helper handoff, no full-access or inheritable duplicate
 // leaves the owner. Unknown or contradictory provenance fails closed.
-fn observe_handle(owner: &Process, remote: usize, rights: u32) -> Result<OwnedHandle> {
+fn observe_handle(
+    owner: &Process,
+    remote: usize,
+    requested_access: Option<u32>,
+) -> Result<OwnedHandle> {
     if !owner.verified || !owner.identity_matches() || remote == 0 {
         return Err("lost sacrificial fixture owner or handle".into());
     }
     let mut result = std::ptr::null_mut();
+    let (rights, options) = match requested_access {
+        Some(rights) => (rights, 0),
+        None => (0, DUPLICATE_SAME_ACCESS),
+    };
     // SAFETY: the verified role holds its original handles until the exit
-    // command. Rights are the fixed observation or exact cleanup mask.
+    // command. The pre-transfer role shares restricted copies with the same
+    // access; older cases use their original fixed observation/cleanup mask.
     checked(unsafe {
         DuplicateHandle(
             owner.handle.as_raw_handle(),
@@ -198,7 +269,7 @@ fn observe_handle(owner: &Process, remote: usize, rights: u32) -> Result<OwnedHa
             &mut result,
             rights,
             0,
-            0,
+            options,
         )
     })?;
     // SAFETY: successful duplication returned a new owned handle.
@@ -267,6 +338,11 @@ fn prove(image: &[u8], window: Window) {
     let outer = Job::create_owned();
     outer.verify_fixture_creation_cleanup().unwrap();
     non_inherited(outer.handle()).unwrap();
+    if window == Window::BeforeControlTransfer {
+        assert_eq!(outer.process_counts().unwrap(), (0, 0));
+        // SAFETY: the current process pseudo-handle is used only for a query.
+        assert!(!outer.contains(unsafe { GetCurrentProcess() }).unwrap());
+    }
     let (stdin, mut control) = io::pipe().unwrap();
     let (stdout, writer) = io::pipe().unwrap();
     let nul = File::open("NUL").unwrap();
@@ -304,15 +380,24 @@ fn prove(image: &[u8], window: Window) {
         (request.challenge.as_str(), owner.pid)
     );
     exact_live(&owner, owner_image, &outer).unwrap();
+    let before_control_transfer = window == Window::BeforeControlTransfer;
+    assert_eq!(ready.observation_only, before_control_transfer);
 
-    let inner =
-        Job::fixture_observation(observe_handle(&owner, ready.inner_job, JOB_QUERY).unwrap());
+    let inner = Job::fixture_observation(
+        observe_handle(
+            &owner,
+            ready.inner_job,
+            (!before_control_transfer).then_some(JOB_QUERY),
+        )
+        .unwrap(),
+    );
     inner.verify_fixture_creation_cleanup().unwrap();
     assert!(!inner.contains(owner.handle.as_raw_handle()).unwrap());
     let handle = observe_handle(
         &owner,
         ready.child_process,
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+        (!before_control_transfer)
+            .then_some(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE),
     )
     .unwrap();
     let mut child = Process::retain(handle, ready.child_pid);
@@ -323,7 +408,7 @@ fn prove(image: &[u8], window: Window) {
     let thread = observe_handle(
         &owner,
         ready.child_thread,
-        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+        (!before_control_transfer).then_some(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE),
     )
     .unwrap();
     suspended(&child, &thread, selected_image, &inner, &outer).unwrap();
@@ -352,11 +437,30 @@ fn prove(image: &[u8], window: Window) {
         inner.verify_fixture_non_killing().unwrap();
         suspended(&child, &thread, selected_image, &inner, &outer).unwrap();
         evidence("abrupt-owner independently verified disarmed inner Job, original child still suspended");
+    } else if before_control_transfer {
+        // Fresh exact identity and nested membership, inner armed, and no
+        // selected process or thread control handle disclosed to the watcher.
+        inner.verify_fixture_creation_cleanup().unwrap();
+        outer.verify_fixture_creation_cleanup().unwrap();
+        suspended(&child, &thread, selected_image, &inner, &outer).unwrap();
+        evidence(&format!(
+            "abrupt-owner pretransfer selected observation copies process_access=0x{:x} thread_access=0x{:x} inner_access=0x{:x}; original control handles remain with creator; inner armed, zero selected resumes",
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            JOB_QUERY,
+        ));
     }
     drop(inner); // No extraneous inner Job handles at the owner fault.
     evidence("abrupt-owner watchdog closed temporary inner Job query handle; outer guard retained");
     exact_live(&owner, owner_image, &outer).unwrap();
     writeln!(control, "{}", message("exit", &request)).unwrap();
+    if before_control_transfer {
+        assert_eq!(
+            receive(&lines, "abrupt-pretransfer-armed ").unwrap(),
+            message("abrupt-pretransfer-armed", &request),
+        );
+        evidence("abrupt-owner pretransfer creator rechecked armed Job and original suspended custody immediately before exit");
+    }
     assert_eq!(
         receive(&lines, "abrupt-exiting ").unwrap(),
         message("abrupt-exiting", &request)
@@ -403,6 +507,9 @@ fn prove(image: &[u8], window: Window) {
         evidence(&format!(
             "abrupt-owner window={window:?} exact suspended child signalled exit={code}"
         ));
+        if before_control_transfer {
+            evidence("abrupt-owner pretransfer exact selected process signalled without control transfer or explicit termination; outer guard still held");
+        }
     }
     assert_eq!(wait_handle(thread.as_raw_handle(), TIMEOUT), WAIT_OBJECT_0);
     // Both exit observations precede dropping the outer guard. Accounting
@@ -416,6 +523,9 @@ fn prove(image: &[u8], window: Window) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(outer.process_counts().unwrap(), (2, 0));
+    if before_control_transfer {
+        evidence("abrupt-owner pretransfer exact original thread signalled and outer accounting (2, 0) before outer guard release");
+    }
     let (fingerprint, claim) = read_open_regular(&File::open(fixture.claim()).unwrap()).unwrap();
     assert_eq!((fingerprint, &claim), (ready.claim, &ready.claim_bytes));
     watchdog_play.recheck().unwrap();
@@ -466,4 +576,13 @@ fn managed_play_abrupt_owner_exit_keeps_suspended_fixture_denial() {
     for window in [Window::CleanupBaseline, Window::Armed, Window::Disarmed] {
         prove(&image, window);
     }
+}
+
+#[test]
+fn managed_play_abrupt_creator_exit_before_control_transfer_cleans_suspended_fixture() {
+    let _one = CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    prove(&image, Window::BeforeControlTransfer);
 }
