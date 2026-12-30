@@ -42,8 +42,9 @@ as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
-it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select` and
-`zip-archive-show` and `zip-reinstall-plan` refuse it.
+it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
+`zip-archive-show`, `zip-archive-installed-show`, `zip-reinstall-plan` and
+`zip-reinstall` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -69,6 +70,7 @@ before using the CLI against the same data directory.
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
+| `zip-archive-installed-show` | `--installation PATH` | Read-only literal full-reinstall folder inventory and eligible EXE paths |
 | `zip-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one exact initial EXE choice |
 | `zip-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Confirmed initial choice and verified selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
@@ -252,6 +254,52 @@ or final child may exist. Existing children are never replaced, including
 late collisions. Preserve and inspect those paths and the backup before any
 new review. The command attempts no alternative location or automatic retry.
 All operation errors use exit code 2 and contain no success result.
+
+## Inspect a confirmed full-archive reinstall (Windows)
+
+```powershell
+gmm-cli zip-archive-installed-show --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV"
+```
+
+Supply the exact published child produced by `zip-reinstall`. The view uses
+its existing v1 receipt, the private `archive.zip` copy and the retained
+matching record of the reviewed attempt. It requires the exact native root,
+parent and content identities, exact writer receipt schema, supported full
+archive and declared save disposition, and literal content directory and file
+inventory and bytes. It rederives every recorded EXE fingerprint and parent
+identity, rechecks the held content, and refuses a remaining stage, missing or
+unexpected root or payload entries, uncertain or changed evidence. The
+recorded original source path is descriptive and is never opened. Older
+experimental installations without the matching reviewed attempt, ordinary ZIP
+and paired saves-only installations, and separately archived external saves
+are outside this view.
+
+The output contains `assessment: "archiveInstallationVerified"`,
+`receiptReopened: true`, `payloadVerified: true`, `attemptMatched: true`,
+`readOnly: true`, `contentDirectories`, `contentFiles`, `archiveCopyPath`,
+`recordedSourcePath`, `archiveSha256`, `manifestVersion`, `scope`, and declared
+save disposition. `candidates` lists exact EXE paths relative to `content`
+outside any declared save subtree. `excludedSaveCandidates` lists the EXEs
+inside that subtree. These are eligible paths for a future deliberate choice;
+there is no automatic selection even for a sole candidate. The old archive
+receipt's preselection is checked for consistency but is never returned as
+selection. `selected` is null, `selectionState` is `unavailable`, and
+`actionable`, `selectionSupported`, `playSupported` and `removalAuthority`
+are false. The ordinary `zip-show`, `zip-select-plan`, `zip-select` and Play
+keep their existing refusal for archive receipts.
+
+This is a current consistency observation of the held bytes and recorded
+identities. The existing receipt does not persist its own historical file
+identity, the archive-copy identity or every non-EXE file identity; an exact
+same-byte replacement of those objects cannot be distinguished from the
+original. The attempt is denial-only and does not attest completion or grant
+permission. The result reports `historicalIdentityVerified: false`,
+`completionEvidence`, `originalSourceState` and `sessionState` as
+`notAssessed`, and compatibility and current save state as `unknown`. The
+caller cannot treat the inventory or an EXE path as authorization to run,
+select, overwrite, restore or remove anything. External saves are untouched.
+The command accepts no profile, archive, candidate, confirmation or mutation
+options; it writes no files. An error (exit 2) contains no view result.
 
 ## Ordinary local ZIP installation (Windows)
 

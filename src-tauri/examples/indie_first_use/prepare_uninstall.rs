@@ -11,7 +11,33 @@ pub enum SaveKnowledge<'a> {
     // Trusted knowledge from the closed fixture that created every save.
     // It is not a disk scan or an inference from an absent directory.
     ConfirmedNone,
+    // Known generated placement, including the private external sibling.
+    // Its selection alone supplies no writer evidence.
     Selected(&'a str),
+}
+
+// Scope evidence for this test-only composition. The drained fixture has
+// no other writer roles. The coordinated fixture additionally checks its
+// original scope lease, bound to the exact installation, save and generation.
+// Neither path snapshots nor read-sharing handles establish this premise:
+// all possible creation, stream and mapped writes must be accounted for by
+// the closed fixture. Ordinary installations have no such provider.
+type WriterObservation<'a> = dyn FnMut(&Current) -> Result<()> + 'a;
+
+pub enum WriterScope<'a> {
+    Unverified,
+    DrainedGenerated,
+    CoordinatedGenerated(&'a mut WriterObservation<'a>),
+}
+
+impl WriterScope<'_> {
+    fn verify(&mut self, current: &Current) -> Result<()> {
+        match self {
+            Self::Unverified => Err("save writer scope is unverified".into()),
+            Self::DrainedGenerated => Ok(()),
+            Self::CoordinatedGenerated(observe) => observe(current),
+        }
+    }
 }
 
 pub struct Request<'a> {
@@ -121,7 +147,15 @@ pub fn prepare(
     checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
     notify: impl FnOnce(VerifiedBackup),
 ) -> Result<()> {
-    prepare_inner(request, observe, confirm, checkpoint, None, notify)
+    prepare_inner(
+        request,
+        observe,
+        confirm,
+        checkpoint,
+        None,
+        WriterScope::DrainedGenerated,
+        notify,
+    )
 }
 
 type IndependentReader<'a> = dyn FnMut(&Path, Ulid) -> Result<ArtifactEvidence> + 'a;
@@ -135,6 +169,7 @@ pub fn prepare_independent(
     confirm: impl FnOnce(&Review<'_>) -> Result<bool>,
     checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
     mut verify: impl FnMut(&Path, Ulid) -> Result<ArtifactEvidence>,
+    writers: WriterScope<'_>,
     notify: impl FnOnce(VerifiedBackup),
 ) -> Result<()> {
     let Some(request) = request else {
@@ -146,6 +181,7 @@ pub fn prepare_independent(
         confirm,
         checkpoint,
         Some(&mut verify),
+        writers,
         notify,
     )
 }
@@ -156,6 +192,7 @@ fn prepare_inner(
     confirm: impl FnOnce(&Review<'_>) -> Result<bool>,
     checkpoint: impl FnMut(Checkpoint, &str) -> Result<()>,
     verify: Option<&mut IndependentReader<'_>>,
+    mut writers: WriterScope<'_>,
     notify: impl FnOnce(VerifiedBackup),
 ) -> Result<()> {
     let scope = match request.save {
@@ -166,6 +203,7 @@ fn prepare_inner(
     let fence = Fence::Observed(std::cell::RefCell::new(&mut observe));
     let install = Installed::open(request.installation)?;
     let initial = current(&install, request.installation, scope, &fence)?;
+    writers.verify(&initial)?;
     let (directory, name) = split(request.destination)?;
     let destination = crate::flow::picker_locations::open_directory(directory)?;
     let output = &destination.dir;
@@ -223,31 +261,33 @@ fn prepare_inner(
         // and verified the actual final name before committing; reopen again
         // against the exact completed pair and retain all pins through notice.
         let (_file, bytes, _verified) = completed_archive::verified_archive(output, &item)?;
-        guard.recheck_completed(preparation.current()?, &item.record.archive, &bytes)?;
-        let notice = VerifiedBackup {
-            destination: request.destination.to_owned(),
-            mode: item.record.mode,
-            save: item.record.save.clone(),
-            operation,
-            archive: item.record.archive.clone(),
-        };
-        // All receipt, archive and live inventory reads above have completed.
-        // Exercise owner loss at this exact boundary while the pins stay held.
-        checkpoint.borrow_mut()(
-            Checkpoint::BeforeNotice,
-            &format!("complete-{operation}.json"),
-        )?;
-        if confirmed_save(&install.root.dir, scope)? != initial.save {
-            return Err("save scope changed before notification".into());
-        }
-        // Reobserve the original retained owner, lock and generation after
-        // the independent reads and fresh selected scope check. No further
-        // file verification or callback intervenes before the notice.
-        if fence.session(request.installation)? != initial.session {
-            return Err("session changed before notification".into());
-        }
-        notify(notice);
-        Ok(())
+        guard.with_completed_live(preparation.current()?, &item.record.archive, &bytes, || {
+            let notice = VerifiedBackup {
+                destination: request.destination.to_owned(),
+                mode: item.record.mode,
+                save: item.record.save.clone(),
+                operation,
+                archive: item.record.archive.clone(),
+            };
+            // All independent reads are complete; the exact artifact and
+            // live file pins remain held through this boundary and sink.
+            checkpoint.borrow_mut()(
+                Checkpoint::BeforeNotice,
+                &format!("complete-{operation}.json"),
+            )?;
+            if confirmed_save(&install.root.dir, scope)? != initial.save {
+                return Err("save scope changed before notification".into());
+            }
+            // The fixture's original writer lease (if applicable) and
+            // session owner must still be held. No further reads or
+            // callbacks intervene between the last owner query and notice.
+            writers.verify(&initial)?;
+            if fence.session(request.installation)? != initial.session {
+                return Err("session changed before notification".into());
+            }
+            notify(notice);
+            Ok(())
+        })
     };
     if let Some(verify) = verify {
         preparation.run_then(

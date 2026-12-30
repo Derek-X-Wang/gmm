@@ -3,7 +3,7 @@
 
 use super::*;
 use install_play::prepare_archive::prepare_uninstall::{
-    self, ArtifactEvidence, Request, SaveKnowledge,
+    self, ArtifactEvidence, Request, SaveKnowledge, WriterScope,
 };
 use reinstall_archive::Mode;
 use serde::{Deserialize, Serialize};
@@ -17,13 +17,13 @@ fn reader_args() -> [OsString; 3] {
     ["--exact", READER, "--nocapture"].map(OsString::from)
 }
 
-struct Reader {
+pub(super) struct Reader {
     directory: AnchoredDir,
     image: File,
 }
 
 impl Reader {
-    fn new(output: &Path, bytes: &[u8]) -> Self {
+    pub(super) fn new(output: &Path, bytes: &[u8]) -> Self {
         let parent = AnchoredDir::open(output.parent().unwrap()).unwrap();
         let directory = private::create(&parent, "independent-reader").unwrap();
         let image = private::fixtures::pin_executable(&directory, READER_IMAGE, bytes).unwrap();
@@ -32,7 +32,7 @@ impl Reader {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum ReplyFault {
+pub(super) enum ReplyFault {
     None,
     Absent,
     Malformed,
@@ -101,7 +101,7 @@ fn artifact_reader() {
     assert_ne!(input.fault, ReplyFault::Nonzero, "generated reader failure");
 }
 
-fn launch_reader(
+pub(super) fn launch_reader(
     reader: &Reader,
     destination: &Path,
     operation: Ulid,
@@ -206,7 +206,7 @@ fn request<'a>(child: &'a Path, destination: &'a Path, mode: Mode) -> Request<'a
     }
 }
 
-fn inventory(output: &Path) -> BTreeMap<String, (Fingerprint, Vec<u8>)> {
+pub(super) fn inventory(output: &Path) -> BTreeMap<String, (Fingerprint, Vec<u8>)> {
     names(output)
         .into_iter()
         .map(|name| {
@@ -291,6 +291,7 @@ pub(super) fn after_drain(
         |_| panic!("skip reviewed archive"),
         |_, _| panic!("skip reached writer"),
         |_, _| panic!("skip reached verifier"),
+        WriterScope::Unverified,
         |_| panic!("skip enabled next step"),
     )
     .unwrap();
@@ -305,6 +306,7 @@ pub(super) fn after_drain(
         |_| panic!("occupied alias reached review"),
         |_, _| panic!("occupied alias reached writer"),
         |_, _| panic!("occupied alias reached verifier"),
+        WriterScope::DrainedGenerated,
         |_| panic!("occupied alias enabled next step"),
     )
     .is_err());
@@ -449,6 +451,7 @@ pub(super) fn after_drain(
                 }
                 Ok(reply)
             },
+            WriterScope::DrainedGenerated,
             |notice| {
                 lock.borrow()
                     .as_ref()
@@ -516,6 +519,7 @@ pub(super) fn after_drain(
                 |_| panic!("lost owner reached review"),
                 |_, _| panic!("lost owner reached writer"),
                 |_, _| panic!("lost owner reached verifier"),
+                WriterScope::DrainedGenerated,
                 |_| panic!("historical reply enabled next step"),
             )
             .is_err());

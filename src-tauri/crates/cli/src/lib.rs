@@ -106,7 +106,7 @@ impl Args {
             "zip-reinstall-plan" => &["--archive", "--destination"],
             "zip-reinstall" => &["--archive", "--destination", "--confirm-plan"],
             "zip-install-plan" => &["--archive", "--parent"],
-            "zip-show" => &["--installation"],
+            "zip-show" | "zip-archive-installed-show" => &["--installation"],
             "zip-select-plan" => &["--installation", "--candidate"],
             "zip-select" => &["--installation", "--candidate", "--confirm-plan"],
             "zip-install" => &["--archive", "--parent", "--install-id", "--confirm-plan"],
@@ -155,7 +155,7 @@ impl Args {
         }
         if matches!(
             command.as_str(),
-            "zip-show" | "zip-select-plan" | "zip-select"
+            "zip-show" | "zip-archive-installed-show" | "zip-select-plan" | "zip-select"
         ) && values.contains_key("--data-dir")
         {
             return Err(format!(
@@ -274,6 +274,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             | "zip-install-plan"
             | "zip-install"
             | "zip-show"
+            | "zip-archive-installed-show"
             | "zip-select-plan"
             | "zip-select"
     ) {
