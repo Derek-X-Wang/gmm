@@ -1,7 +1,7 @@
-//! Read the current folder produced by the confirmed full-archive route.
+//! Read the current folder produced by a supported confirmed archive reinstall.
 //! Archive choices are separate evidence and grant no session authority.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -11,16 +11,18 @@ use serde::{Deserialize, Serialize};
 use super::common::{refuse_nested, split, Held, Tree, INSTALL_RECEIPT};
 use super::receipt::{
     archive_game_entries, candidates, full_archive_save, receipt_failure, write_archive_file,
-    ArchiveSave, Candidate, Installed,
+    ArchiveSave, Candidate, Installed, SaveImport, SAVE_ARCHIVE,
 };
-use super::reinstall_archive::{self, ExternalDestination, Payload};
+use super::reinstall_archive::{self, ExternalDestination, Mode, Payload};
+use super::reinstall_layout::{combined_payload, game_payload};
 use super::reinstall_preview::{
-    full_reinstall_confirmation, reinstall_names, FULL_REINSTALL_SCOPE,
+    full_reinstall_confirmation, paired_reinstall_confirmation, reinstall_names,
+    FULL_REINSTALL_SCOPE, PAIRED_REINSTALL_SCOPE,
 };
 use super::windows_files::{
     normalized_handle_path, read_open_regular, AnchoredDir, FileIdentity, Fingerprint,
 };
-use super::{private, reopen_error, sha256_hex, Result, ARCHIVE, CONTENT};
+use super::{archive, private, reopen_error, sha256_hex, Result, ARCHIVE, CONTENT};
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind::*;
 
@@ -60,11 +62,15 @@ fn stale(message: &str) -> Box<dyn std::error::Error> {
 const CHOICE: &str = "zip-archive-selection-v1.json";
 const CHOICE_SCOPE: &str = "fullGmmArchiveInitialSelectionV1";
 
-fn check_root(root: &AnchoredDir) -> Result<bool> {
-    let names = fs::read_dir(&root.path)?
+fn root_names(root: &AnchoredDir) -> Result<BTreeSet<OsString>> {
+    Ok(fs::read_dir(&root.path)?
         .take(5)
         .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<BTreeSet<_>>>()?;
+        .collect::<std::io::Result<_>>()?)
+}
+
+fn check_root(root: &AnchoredDir) -> Result<bool> {
+    let names = root_names(root)?;
     let mut expected: BTreeSet<OsString> = [ARCHIVE, CONTENT, INSTALL_RECEIPT]
         .into_iter()
         .map(Into::into)
@@ -165,6 +171,117 @@ impl HeldArchive {
     }
 }
 
+// The exact writer schema includes absence of unused fields. This checks the
+// current receipt, since no historical receipt fingerprint was persisted.
+fn check_receipt_schema(installed: &Installed) -> Result<()> {
+    if sha256_hex(&serde_json::to_vec(&installed.record)?) != installed.receipt.sha256 {
+        return Err(receipt_failure(
+            ZipReceiptMalformed,
+            "receipt differs from the exact installation writer schema",
+        ));
+    }
+    Ok(())
+}
+
+fn reviewed_parent(path: &Path, identity: FileIdentity, stage: &str) -> Result<Held> {
+    let parent = Held::open(path)?;
+    refuse_nested(&parent)?;
+    if parent.dir.identity != identity || !parent.dir.is_proven_absent(stage)? {
+        return Err(stale("the reviewed parent changed or a stage remains"));
+    }
+    Ok(parent)
+}
+
+struct LiteralInventory {
+    directories: Vec<String>,
+    files: Vec<String>,
+    digests: Vec<String>,
+}
+
+impl LiteralInventory {
+    fn from_entries(entries: BTreeMap<String, &Payload>) -> Result<Self> {
+        let mut inventory = Self {
+            directories: Vec::new(),
+            files: Vec::new(),
+            digests: Vec::new(),
+        };
+        for (path, payload) in entries {
+            match payload {
+                Payload::Directory => inventory.directories.push(path),
+                Payload::File(bytes) => {
+                    inventory.files.push(path);
+                    inventory.digests.push(sha256_hex(bytes));
+                }
+            }
+        }
+        if inventory.files.is_empty() {
+            return Err(stale("the verified game layout contains no files"));
+        }
+        Ok(inventory)
+    }
+
+    fn hold(&self, installed: &Installed) -> Result<(AnchoredDir, Tree)> {
+        let content = private::open_directory(&installed.root.dir, CONTENT)?;
+        if content.identity != installed.record.content {
+            return Err(stale("installed content directory identity changed"));
+        }
+        let tree = Tree::hold(&content)?;
+        if tree.directories != self.directories
+            || !tree
+                .files
+                .iter()
+                .map(|file| (&file.path, &file.file.sha256))
+                .eq(self.files.iter().zip(&self.digests))
+        {
+            return Err(stale(
+                "the installed literal payload differs from the verified archive",
+            ));
+        }
+        Ok((content, tree))
+    }
+}
+
+fn check_recorded_candidates(installed: &Installed, recorded: &[Candidate]) -> Result<()> {
+    let expected_preselection = match recorded {
+        [sole] => Some(sole.path.as_str()),
+        _ => None,
+    };
+    if recorded != installed.record.candidates
+        || installed.record.preselected.as_deref() != expected_preselection
+    {
+        return Err(stale(
+            "the receipt candidate inventory or native identities differ",
+        ));
+    }
+    Ok(())
+}
+
+fn partition_candidates(
+    recorded: Vec<Candidate>,
+    save_relative: Option<&str>,
+) -> (Vec<Candidate>, Vec<Candidate>) {
+    let prefix = save_relative.map(|relative| format!("{}/", relative.to_ascii_lowercase()));
+    recorded.into_iter().partition(|candidate| {
+        prefix
+            .as_ref()
+            .is_some_and(|prefix| candidate.path.to_ascii_lowercase().starts_with(prefix))
+    })
+}
+
+// Held listed objects cannot be written or renamed; enumerate again to catch
+// late added paths. This remains a bounded observation, not a live lease.
+fn recheck_tree(content: &AnchoredDir, tree: &Tree, parent: &Held, stage: &str) -> Result<()> {
+    let current = Tree::hold(content)?;
+    if current.directories != tree.directories
+        || current.files != tree.files
+        || directory_identities(&current) != directory_identities(tree)
+        || !parent.dir.is_proven_absent(stage)?
+    {
+        return Err(stale("the checked installation changed during inspection"));
+    }
+    Ok(())
+}
+
 fn read(installation: &Path) -> Result<HeldArchive> {
     let installed = Installed::open(installation)?;
     let record = &installed.record;
@@ -178,21 +295,10 @@ fn read(installation: &Path) -> Result<HeldArchive> {
                 "expected a full GMM archive reinstall receipt",
             )
         })?;
-    // The v1 writer's exact serialization, including absence of unused fields.
-    // The current receipt is pinned, but no historical receipt fingerprint was persisted.
-    if sha256_hex(&serde_json::to_vec(record)?) != installed.receipt.sha256 {
-        return Err(receipt_failure(
-            ZipReceiptMalformed,
-            "receipt differs from the exact installation writer schema",
-        ));
-    }
+    check_receipt_schema(&installed)?;
     let (parent_path, name) = split(installation)?;
     let (stage, attempt) = reinstall_names(name)?;
-    let parent = Held::open(parent_path)?;
-    refuse_nested(&parent)?;
-    if parent.dir.identity != record.parent || !parent.dir.is_proven_absent(&stage)? {
-        return Err(stale("the reviewed parent changed or a stage remains"));
-    }
+    let parent = reviewed_parent(parent_path, record.parent, &stage)?;
     let choice_present = check_root(&installed.root.dir)?;
     let (archive_pin, archive, bytes) = read_exact_file(&installed.root.dir, ARCHIVE)?;
     let verified =
@@ -208,22 +314,7 @@ fn read(installation: &Path) -> Result<HeldArchive> {
             "the archive save declaration differs from the receipt",
         ));
     }
-    let entries = archive_game_entries(&verified)?;
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    let mut digests = Vec::new();
-    for (path, payload) in entries {
-        match payload {
-            Payload::Directory => directories.push(path),
-            Payload::File(bytes) => {
-                files.push(path);
-                digests.push(sha256_hex(bytes));
-            }
-        }
-    }
-    if files.is_empty() {
-        return Err(stale("the verified game layout contains no files"));
-    }
+    let inventory = LiteralInventory::from_entries(archive_game_entries(&verified)?)?;
     // Match the retained denial-only claim to the original review inputs.
     // This checks consistency, not completed publication or current ownership.
     let (attempt_pin, attempt_fingerprint, claim) = read_exact_file(&parent.dir, &attempt)?;
@@ -233,68 +324,24 @@ fn read(installation: &Path) -> Result<HeldArchive> {
         installation,
         (&stage, &attempt),
         save,
-        &directories,
-        &files,
+        &inventory.directories,
+        &inventory.files,
     )?;
     if claim != format!("{FULL_REINSTALL_SCOPE}\n{confirmation}\n").as_bytes() {
         return Err(stale(
             "the retained reinstall attempt differs from the reviewed route",
         ));
     }
-    let content = private::open_directory(&installed.root.dir, CONTENT)?;
-    if content.identity != record.content {
-        return Err(stale("installed content directory identity changed"));
-    }
-    let tree = Tree::hold(&content)?;
-    if tree.directories != directories
-        || !tree
-            .files
-            .iter()
-            .map(|file| (&file.path, &file.file.sha256))
-            .eq(files.iter().zip(&digests))
-    {
-        return Err(stale(
-            "the installed literal payload differs from the verified archive",
-        ));
-    }
-    // The existing receipt convention recorded all literal EXEs, including
-    // save-root EXEs. Verify that record, then independently filter candidates.
-    // Never call hold_selection or return the receipt's preselected fallback.
+    let (content, tree) = inventory.hold(&installed)?;
+    // The full receipt records every literal EXE, including save-root EXEs.
     let recorded = candidates(&content, &tree)?;
-    let expected_preselection = match recorded.as_slice() {
-        [sole] => Some(sole.path.as_str()),
-        _ => None,
-    };
-    if recorded != record.candidates || record.preselected.as_deref() != expected_preselection {
-        return Err(stale(
-            "the receipt candidate inventory or native identities differ",
-        ));
-    }
+    check_recorded_candidates(&installed, &recorded)?;
     let (save_assessment, save_relative) = match save {
         ArchiveSave::NoSave => ("noneDeclared", None),
         ArchiveSave::IncludedInGame(relative) => ("includedInGame", Some(relative.clone())),
     };
-    let save_prefix = save_relative
-        .as_ref()
-        .map(|relative| format!("{}/", relative.to_ascii_lowercase()));
-    let (excluded, eligible): (Vec<_>, Vec<_>) = recorded
-        .into_iter()
-        .map(|candidate| candidate.path)
-        .partition(|path| {
-            save_prefix
-                .as_ref()
-                .is_some_and(|prefix| path.to_ascii_lowercase().starts_with(prefix))
-        });
-    // Held listed objects cannot be written or renamed; re-enumerate to catch
-    // late added paths. This remains a bounded observation, not a live lease.
-    let current = Tree::hold(&content)?;
-    if current.directories != tree.directories
-        || current.files != tree.files
-        || directory_identities(&current) != directory_identities(&tree)
-        || !parent.dir.is_proven_absent(&stage)?
-    {
-        return Err(stale("the checked installation changed during inspection"));
-    }
+    let (excluded, eligible) = partition_candidates(recorded, save_relative.as_deref());
+    recheck_tree(&content, &tree, &parent, &stage)?;
     let view = ArchiveInstalledView {
         installation: installation.to_owned(),
         install_id: name
@@ -306,12 +353,18 @@ fn read(installation: &Path) -> Result<HeldArchive> {
         archive_sha256: verified.digest,
         manifest_version: verified.manifest.version,
         scope: FULL_REINSTALL_SCOPE,
-        content_directories: directories,
-        content_files: files,
+        content_directories: inventory.directories,
+        content_files: inventory.files,
         save_assessment,
         save_destination_relative: save_relative,
-        candidates: eligible,
-        excluded_save_candidates: excluded,
+        candidates: eligible
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect(),
+        excluded_save_candidates: excluded
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect(),
         selected: None,
     };
     let mut held = HeldArchive {
@@ -344,6 +397,166 @@ fn read(installation: &Path) -> Result<HeldArchive> {
         return Err(stale("archive choice changed during inspection"));
     }
     Ok(held)
+}
+
+/// Current consistency of the explicit original-game and save-only route.
+/// File origins below refer only to the independently verified retained ZIPs.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedInstalledView {
+    installation: PathBuf,
+    install_id: String,
+    scope: &'static str,
+    recorded_game_source_path: String,
+    recorded_save_source_path: String,
+    retained_game_archive_path: PathBuf,
+    retained_save_archive_path: PathBuf,
+    original_game_sha256: String,
+    save_archive_sha256: String,
+    manifest_version: u32,
+    save_destination_relative: String,
+    content_directories: Vec<String>,
+    content_files: Vec<String>,
+    game_files: Vec<String>,
+    imported_save_files: Vec<String>,
+    candidates: Vec<String>,
+    excluded_save_candidates: Vec<String>,
+    selected: Option<String>,
+}
+
+pub fn inspect_paired_installed(installation: &Path) -> CommandResult<PairedInstalledView> {
+    read_paired(installation).map_err(reopen_error)
+}
+
+fn check_paired_root(root: &AnchoredDir) -> Result<()> {
+    let expected: BTreeSet<OsString> = [ARCHIVE, SAVE_ARCHIVE, CONTENT, INSTALL_RECEIPT]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    if root_names(root)? != expected {
+        return Err(stale("the paired folder has missing or unexpected entries"));
+    }
+    Ok(())
+}
+
+fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
+    let installed = Installed::open(installation)?;
+    let record = &installed.record;
+    let Some(SaveImport::Imported {
+        source_path,
+        source,
+        archive_sha256,
+        destination,
+    }) = &record.save_import
+    else {
+        return Err(receipt_failure(
+            ZipInstallationUnsupported,
+            "expected a paired save-only reinstall receipt",
+        ));
+    };
+    if record.gmm_archive_v1.is_some() {
+        return Err(receipt_failure(
+            ZipInstallationUnsupported,
+            "expected only the paired reinstall receipt",
+        ));
+    }
+    check_receipt_schema(&installed)?;
+    archive::Budget::default()
+        .charge(destination)
+        .and_then(|_| {
+            destination
+                .split('/')
+                .try_for_each(archive::check_component)
+        })
+        .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
+    if record.source == *source {
+        return Err(stale(
+            "the recorded original game and save source must be distinct",
+        ));
+    }
+    let (parent_path, name) = split(installation)?;
+    let (stage, attempt) = reinstall_names(name)?;
+    let parent = reviewed_parent(parent_path, record.parent, &stage)?;
+    check_paired_root(&installed.root.dir)?;
+
+    let (_game_pin, game, game_bytes) = read_exact_file(&installed.root.dir, ARCHIVE)?;
+    let (_save_pin, save, save_bytes) = read_exact_file(&installed.root.dir, SAVE_ARCHIVE)?;
+    if game.sha256 != record.archive_sha256
+        || save.sha256 != *archive_sha256
+        || game.identity == save.identity
+    {
+        return Err(stale(
+            "the retained game or save archive differs from the recorded digest",
+        ));
+    }
+    let game_entries =
+        game_payload(&game_bytes).map_err(|error| receipt_failure(ZipReceiptStale, error))?;
+    let verified = reinstall_archive::read(&save_bytes)
+        .map_err(|error| receipt_failure(ZipReceiptStale, error))?;
+    if verified.manifest.mode != Mode::SaveOnly || verified.digest != save.sha256 {
+        return Err(stale(
+            "expected an independently verified save-only archive",
+        ));
+    }
+    let combined = combined_payload(&game_entries, Some((destination, &verified)))
+        .map_err(|error| receipt_failure(ZipReceiptStale, error))?;
+    let inventory = LiteralInventory::from_entries(combined)?;
+    let (_attempt_pin, _, claim) = read_exact_file(&parent.dir, &attempt)?;
+    let confirmation = paired_reinstall_confirmation(
+        (source_path, *source, archive_sha256),
+        (&record.source_path, record.source, &record.archive_sha256),
+        (parent_path, parent.dir.identity),
+        installation,
+        (&stage, &attempt),
+        destination,
+        (&inventory.directories, &inventory.files),
+    )?;
+    if claim != format!("{PAIRED_REINSTALL_SCOPE}\n{confirmation}\n").as_bytes() {
+        return Err(stale("the retained attempt differs from the paired review"));
+    }
+    let (content, tree) = inventory.hold(&installed)?;
+    let (excluded, eligible) =
+        partition_candidates(candidates(&content, &tree)?, Some(destination));
+    // The paired writer records only candidates outside the imported subtree.
+    // A sole legacy preselection is checked, but never exposed as a choice.
+    check_recorded_candidates(&installed, &eligible)?;
+    recheck_tree(&content, &tree, &parent, &stage)?;
+    check_paired_root(&installed.root.dir)?;
+
+    let (game_files, imported_save_files) = inventory
+        .files
+        .iter()
+        .cloned()
+        .partition(|path| game_entries.contains_key(path));
+    Ok(PairedInstalledView {
+        installation: installation.to_owned(),
+        install_id: name
+            .strip_prefix("zip-install-")
+            .ok_or("invalid installation name")?
+            .to_owned(),
+        scope: PAIRED_REINSTALL_SCOPE,
+        recorded_game_source_path: record.source_path.clone(),
+        recorded_save_source_path: source_path.clone(),
+        retained_game_archive_path: installation.join(ARCHIVE),
+        retained_save_archive_path: installation.join(SAVE_ARCHIVE),
+        original_game_sha256: game.sha256,
+        save_archive_sha256: save.sha256,
+        manifest_version: verified.manifest.version,
+        save_destination_relative: destination.clone(),
+        content_directories: inventory.directories,
+        content_files: inventory.files,
+        game_files,
+        imported_save_files,
+        candidates: eligible
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect(),
+        excluded_save_candidates: excluded
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect(),
+        selected: None,
+    })
 }
 
 /// Consent preview for one explicit eligible path. It carries no live authority.

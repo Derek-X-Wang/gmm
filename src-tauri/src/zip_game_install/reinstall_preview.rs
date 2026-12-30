@@ -47,7 +47,7 @@ pub struct ReinstallPreview {
 
 pub(super) const FULL_REINSTALL_SCOPE: &str = "fullGmmArchiveReinstallV1";
 
-const PAIRED_REINSTALL_SCOPE: &str = "pairedGmmSaveOnlyReinstallV1";
+pub(super) const PAIRED_REINSTALL_SCOPE: &str = "pairedGmmSaveOnlyReinstallV1";
 
 /// The native identities, route and literal layout are rebuilt at confirmation time.
 #[derive(Debug, Serialize)]
@@ -276,7 +276,7 @@ fn prepare_reinstall(
             }
             let digest = sha256_hex(&game.bytes);
             check_digest(expected_original, &digest)?;
-            let payload = game_payload(&game).map_err(|_| {
+            let payload = game_payload(&game.bytes).map_err(|_| {
                 rejected("The original game ZIP lacks a supported, unambiguous literal payload.")
             })?;
             let selected = match choice {
@@ -360,8 +360,12 @@ fn prepare_reinstall(
         (original_source, choice)
     {
         let confirmation = paired_reinstall_confirmation(
-            &backup_source,
-            &game,
+            (
+                &backup_source.path,
+                backup_source.identity,
+                &sha256_hex(&backup_source.bytes),
+            ),
+            (&game.path, game.identity, &sha256_hex(&game.bytes)),
             (parent_path, parent.dir.identity),
             destination,
             (&stage, &attempt),
@@ -436,9 +440,10 @@ pub(super) fn full_reinstall_confirmation(
     Ok(sha256_hex(&bytes))
 }
 
-fn paired_reinstall_confirmation(
-    backup: &Source,
-    game: &Source,
+/// Keep the paired v1 tuple unchanged when rebuilding it from the held copies.
+pub(super) fn paired_reinstall_confirmation(
+    backup: (&str, super::FileIdentity, &str),
+    game: (&str, super::FileIdentity, &str),
     parent: (&Path, super::FileIdentity),
     destination: &Path,
     names: (&str, &str),
@@ -447,8 +452,8 @@ fn paired_reinstall_confirmation(
 ) -> Result<String> {
     let bytes = serde_json::to_vec(&(
         PAIRED_REINSTALL_SCOPE,
-        (&backup.path, backup.identity, sha256_hex(&backup.bytes)),
-        (&game.path, game.identity, sha256_hex(&game.bytes)),
+        backup,
+        game,
         parent,
         destination,
         names,

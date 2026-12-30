@@ -106,7 +106,9 @@ impl Args {
             "zip-reinstall-plan" => &["--archive", "--destination"],
             "zip-reinstall" => &["--archive", "--destination", "--confirm-plan"],
             "zip-install-plan" => &["--archive", "--parent"],
-            "zip-show" | "zip-archive-installed-show" => &["--installation"],
+            "zip-show" | "zip-archive-installed-show" | "zip-paired-installed-show" => {
+                &["--installation"]
+            }
             "zip-select-plan" | "zip-archive-select-plan" => &["--installation", "--candidate"],
             "zip-select" | "zip-archive-select" => {
                 &["--installation", "--candidate", "--confirm-plan"]
@@ -161,6 +163,7 @@ impl Args {
             command.as_str(),
             "zip-show"
                 | "zip-archive-installed-show"
+                | "zip-paired-installed-show"
                 | "zip-select-plan"
                 | "zip-select"
                 | "zip-archive-select-plan"
@@ -298,6 +301,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             | "zip-install"
             | "zip-show"
             | "zip-archive-installed-show"
+            | "zip-paired-installed-show"
             | "zip-select-plan"
             | "zip-select"
             | "zip-archive-select-plan"
