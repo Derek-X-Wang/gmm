@@ -7,6 +7,7 @@ use windows_sys::Win32::System::Threading::{
     GetProcessIdOfThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
+mod abrupt;
 mod pre_resume;
 
 const NATURAL_NONZERO: u32 = 7;
