@@ -97,6 +97,7 @@ impl Args {
         let command = command.ok_or("a command is required; see docs/cli.md")?;
         let required: &[&str] = match command.as_str() {
             "games" | "mods" | "status" | "catalog" => &[],
+            "preset-plan" => &["--game", "--preset-id"],
             "importer" | "conflicts" | "launch" => &["--game"],
             "variants" | "enable" | "disable" => &["--mod-id"],
             "set-variant" => &["--mod-id", "--variant-id"],
@@ -275,6 +276,9 @@ impl Args {
         // Variant selection can retarget an enabled Mod's Junction.
         matches!(self.command.as_str(), "enable" | "disable" | "set-variant")
     }
+    fn strict_inspection(&self) -> bool {
+        matches!(self.command.as_str(), "catalog" | "preset-plan")
+    }
     fn value(&self, key: &str) -> &str {
         &self.values[key]
     }
@@ -322,7 +326,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             1,
         );
     };
-    let lock = if args.command == "catalog" {
+    let lock = if args.strict_inspection() {
         instance_lock::acquire_existing(&data_dir)
     } else {
         instance_lock::acquire(&data_dir)
@@ -330,12 +334,17 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     let _lock = match lock {
         Ok(lock) => lock,
         Err(instance_lock::InstanceLockError::Io { source, .. })
-            if args.command == "catalog" && source.kind() == std::io::ErrorKind::NotFound =>
+            if args.strict_inspection() && source.kind() == std::io::ErrorKind::NotFound =>
         {
+            let operation = if args.command == "catalog" {
+                "Catalog"
+            } else {
+                "Preset preview"
+            };
             return Outcome::failure(
-                CommandError::other(
-                    "Catalog requires an initialized GMM profile. Open and close GMM first, or supply its existing --data-dir.",
-                ),
+                CommandError::other(format!(
+                    "{operation} requires an initialized GMM profile. Open and close GMM first, or supply its existing --data-dir."
+                )),
                 2,
             );
         }
@@ -346,7 +355,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     }
     let library = data_dir.join("library");
     let db_url = format!("sqlite://{}", data_dir.join("gmm.db").display());
-    let core = if args.command == "catalog" {
+    let core = if args.strict_inspection() {
         Core::for_existing_inspection(library, &data_dir.join("gmm.db")).await
     } else if args.changing() && !args.dry_run {
         Core::new_without_recovery(library, &db_url).await
@@ -413,6 +422,10 @@ async fn execute(core: &Core, args: &Args) -> CommandResult<Value> {
         return dry_run(core, args).await;
     }
     match args.command.as_str() {
+        "preset-plan" => Ok(json!(
+            core.preview_preset(args.game(), args.value("--preset-id"))
+                .await?
+        )),
         "catalog" => {
             let mut games = Vec::new();
             for profile in GAME_PROFILES {

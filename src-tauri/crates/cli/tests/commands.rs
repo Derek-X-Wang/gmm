@@ -347,6 +347,386 @@ async fn catalog_existing_store_is_read_only_and_refuses_stale_schema_and_wal() 
     assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
 }
 
+// Stable generated IDs and an unavailable configured path. Only fixture
+// database records are created; no Game, Mod payload or deployment exists.
+const PREVIEW_A: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAA";
+const PREVIEW_B: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAB";
+const PREVIEW_C: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAC";
+const PREVIEW_BLUE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const PREVIEW_RED: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+const PREVIEW_OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+
+async fn seed_preset_preview(env: &Fixture) -> (String, String) {
+    let core = env.core().await;
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query("UPDATE games SET install_path = 'fixture-unavailable' WHERE code = 'gimi'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let empty = core.save_preset(GameCode::Gimi, "Empty").await.unwrap();
+    for (id, code, name, enabled) in [
+        (PREVIEW_A, "gimi", "A", true),
+        (PREVIEW_B, "gimi", "B", true),
+        (PREVIEW_C, "gimi", "C", false),
+        ("01ARZ3NDEKTSV4RRFFQ69G5FAD", "srmi", "Other Game", true),
+    ] {
+        sqlx::query(
+            "INSERT INTO mods
+             (id, game_code, name, source, library_path, junction_dir_name, enabled, created_at)
+             VALUES (?, ?, ?, 'manual', 'fixture-library-path', ?, ?, '2026-01-01')",
+        )
+        .bind(id)
+        .bind(code)
+        .bind(name)
+        .bind(name)
+        .bind(enabled)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (id, mod_id, name) in [
+        (PREVIEW_BLUE, PREVIEW_A, "Blue"),
+        (PREVIEW_RED, PREVIEW_A, "Red"),
+        (PREVIEW_OTHER, PREVIEW_B, "Other"),
+    ] {
+        sqlx::query("INSERT INTO mod_variants (id, mod_id, name, subpath) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(mod_id)
+            .bind(name)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE mods SET active_variant_id = ? WHERE id = ?")
+        .bind(PREVIEW_BLUE)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let captured = core.save_preset(GameCode::Gimi, "Captured").await.unwrap();
+    // Simulate recorded changes since capture, including a later enabled Mod.
+    sqlx::query("UPDATE mods SET enabled = 0, active_variant_id = ? WHERE id = ?")
+        .bind(PREVIEW_RED)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET active_variant_id = ? WHERE id = ?")
+        .bind(PREVIEW_OTHER)
+        .bind(PREVIEW_B)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET enabled = 1 WHERE id = ?")
+        .bind(PREVIEW_C)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    core.close().await;
+    drop(lock);
+    (captured.id, empty.id)
+}
+
+#[tokio::test]
+async fn preset_plan_previews_complete_recorded_states_without_deployment() {
+    let env = Fixture::new();
+    let (captured, empty) = seed_preset_preview(&env).await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let args = ["preset-plan", "--game", "gimi", "--preset-id", &captured];
+    let plan = result(env.invoke(&args).await);
+    assert_eq!(plan, result(env.invoke(&args).await));
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "game": "gimi",
+            "presetId": captured,
+            "previewOnly": true,
+            "recordedStateOnly": true,
+            "deploymentChecked": false,
+            "mods": [
+                {"modId": PREVIEW_A,
+                 "before": {"enabled": false, "activeVariantId": PREVIEW_RED},
+                 "after": {"enabled": true, "activeVariantId": PREVIEW_BLUE}},
+                {"modId": PREVIEW_B,
+                 "before": {"enabled": true, "activeVariantId": PREVIEW_OTHER},
+                 "after": {"enabled": true, "activeVariantId": null}},
+                {"modId": PREVIEW_C,
+                 "before": {"enabled": true, "activeVariantId": null},
+                 "after": {"enabled": false, "activeVariantId": null}},
+            ]
+        })
+    );
+    let empty_plan = result(
+        env.invoke(&["preset-plan", "--game", "gimi", "--preset-id", &empty])
+            .await,
+    );
+    let rows = empty_plan["mods"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["after"]["enabled"], false);
+        assert_eq!(
+            row["before"]["activeVariantId"],
+            row["after"]["activeVariantId"]
+        );
+    }
+    assert!(!plan.to_string().contains("fixture-library-path"));
+    assert!(!plan.to_string().contains("fixture-unavailable"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_plan_refuses_stale_foreign_and_incompatible_references() {
+    let env = Fixture::new();
+    let (captured, _) = seed_preset_preview(&env).await;
+    let args = ["preset-plan", "--game", "gimi", "--preset-id", &captured];
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    for other in [
+        ["preset-plan", "--game", "srmi", "--preset-id", &captured],
+        ["preset-plan", "--game", "gimi", "--preset-id", "missing"],
+    ] {
+        let refused = env.invoke(&other).await;
+        assert_eq!(refused.exit_code, 2);
+        assert!(refused.result.is_none());
+        assert!(refused
+            .error
+            .unwrap()
+            .message
+            .contains("no longer available"));
+    }
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    // A captured Variant belonging to another Mod, then a missing Variant.
+    for invalid in [PREVIEW_OTHER, "missing-variant"] {
+        sqlx::query(
+            "UPDATE preset_entries SET active_variant_id = ? WHERE preset_id = ? AND mod_id = ?",
+        )
+        .bind(invalid)
+        .bind(&captured)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = snapshot_with_lock(env.tmp.path(), true);
+        let refused = env.invoke(&args).await;
+        assert_eq!(refused.exit_code, 2);
+        assert!(refused.result.is_none());
+        assert!(refused
+            .error
+            .unwrap()
+            .message
+            .contains("missing or incompatible captured Variant"));
+        assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    }
+    sqlx::query(
+        "UPDATE preset_entries SET active_variant_id = ? WHERE preset_id = ? AND mod_id = ?",
+    )
+    .bind(PREVIEW_BLUE)
+    .bind(&captured)
+    .bind(PREVIEW_A)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The before-state can also be invalid, even if the target is valid.
+    sqlx::query("UPDATE mods SET active_variant_id = ? WHERE id = ?")
+        .bind(PREVIEW_OTHER)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let invalid_current = env.invoke(&args).await;
+    assert_eq!(invalid_current.exit_code, 2);
+    assert!(invalid_current
+        .error
+        .unwrap()
+        .message
+        .contains("invalid active Variant"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    sqlx::query("UPDATE mods SET active_variant_id = ?, game_code = 'srmi' WHERE id = ?")
+        .bind(PREVIEW_RED)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let moved = env.invoke(&args).await;
+    assert_eq!(moved.exit_code, 2);
+    assert!(moved
+        .error
+        .unwrap()
+        .message
+        .contains("no longer in this Game's Library"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_plan_preserves_missing_store_and_recorded_session_or_recovery() {
+    let env = Fixture::new();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let unknown = env
+        .invoke(&["preset-plan", "--game", "unknown", "--preset-id", "missing"])
+        .await;
+    assert_eq!(unknown.exit_code, 1);
+    let flags = env
+        .invoke(&[
+            "preset-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            "missing",
+            "--confirm",
+        ])
+        .await;
+    assert_eq!(flags.exit_code, 1);
+    let missing = env
+        .invoke(&["preset-plan", "--game", "gimi", "--preset-id", "missing"])
+        .await;
+    assert_eq!(missing.exit_code, 2);
+    assert!(missing
+        .error
+        .unwrap()
+        .message
+        .contains("initialized GMM profile"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    drop(lock);
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let missing_database = env
+        .invoke(&["preset-plan", "--game", "gimi", "--preset-id", "missing"])
+        .await;
+    assert_eq!(missing_database.exit_code, 2);
+    assert!(missing_database
+        .error
+        .unwrap()
+        .message
+        .contains("existing GMM database"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let (captured, _) = seed_preset_preview(&env).await;
+    let args = ["preset-plan", "--game", "gimi", "--preset-id", &captured];
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    let locked = env.invoke(&args).await;
+    assert_eq!(locked.exit_code, 2);
+    drop(lock);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    for (insert, delete) in [
+        ("INSERT INTO active_session (id, game_code, pid, started_at) VALUES (1, 'srmi', 42, '2026-01-01')", "DELETE FROM active_session"),
+        ("INSERT INTO session_launch_claims (token, game_code, owner_pid, started_at) VALUES ('fixture-claim', 'srmi', 42, '2026-01-01')", "DELETE FROM session_launch_claims"),
+    ] {
+        sqlx::query(insert).execute(&pool).await.unwrap();
+        let before = snapshot_with_lock(env.tmp.path(), true);
+        let blocked = env.invoke(&args).await;
+        assert_eq!(blocked.exit_code, 2);
+        assert!(blocked.error.unwrap().message.contains("Session or launch is recorded"));
+        assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+        sqlx::query(delete).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('library.relocationJournal', '{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let blocked = env.invoke(&args).await;
+    assert_eq!(blocked.exit_code, 2);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    sqlx::query("DELETE FROM settings WHERE key = 'library.relocationJournal'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO enabled_transitions
+         (mod_id, game_code, intended_enabled, junction_path, junction_target,
+          junction_parent_identity, junction_identity, owner_pid, owner_started_at,
+          owner_active, created_at, junction_target_identity, library_identity)
+         VALUES (?, 'gimi', 0, 'fixture-link', 'fixture-target',
+          '0000000000000001:0000000000000002', '0000000000000001:0000000000000003',
+          42, 1, 1, '2026-01-01T00:00:00Z',
+          '0000000000000001:0000000000000004', '0000000000000001:0000000000000005')",
+    )
+    .bind(PREVIEW_A)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let pending = env.invoke(&args).await;
+    assert_eq!(pending.exit_code, 2);
+    assert!(pending
+        .error
+        .unwrap()
+        .message
+        .contains("interrupted enable/disable transition"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    sqlx::query(
+        "UPDATE enabled_transitions SET released_at = '2026-01-02T00:00:00Z', owner_active = 0 WHERE mod_id = ?",
+    )
+    .bind(PREVIEW_A)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let unknown = env.invoke(&args).await;
+    assert_eq!(unknown.exit_code, 2);
+    assert!(unknown
+        .error
+        .unwrap()
+        .message
+        .contains("does not know whether Mod"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    sqlx::query("DELETE FROM enabled_transitions WHERE mod_id = ?")
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The preview refuses a reinstall row before the ordinary witness reader
+    // could inspect its paths, even when its fields cannot be decoded.
+    sqlx::query(
+        "INSERT INTO reinstall_swaps
+         (token, mod_id, game_code, library_path, staged_path, quarantine_path,
+          old_identity, staged_identity, created_at)
+         VALUES ('unreadable-fixture-token', ?, 'gimi', 'unknown-fixture-path',
+          'unknown-fixture-stage', 'unknown-fixture-quarantine', 'unknown', 'unknown', '2026-01-01')",
+    )
+    .bind(PREVIEW_A)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let reinstall = env.invoke(&args).await;
+    assert_eq!(reinstall.exit_code, 2);
+    assert!(reinstall
+        .error
+        .unwrap()
+        .message
+        .contains("Library reinstall needs attention"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    sqlx::query("DELETE FROM reinstall_swaps WHERE mod_id = ?")
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let stale = env.invoke(&args).await;
+    assert_eq!(stale.exit_code, 2);
+    assert!(stale.error.unwrap().message.contains("schema"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
 #[tokio::test]
 async fn adopt_listing_importer_and_variants_return_real_state() {
     let env = Fixture::new();

@@ -1433,13 +1433,19 @@ impl Core {
     /// for each Mod, including transitions created after this snapshot.
     pub(super) async fn ensure_no_pending_enabled_transition(&self) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
+        Self::ensure_no_pending_enabled_transition_with(&mut connection).await
+    }
+
+    pub(super) async fn ensure_no_pending_enabled_transition_with(
+        connection: &mut SqliteConnection,
+    ) -> Result<()> {
         if super::settings::get(&mut *connection, super::library_move::JOURNAL_KEY)
             .await?
             .is_some()
         {
             return Err(Error::LibraryRelocationPending);
         }
-        if let Some(mod_id) = LibraryOwnershipSnapshot::enabled_transition_mod_ids(&mut connection)
+        if let Some(mod_id) = LibraryOwnershipSnapshot::enabled_transition_mod_ids(connection)
             .await?
             .into_iter()
             .next()
@@ -2463,7 +2469,13 @@ impl Core {
     /// has an unknown enabled state.
     pub(super) async fn ensure_no_unknown_enabled_state(&self) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
-        if let Some(witness) = load_enabled_transition_witnesses(&mut connection)
+        Self::ensure_no_unknown_enabled_state_with(&mut connection).await
+    }
+
+    pub(super) async fn ensure_no_unknown_enabled_state_with(
+        connection: &mut SqliteConnection,
+    ) -> Result<()> {
+        if let Some(witness) = load_enabled_transition_witnesses(connection)
             .await?
             .into_iter()
             .find(EnabledTransitionWitness::is_released)

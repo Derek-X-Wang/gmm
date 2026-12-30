@@ -1,7 +1,7 @@
 //! Capture current Mod state into database-only, per-Game snapshots.
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Executor, Row, Sqlite};
 use std::sync::LazyLock;
 use ulid::Ulid;
 
@@ -144,6 +144,13 @@ impl Core {
     }
 
     pub async fn list_presets(&self, game: GameCode) -> Result<Vec<Preset>> {
+        Self::list_presets_with(game, &self.pool).await
+    }
+
+    pub(super) async fn list_presets_with<'e>(
+        game: GameCode,
+        executor: impl Executor<'e, Database = Sqlite>,
+    ) -> Result<Vec<Preset>> {
         let rows = sqlx::query(
             "SELECT p.id, p.name, p.created_at, COUNT(e.mod_id) AS mod_count
              FROM presets p LEFT JOIN preset_entries e ON e.preset_id = p.id
@@ -151,7 +158,7 @@ impl Core {
              GROUP BY p.id ORDER BY p.name, p.id",
         )
         .bind(game.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await?;
         rows.into_iter()
             .map(|row| {
