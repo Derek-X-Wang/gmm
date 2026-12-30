@@ -5,7 +5,7 @@
 //! gate, and the only paths accepted by the fresh install come from its dialogs.
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard, TryLockError};
 
 use tauri::{Manager, Runtime, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -21,7 +21,8 @@ use crate::command_error::{CommandError, CommandResult};
 use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
 use crate::zip_game_install::{
-    self, InstallationView, PlayAcknowledgement, PlayReservation, PlaySessions,
+    self, InstallationView, PlayAcknowledgement, PlayPreflightFailure, PlayReservation,
+    PlaySessions, QualifiedPlayAdapter,
 };
 
 // Callback-based archive-copy backend only. No native dialog or command
@@ -94,25 +95,45 @@ pub async fn reserve_play<R: Runtime>(
 }
 
 /// Unregistered application entry for one deliberate Play request. The
-/// current shared core requests no execution. A lost worker reply is an
-/// ambiguous attempt, never permission for a replay or a historical answer.
+/// current shared core has no qualified production adapter. A lost worker
+/// reply is ambiguous, even if it could have failed before reservation.
 #[allow(dead_code)]
 pub(crate) async fn request_play<R: Runtime>(
     window: &WebviewWindow<R>,
     installation: &InstallationView,
     sessions: &PlaySessions,
+    adapter: Option<QualifiedPlayAdapter>,
 ) -> PlayAcknowledgement {
     let window = window.clone();
     let installation = installation.clone();
     let sessions = sessions.clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        Flow::begin(NativeDialogs(&window), &ACTIVE)?.request_play(&installation, &sessions)
+        play_interaction(
+            NativeDialogs(&window),
+            &ACTIVE,
+            &installation,
+            &sessions,
+            adapter,
+        )
     })
     .await
     {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(error)) => PlayAcknowledgement::ambiguous(error.message),
+        Ok(answer) => answer,
         Err(_) => PlayAcknowledgement::lost_reply(),
+    }
+}
+
+#[allow(dead_code)]
+fn play_interaction<D: Dialogs>(
+    dialogs: D,
+    active: &Mutex<()>,
+    installation: &InstallationView,
+    sessions: &PlaySessions,
+    adapter: Option<QualifiedPlayAdapter>,
+) -> PlayAcknowledgement {
+    match Flow::begin_checked(dialogs, active) {
+        Ok(flow) => flow.request_play(installation, sessions, adapter),
+        Err(error) => error.into_acknowledgement(),
     }
 }
 
@@ -152,10 +173,23 @@ struct Flow<'a, D> {
 
 impl<'a, D: Dialogs> Flow<'a, D> {
     fn begin(dialogs: D, active: &'a Mutex<()>) -> CommandResult<Self> {
-        let guard = active
-            .try_lock()
-            .map_err(|_| CommandError::other("a native ZIP interaction is already active"))?;
-        let window = dialogs.window_id()?;
+        Self::begin_checked(dialogs, active).map_err(PlayPreflightFailure::into_error)
+    }
+
+    fn begin_checked(
+        dialogs: D,
+        active: &'a Mutex<()>,
+    ) -> std::result::Result<Self, PlayPreflightFailure> {
+        let guard = active.try_lock().map_err(|error| {
+            let reason = CommandError::other("a native ZIP interaction is already active");
+            match error {
+                TryLockError::WouldBlock => PlayPreflightFailure::NotAttempted(reason),
+                TryLockError::Poisoned(_) => PlayPreflightFailure::Ambiguous(reason),
+            }
+        })?;
+        let window = dialogs
+            .window_id()
+            .map_err(PlayPreflightFailure::NotAttempted)?;
         Ok(Self {
             dialogs,
             window,
@@ -183,9 +217,12 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         self,
         installation: &InstallationView,
         sessions: &PlaySessions,
-    ) -> CommandResult<PlayAcknowledgement> {
-        self.check_window()?;
-        Ok(sessions.request_play(installation))
+        adapter: Option<QualifiedPlayAdapter>,
+    ) -> PlayAcknowledgement {
+        if let Err(error) = self.check_window() {
+            return PlayPreflightFailure::NotAttempted(error).into_acknowledgement();
+        }
+        sessions.request_play(installation, adapter, || self.check_window())
     }
 
     fn ask(&mut self, prompt: Prompt) -> CommandResult<Answer> {
