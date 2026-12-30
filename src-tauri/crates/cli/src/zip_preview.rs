@@ -23,7 +23,7 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "GMM restored installation inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
-        } else if matches!(args.command.as_str(), "zip-archive-select-plan" | "zip-archive-select") {
+        } else if matches!(args.command.as_str(), "zip-archive-select-plan" | "zip-archive-select" | "zip-paired-select-plan" | "zip-paired-select") {
             "GMM archive initial selection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
             "Ordinary ZIP initial selection requires Windows and local NTFS paths."
@@ -60,6 +60,12 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
         "zip-archive-select-plan" | "zip-archive-select"
     ) {
         return archive_selection(args, Path::new(args.value("--installation")));
+    }
+    if matches!(
+        args.command.as_str(),
+        "zip-paired-select-plan" | "zip-paired-select"
+    ) {
+        return paired_selection(args, Path::new(args.value("--installation")));
     }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
@@ -296,6 +302,13 @@ fn archive_view_json(
     });
     result["readOnly"] = json!(read_only);
     archive_consistency_fields(&mut result);
+    archive_selection_fields(&mut result);
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn archive_selection_fields(result: &mut Value) {
+    use serde_json::json;
     let unset = result["selected"].is_null();
     result["selectionState"] = json!(if unset { "unset" } else { "recorded" });
     result["selectionSupported"] = json!(
@@ -304,7 +317,6 @@ fn archive_view_json(
                 .as_array()
                 .is_some_and(|paths| !paths.is_empty())
     );
-    Ok(result)
 }
 
 #[cfg(windows)]
@@ -331,7 +343,6 @@ fn archive_consistency_fields(result: &mut Value) {
 #[cfg(windows)]
 fn paired_installed(path: &std::path::Path) -> CommandResult<Value> {
     use gmm_lib::zip_game_install::inspect_paired_installed;
-    use serde_json::json;
     use SurfaceFailureKind::*;
 
     if !full_dos_path(path) {
@@ -346,15 +357,34 @@ fn paired_installed(path: &std::path::Path) -> CommandResult<Value> {
         };
         error.map_message(|_| message.into())
     })?;
-    let mut result = serde_json::to_value(view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
-    archive_consistency_fields(&mut result);
-    result["assessment"] = json!("pairedInstallationVerified");
-    result["readOnly"] = json!(true);
+    paired_view_json(view, true)
+}
+
+#[cfg(windows)]
+fn paired_consistency_fields(result: &mut Value) {
+    use serde_json::json;
+    archive_consistency_fields(result);
     result["saveAssessment"] = json!("explicitRelativePlacement");
     result["saveOrigin"] = json!("unknown");
-    result["selectionState"] = json!("unavailable");
-    result["selectionSupported"] = json!(false);
     result["restoreAuthority"] = json!(false);
+}
+
+#[cfg(windows)]
+fn paired_view_json(
+    view: gmm_lib::zip_game_install::PairedInstalledView,
+    read_only: bool,
+) -> CommandResult<Value> {
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+    let mut result = serde_json::to_value(view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+    paired_consistency_fields(&mut result);
+    result["assessment"] = json!(if read_only {
+        "pairedInstallationVerified"
+    } else {
+        "pairedSelectionVerified"
+    });
+    result["readOnly"] = json!(read_only);
+    archive_selection_fields(&mut result);
     Ok(result)
 }
 
@@ -434,6 +464,51 @@ fn archive_selection_error(error: CommandError) -> CommandError {
         ZipSelectionOccupied => "An archive choice is already recorded. Inspect it with zip-archive-installed-show; another choice cannot be written.",
         ZipSelectionUncertain => "Publication did not return a verified archive choice. Preserve all files and the attempt. Inspect with zip-archive-installed-show; do not retry the write.",
         _ => return receipt_error(error.kind),
+    };
+    error.map_message(|_| message.into())
+}
+
+#[cfg(windows)]
+fn paired_selection(args: &Args, path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::{plan_paired_selection, select_paired_confirmed};
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let program = args.value("--candidate");
+    if args.command == "zip-paired-select-plan" {
+        let review = plan_paired_selection(path, program).map_err(paired_selection_error)?;
+        let mut result =
+            serde_json::to_value(review).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+        paired_consistency_fields(&mut result);
+        result["assessment"] = json!("pairedInitialSelectionAvailable");
+        result["selected"] = Value::Null;
+        result["selectionState"] = json!("unset");
+        result["selectionSupported"] = json!(true);
+        result["readOnly"] = json!(true);
+        Ok(result)
+    } else {
+        let view = select_paired_confirmed(path, program, args.value("--confirm-plan"))
+            .map_err(paired_selection_error)?;
+        paired_view_json(view, false).map_err(|error| {
+            paired_selection_error(CommandError {
+                kind: ZipSelectionUncertain,
+                message: error.message,
+            })
+        })
+    }
+}
+
+#[cfg(windows)]
+fn paired_selection_error(error: CommandError) -> CommandError {
+    use SurfaceFailureKind::*;
+    let message = match error.kind {
+        ZipInstallationUnsupported => "Choose a verified paired save-only reinstall; other installation types are outside this choice.",
+        ZipSelectionOccupied => "A paired choice is already recorded. Inspect it with zip-paired-installed-show; another choice cannot be written.",
+        ZipSelectionUncertain => "Publication did not return a verified paired choice. Preserve all files and the attempt. Inspect with zip-paired-installed-show; do not retry the write.",
+        _ => return archive_selection_error(error),
     };
     error.map_message(|_| message.into())
 }
