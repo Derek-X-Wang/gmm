@@ -44,6 +44,10 @@ fn managed_play_terminal_never_started_is_historical_only() {
     publish(&sessions, &reservation).unwrap();
     assert!(other.reserve_play(&fixture.view).is_err());
     assert!(reopen_terminal(&fixture.view).is_err());
+    assert_eq!(
+        historical_session_end(&fixture.view),
+        HistoricalSessionEnd::Unknown
+    );
     absent(&fixture, STAGE);
     let bytes = fs::read(fixture.root().join(RECORD)).unwrap();
     assert!(publish(&sessions, &reservation).is_err());
@@ -51,6 +55,10 @@ fn managed_play_terminal_never_started_is_historical_only() {
     drop(sessions);
     let historical = reopen_terminal(&fixture.view).unwrap();
     assert_eq!(historical.outcome, Outcome::NeverStarted);
+    assert_eq!(
+        historical_session_end(&fixture.view),
+        HistoricalSessionEnd::RecordedNeverStarted
+    );
     assert_eq!(historical.token, reservation.token);
     assert_eq!(historical.pending, pending);
     let (actual, _) = read_open_regular(&File::open(fixture.claim()).unwrap()).unwrap();
@@ -60,6 +68,29 @@ fn managed_play_terminal_never_started_is_historical_only() {
     let mut after = inventory(fixture.root());
     assert!(after.remove(Path::new(RECORD)).is_some());
     assert_eq!(after, before);
+}
+
+#[test]
+fn historical_end_requires_both_native_stage_checks() {
+    for name in [STAGE, acknowledgement::STAGE] {
+        let fixture = Fixture::sole();
+        let (sessions, reservation) = never_started(&fixture);
+        publish(&sessions, &reservation).unwrap();
+        drop(sessions);
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::RecordedNeverStarted
+        );
+        write_private(&fixture, name, b"{");
+        let before = inventory(fixture.root());
+        let pending = fs::read(fixture.claim()).unwrap();
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::Unknown
+        );
+        assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
+        assert_eq!(inventory(fixture.root()), before);
+    }
 }
 
 #[test]

@@ -50,13 +50,7 @@ pub(super) fn receipt_io(
 pub(super) const SELECTION: &str = "zip-selection-v1.json";
 pub(super) const SAVE_ARCHIVE: &str = "save-archive.zip";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Candidate {
-    pub(super) path: String,
-    pub(super) file: Fingerprint,
-    // Identities of the exact directory components below content, in order.
-    pub(super) parents: Vec<FileIdentity>,
-}
+pub(super) use super::session_records::Candidate;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Installation {

@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use gmm_lib::core::volume::{volume_format, VolumeFormat};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::{de::DeserializeOwned, Serialize};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
@@ -50,22 +49,9 @@ pub const DIR_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
 pub const DIR_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 pub const ALL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-/// Stable NTFS object identity across renames (`dwVolumeSerialNumber` + 64-bit
-/// `nFileIndex`). Deliberately excludes `ftCreationTime`, which NTFS filename
-/// tunneling (KB 172190 / MS-FSA) can copy from a recent occupant when renaming
-/// onto a recently vacated name; full SHA-256/byte checks and single-link /
-/// non-reparse checks remain enforced on every read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileIdentity {
-    pub volume_serial: u32,
-    pub file_index: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Fingerprint {
-    pub identity: FileIdentity,
-    pub sha256: String,
-}
+#[path = "file_identity.rs"]
+mod file_identity;
+pub use file_identity::{sha256_hex, FileIdentity, Fingerprint};
 
 #[derive(Debug)]
 pub enum RenameError {
@@ -79,10 +65,6 @@ pub enum RenameError {
         dos_error: u32,
         io: io::Error,
     },
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 pub fn require_simple_name(name: &str) -> io::Result<()> {
