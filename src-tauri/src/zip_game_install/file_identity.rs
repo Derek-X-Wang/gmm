@@ -1,4 +1,5 @@
-//! Serialized native identities and fingerprints. No filesystem access.
+//! Serialized native identities, fingerprints and receipt-bound candidates.
+//! No filesystem access.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +19,14 @@ pub struct FileIdentity {
 pub struct Fingerprint {
     pub identity: FileIdentity,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Candidate {
+    pub(crate) path: String,
+    pub(crate) file: Fingerprint,
+    // Identities of the exact directory components below content, in order.
+    pub(crate) parents: Vec<FileIdentity>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

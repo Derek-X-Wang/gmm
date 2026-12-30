@@ -4,15 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use super::windows_files::{FileIdentity, Fingerprint};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Candidate {
-    pub(super) path: String,
-    pub(super) file: Fingerprint,
-    // Identities of the exact directory components below content, in order.
-    pub(super) parents: Vec<FileIdentity>,
-}
+use super::windows_files::{file_identity::Candidate, FileIdentity, Fingerprint};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -50,7 +50,7 @@ pub const DIR_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 pub const ALL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 #[path = "file_identity.rs"]
-mod file_identity;
+pub(super) mod file_identity;
 pub use file_identity::{sha256_hex, FileIdentity, Fingerprint};
 
 #[derive(Debug)]

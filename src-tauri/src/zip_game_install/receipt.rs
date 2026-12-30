@@ -50,7 +50,7 @@ pub(super) fn receipt_io(
 pub(super) const SELECTION: &str = "zip-selection-v1.json";
 pub(super) const SAVE_ARCHIVE: &str = "save-archive.zip";
 
-pub(super) use super::session_records::Candidate;
+pub(super) use windows_files::file_identity::Candidate;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Installation {
