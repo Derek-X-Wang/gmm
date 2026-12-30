@@ -97,6 +97,9 @@ pub enum Error {
     )]
     PresetNotFound,
 
+    #[error("{0}")]
+    PresetPreviewRefused(String),
+
     #[error("Set this Game's install path and make sure its Mods directory exists before applying a preset.")]
     PresetGamePathMissing,
 
