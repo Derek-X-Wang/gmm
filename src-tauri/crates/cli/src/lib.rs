@@ -96,7 +96,7 @@ impl Args {
         }
         let command = command.ok_or("a command is required; see docs/cli.md")?;
         let required: &[&str] = match command.as_str() {
-            "games" | "mods" | "status" => &[],
+            "games" | "mods" | "status" | "catalog" => &[],
             "importer" | "conflicts" | "launch" => &["--game"],
             "variants" | "enable" | "disable" => &["--mod-id"],
             "set-variant" => &["--mod-id", "--variant-id"],
@@ -123,7 +123,7 @@ impl Args {
         for key in values.keys() {
             if key != "--data-dir"
                 && !required.contains(&key.as_str())
-                && !(command == "mods" && key == "--game")
+                && !(matches!(command.as_str(), "mods" | "catalog") && key == "--game")
                 && !(command == "zip-install-plan" && key == "--expected-sha256")
                 && !(command == "zip-reinstall"
                     && matches!(key.as_str(), "--game-archive" | "--save-destination"))
@@ -318,8 +318,23 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             1,
         );
     };
-    let _lock = match instance_lock::acquire(&data_dir) {
+    let lock = if args.command == "catalog" {
+        instance_lock::acquire_existing(&data_dir)
+    } else {
+        instance_lock::acquire(&data_dir)
+    };
+    let _lock = match lock {
         Ok(lock) => lock,
+        Err(instance_lock::InstanceLockError::Io { source, .. })
+            if args.command == "catalog" && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Outcome::failure(
+                CommandError::other(
+                    "Catalog requires an initialized GMM profile. Open and close GMM first, or supply its existing --data-dir.",
+                ),
+                2,
+            );
+        }
         Err(error) => return Outcome::failure(error.into(), 2),
     };
     if args.writes_game() && !args.dry_run && !args.confirm {
@@ -327,7 +342,9 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     }
     let library = data_dir.join("library");
     let db_url = format!("sqlite://{}", data_dir.join("gmm.db").display());
-    let core = if args.changing() && !args.dry_run {
+    let core = if args.command == "catalog" {
+        Core::for_existing_inspection(library, &data_dir.join("gmm.db")).await
+    } else if args.changing() && !args.dry_run {
         Core::new_without_recovery(library, &db_url).await
     } else {
         Core::for_inspection(library, &db_url).await
@@ -392,6 +409,36 @@ async fn execute(core: &Core, args: &Args) -> CommandResult<Value> {
         return dry_run(core, args).await;
     }
     match args.command.as_str() {
+        "catalog" => {
+            let mut games = Vec::new();
+            for profile in GAME_PROFILES {
+                if args
+                    .values
+                    .get("--game")
+                    .is_some_and(|game| game != profile.code.as_str())
+                {
+                    continue;
+                }
+                let mut mods = core.list_mods(profile.code).await?;
+                mods.sort_by(|a, b| a.id.cmp(&b.id));
+                let mut recorded_enabled_mods = Vec::new();
+                for item in mods.into_iter().filter(|item| item.enabled) {
+                    recorded_enabled_mods.push(json!({
+                        "modId": item.id,
+                        "activeVariantId": core.active_variant_id(&item.id).await?,
+                    }));
+                }
+                games.push(json!({
+                    "code": profile.code,
+                    "displayName": profile.display_name,
+                    "installPathConfigured": core.game_install_path(profile.code).await?.is_some(),
+                    "presets": core.list_presets(profile.code).await?,
+                    "recordedEnabledMods": recorded_enabled_mods,
+                }));
+            }
+            // Presets are snapshots; there is no persisted active preset ID.
+            Ok(json!({"games": games, "activePresetTracked": false}))
+        }
         "games" => {
             let mut games = Vec::new();
             for profile in GAME_PROFILES {

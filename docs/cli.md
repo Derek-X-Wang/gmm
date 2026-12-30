@@ -40,6 +40,9 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
+The `catalog` command requires the existing database and instance lock,
+opens both read-only, and refuses missing, stale, or WAL-mode stores without
+creating a profile, running migrations, or detecting game paths.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
@@ -56,6 +59,7 @@ before using the CLI against the same data directory.
 | Command | Required options | Result |
 | --- | --- | --- |
 | `games` | None | Supported Games, detected paths, configured install paths |
+| `catalog` | Optional `--game CODE` | Known Game codes, configured-path flags, saved Preset IDs and recorded enabled Mod/Variant IDs |
 | `mods` | Optional `--game CODE` | Mods with enabled state, Variants, active selection |
 | `importer` | `--game CODE` | Installed version, installed Origin, Importer Pin |
 | `status` | None | All attention reports and `safeToProceed` |
@@ -87,6 +91,30 @@ options are usage errors. Mod operations infer the Game from the persisted Mod.
 Game paths and Model Importers are configured in the window; installing an
 Importer, browsing Sources, recovery actions, and other window operations are
 outside this command surface.
+
+## Inspect the saved Game and Preset catalog
+
+```powershell
+gmm-cli catalog
+gmm-cli catalog --game gimi
+```
+
+The catalog reads the shared database only. Every supported Game has its
+stable code, display name, configured-path flag, and saved Presets in name/ID
+order. No install path is exposed or validated. The following is an
+illustrative generated result for a single Game:
+
+```json
+{"ok":true,"result":{"games":[{"code":"gimi","displayName":"Genshin Impact","installPathConfigured":true,"presets":[{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","game":"gimi","name":"Example","createdAt":"2026-01-01T00:00:00Z","modCount":1}],"recordedEnabledMods":[{"modId":"01ARZ3NDEKTSV4RRFFQ69G5FAW","activeVariantId":null}]}],"activePresetTracked":false}}
+```
+
+Presets are saved snapshots, and GMM does not store an active Preset ID.
+`recordedEnabledMods` lists the database's enabled flags and recorded Variant
+IDs in Mod-ID order. Recovery or deployment drift can make those flags
+uncertain; the catalog performs no filesystem inspection. An initialized
+profile can have empty Preset and Mod lists. For a missing profile, open and
+close GMM first or supply the existing `--data-dir`. Ordinary ZIP installation
+receipts are separate and do not appear in this catalog.
 
 ## Inspect a GMM backup archive (Windows)
 

@@ -295,6 +295,52 @@ impl Core {
     /// represented by a migrated in-memory database, including for fresh dry runs.
     pub async fn for_inspection(default_library_root: PathBuf, db_url: &str) -> Result<Self> {
         let opts: SqliteConnectOptions = db_url.parse()?;
+        Self::inspection_with_options(default_library_root, opts, true).await
+    }
+
+    /// Inspect an initialized profile without even a temporary migration.
+    /// The caller must hold the existing profile's instance lock.
+    pub async fn for_existing_inspection(
+        default_library_root: PathBuf,
+        db_path: &Path,
+    ) -> Result<Self> {
+        use std::io::Read;
+
+        // GMM uses SQLite's rollback journal. Opening a WAL-mode database
+        // read-only can still create or update WAL shared-memory bookkeeping.
+        // Refuse that format before SQLite opens the file.
+        let mut header = [0_u8; 20];
+        std::fs::File::open(db_path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|source| {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    Error::Diagnostics(
+                        "Catalog requires an existing GMM database. Open and close GMM first, or supply its existing --data-dir.".into(),
+                    )
+                } else {
+                    Error::Io {
+                        path: db_path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?;
+        if &header[..16] != b"SQLite format 3\0" || header[18..20] != [1, 1] {
+            return Err(Error::Diagnostics(
+                "Catalog requires an existing SQLite rollback-journal database. Open and close GMM to prepare its profile first.".into(),
+            ));
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .pragma("temp_store", "MEMORY")
+            .pragma("query_only", "ON");
+        Self::inspection_with_options(default_library_root, opts, false).await
+    }
+
+    async fn inspection_with_options(
+        default_library_root: PathBuf,
+        opts: SqliteConnectOptions,
+        allow_missing: bool,
+    ) -> Result<Self> {
         let pool = match std::fs::metadata(opts.get_filename()) {
             Ok(_) => {
                 let pool =
@@ -322,7 +368,7 @@ impl Core {
                 }
                 pool
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
                 let pool = SqlitePool::connect("sqlite::memory:").await?;
                 sqlx::migrate!("./migrations").run(&pool).await?;
                 pool

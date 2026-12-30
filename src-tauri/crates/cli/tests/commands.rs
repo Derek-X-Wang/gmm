@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use gmm_cli::{run, Outcome};
 use gmm_lib::core::{Core, GameCode};
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqlitePool};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -77,13 +77,22 @@ fn result(outcome: Outcome) -> Value {
 // Snapshot actual bytes, entry types and link targets, including every database
 // file. Exclude only the required, empty instance.lock bookkeeping file.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, (String, Vec<u8>)> {
-    fn walk(base: &Path, dir: &Path, entries: &mut BTreeMap<PathBuf, (String, Vec<u8>)>) {
+    snapshot_with_lock(root, false)
+}
+
+fn snapshot_with_lock(root: &Path, include_lock: bool) -> BTreeMap<PathBuf, (String, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        include_lock: bool,
+        entries: &mut BTreeMap<PathBuf, (String, Vec<u8>)>,
+    ) {
         if !std::fs::exists(dir).unwrap() {
             return;
         }
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.file_name().unwrap() == "instance.lock" {
+            if !include_lock && path.file_name().unwrap() == "instance.lock" {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(&path).unwrap();
@@ -102,14 +111,14 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (String, Vec<u8>)> {
                 );
             } else if metadata.is_dir() {
                 entries.insert(relative, ("directory".into(), Vec::new()));
-                walk(base, &path, entries);
+                walk(base, &path, include_lock, entries);
             } else {
                 entries.insert(relative, ("file".into(), std::fs::read(&path).unwrap()));
             }
         }
     }
     let mut entries = BTreeMap::new();
-    walk(root, root, &mut entries);
+    walk(root, root, include_lock, &mut entries);
     entries
 }
 
@@ -160,6 +169,182 @@ async fn fresh_discovery_reports_supported_games_and_safe_status() {
     );
     assert!(!std::fs::exists(env.data.join("gmm.db")).unwrap());
     assert!(!std::fs::exists(env.data.join("library")).unwrap());
+}
+
+#[tokio::test]
+async fn catalog_lists_stable_game_and_preset_ids_without_probing_paths() {
+    let env = Fixture::new();
+    let core = env.core().await;
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    // Only generated database records. The configured path need not exist,
+    // and no deployed Mod or game directory is created.
+    sqlx::query("UPDATE games SET install_path = 'fixture-unavailable' WHERE code = 'gimi'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO mods (id, game_code, name, source, library_path, junction_dir_name, enabled, created_at)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAZ', 'gimi', 'Z', 'manual', 'fixture-z-path', 'Z', 1, '2026-01-01'),
+                ('01ARZ3NDEKTSV4RRFFQ69G5FAA', 'gimi', 'A', 'manual', 'fixture-a-path', 'A', 1, '2026-01-01'),
+                ('01ARZ3NDEKTSV4RRFFQ69G5FAD', 'gimi', 'Disabled', 'manual', 'fixture-disabled-path', 'Disabled', 0, '2026-01-01')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mod_variants (id, mod_id, name, subpath)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', '01ARZ3NDEKTSV4RRFFQ69G5FAA', 'Blue', 'Blue')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE mods SET active_variant_id = '01ARZ3NDEKTSV4RRFFQ69G5FAV' WHERE id = '01ARZ3NDEKTSV4RRFFQ69G5FAA'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let z = core.save_preset(GameCode::Gimi, "Zeta").await.unwrap();
+    let a = core.save_preset(GameCode::Gimi, "Alpha").await.unwrap();
+    let other = core.save_preset(GameCode::Srmi, "Other").await.unwrap();
+    pool.close().await;
+    core.close().await;
+    drop(lock);
+
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let all = result(env.invoke(&["catalog"]).await);
+    assert_eq!(all, result(env.invoke(&["catalog"]).await));
+    assert_eq!(all["activePresetTracked"], false);
+    let games = all["games"].as_array().unwrap();
+    let codes: Vec<_> = games
+        .iter()
+        .map(|game| game["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["gimi", "srmi", "zzmi", "wwmi", "himi", "efmi"]);
+    assert_eq!(games[0]["installPathConfigured"], true);
+    assert_eq!(games[1]["installPathConfigured"], false);
+    assert_eq!(games[0]["presets"], serde_json::json!([a, z]));
+    assert_eq!(games[1]["presets"], serde_json::json!([other]));
+    assert_eq!(
+        games[0]["recordedEnabledMods"],
+        serde_json::json!([
+            {"modId": "01ARZ3NDEKTSV4RRFFQ69G5FAA", "activeVariantId": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+            {"modId": "01ARZ3NDEKTSV4RRFFQ69G5FAZ", "activeVariantId": null}
+        ])
+    );
+    assert_eq!(games[2]["presets"], serde_json::json!([]));
+    assert_eq!(games[2]["recordedEnabledMods"], serde_json::json!([]));
+    let one = result(env.invoke(&["catalog", "--game", "gimi"]).await);
+    assert_eq!(one["games"], serde_json::json!([games[0]]));
+    let encoded = all.to_string();
+    assert!(!encoded.contains("fixture-unavailable"));
+    assert!(!encoded.contains("fixture-a-path"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn catalog_requires_existing_profile_and_does_not_create_lock_or_database() {
+    let env = Fixture::new();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let invalid = env.invoke(&["catalog", "--game", "unknown"]).await;
+    assert_eq!(invalid.exit_code, 1);
+    let missing = env.invoke(&["catalog"]).await;
+    assert_eq!(missing.exit_code, 2);
+    assert!(missing
+        .error
+        .unwrap()
+        .message
+        .contains("initialized GMM profile"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    drop(lock);
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let missing_database = env.invoke(&["catalog"]).await;
+    assert_eq!(missing_database.exit_code, 2);
+    assert!(missing_database
+        .error
+        .unwrap()
+        .message
+        .contains("existing GMM database"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    std::fs::remove_file(env.data.join("instance.lock")).unwrap();
+
+    let core = env.core().await;
+    core.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let missing_lock = env.invoke(&["catalog"]).await;
+    assert_eq!(missing_lock.exit_code, 2);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    drop(lock);
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let empty = result(env.invoke(&["catalog", "--game", "efmi"]).await);
+    assert_eq!(empty["games"][0]["code"], "efmi");
+    assert_eq!(empty["games"][0]["presets"], serde_json::json!([]));
+    assert_eq!(
+        empty["games"][0]["recordedEnabledMods"],
+        serde_json::json!([])
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    let busy = env.invoke(&["catalog"]).await;
+    assert_eq!(busy.exit_code, 2);
+    drop(lock);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn catalog_existing_store_is_read_only_and_refuses_stale_schema_and_wal() {
+    let env = Fixture::new();
+    let core = env.core().await;
+    core.close().await;
+    let lock = gmm_lib::core::instance_lock::acquire(&env.data).unwrap();
+    drop(lock);
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let lock = gmm_lib::core::instance_lock::acquire_existing(&env.data).unwrap();
+    let inspected =
+        Core::for_existing_inspection(env.data.join("library"), &env.data.join("gmm.db"))
+            .await
+            .unwrap();
+    assert!(inspected
+        .save_preset(GameCode::Gimi, "Forbidden")
+        .await
+        .is_err());
+    inspected.close().await;
+    drop(lock);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let empty = result(env.invoke(&["catalog"]).await);
+    assert_eq!(empty["games"][0]["presets"], serde_json::json!([]));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let stale = env.invoke(&["catalog"]).await;
+    assert_eq!(stale.exit_code, 2);
+    assert!(stale.error.unwrap().message.contains("schema"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let mut connection = sqlx::SqliteConnection::connect(&env.url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    connection.close().await.unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let wal = env.invoke(&["catalog"]).await;
+    assert_eq!(wal.exit_code, 2);
+    assert!(wal.error.unwrap().message.contains("rollback-journal"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
 }
 
 #[tokio::test]
