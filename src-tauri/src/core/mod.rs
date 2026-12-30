@@ -295,7 +295,13 @@ impl Core {
     /// represented by a migrated in-memory database, including for fresh dry runs.
     pub async fn for_inspection(default_library_root: PathBuf, db_url: &str) -> Result<Self> {
         let opts: SqliteConnectOptions = db_url.parse()?;
-        Self::inspection_with_options(default_library_root, opts, true).await
+        let pool = Self::inspection_pool(opts, true).await?;
+        Ok(Self {
+            pool,
+            default_library_root,
+            crash_hook: None,
+            screenshots: Default::default(),
+        })
     }
 
     /// Inspect an initialized profile without even a temporary migration.
@@ -333,14 +339,19 @@ impl Core {
             .filename(db_path)
             .pragma("temp_store", "MEMORY")
             .pragma("query_only", "ON");
-        Self::inspection_with_options(default_library_root, opts, false).await
+        let pool = Self::inspection_pool(opts, false).await?;
+        Ok(Self {
+            pool,
+            default_library_root,
+            crash_hook: None,
+            screenshots: Default::default(),
+        })
     }
 
-    async fn inspection_with_options(
-        default_library_root: PathBuf,
+    async fn inspection_pool(
         opts: SqliteConnectOptions,
         allow_missing: bool,
-    ) -> Result<Self> {
+    ) -> Result<SqlitePool> {
         let pool = match std::fs::metadata(opts.get_filename()) {
             Ok(_) => {
                 let pool =
@@ -380,12 +391,7 @@ impl Core {
                 })
             }
         };
-        Ok(Self {
-            pool,
-            default_library_root,
-            crash_hook: None,
-            screenshots: Default::default(),
-        })
+        Ok(pool)
     }
 
     /// Close the pool before releasing the CLI's instance lock.
