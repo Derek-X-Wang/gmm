@@ -276,7 +276,7 @@ fn prepare_reinstall(
             }
             let digest = sha256_hex(&game.bytes);
             check_digest(expected_original, &digest)?;
-            let payload = game_payload(&game.bytes).map_err(|_| {
+            let payload = game_payload(&game).map_err(|_| {
                 rejected("The original game ZIP lacks a supported, unambiguous literal payload.")
             })?;
             let selected = match choice {

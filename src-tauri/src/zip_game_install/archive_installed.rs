@@ -14,7 +14,7 @@ use super::receipt::{
     ArchiveSave, Candidate, Installed, SaveImport, SAVE_ARCHIVE,
 };
 use super::reinstall_archive::{self, ExternalDestination, Mode, Payload};
-use super::reinstall_layout::{combined_payload, game_payload};
+use super::reinstall_layout::{combined_payload, game_payload_bytes};
 use super::reinstall_preview::{
     full_reinstall_confirmation, paired_reinstall_confirmation, reinstall_names,
     FULL_REINSTALL_SCOPE, PAIRED_REINSTALL_SCOPE,
@@ -490,7 +490,7 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
         ));
     }
     let game_entries =
-        game_payload(&game_bytes).map_err(|error| receipt_failure(ZipReceiptStale, error))?;
+        game_payload_bytes(&game_bytes).map_err(|error| receipt_failure(ZipReceiptStale, error))?;
     let verified = reinstall_archive::read(&save_bytes)
         .map_err(|error| receipt_failure(ZipReceiptStale, error))?;
     if verified.manifest.mode != Mode::SaveOnly || verified.digest != save.sha256 {
