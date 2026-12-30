@@ -123,6 +123,8 @@ impl Args {
                 && !required.contains(&key.as_str())
                 && !(command == "mods" && key == "--game")
                 && !(command == "zip-install-plan" && key == "--expected-sha256")
+                && !(command == "zip-reinstall"
+                    && matches!(key.as_str(), "--game-archive" | "--save-destination"))
                 && !(command == "zip-reinstall-plan"
                     && matches!(
                         key.as_str(),
@@ -171,6 +173,20 @@ impl Args {
             && values.contains_key("--data-dir")
         {
             return Err(format!("{command} does not accept --data-dir"));
+        }
+        if command == "zip-reinstall" {
+            let original = values.get("--game-archive");
+            let relative = values.get("--save-destination");
+            if original.is_some() != relative.is_some()
+                || [original, relative]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.trim().is_empty())
+            {
+                return Err(
+                    "paired reinstall requires both --game-archive and --save-destination".into(),
+                );
+            }
         }
         if command == "zip-reinstall-plan" {
             for key in ["--game-archive", "--save-destination"] {

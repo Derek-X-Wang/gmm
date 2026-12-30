@@ -1,5 +1,6 @@
-//! Review an explicit reinstall route and confirm only supported full backups.
+//! Review and confirm explicitly selected supported full and paired restores.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -7,12 +8,12 @@ use serde::Serialize;
 use super::archive_inspection::{inspect_archive_held, ArchiveInspection};
 use super::common::{refuse_nested, split, Held, ReadLimitExceeded, Source, INSTALL_RECEIPT};
 use super::receipt::{
-    full_archive_save, installation_name, publish, stage_full_archive, write_archive_file,
-    ArchiveSave, PublishPhase,
+    full_archive_save, installation_name, publish, stage_full_archive, stage_original_and_save,
+    write_archive_file, ArchiveSave, PublishPhase, SAVE_ARCHIVE,
 };
 use super::reinstall_archive::{ExternalDestination, Mode, Payload, VerifiedArchive};
 use super::reinstall_layout::{combined_payload, game_payload};
-use super::{archive, open_parent, sha256_hex, Result};
+use super::{archive, open_parent, sha256_hex, Result, ARCHIVE};
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind::*;
 
@@ -41,16 +42,17 @@ pub struct ReinstallPreview {
     save_destination_relative: Option<String>,
     requirements: &'static str,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    confirmation: Option<FullReinstallReview>,
+    confirmation: Option<ReinstallReview>,
 }
 
 pub(super) const FULL_REINSTALL_SCOPE: &str = "fullGmmArchiveReinstallV1";
 
-/// Only a supported full backup can supply this create-only review. The
-/// receipt, native identities and layout are rebuilt at confirmation time.
+const PAIRED_REINSTALL_SCOPE: &str = "pairedGmmSaveOnlyReinstallV1";
+
+/// The native identities, route and literal layout are rebuilt at confirmation time.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FullReinstallReview {
+struct ReinstallReview {
     scope: &'static str,
     requires_confirmation: bool,
     confirmation_sha256: String,
@@ -66,7 +68,18 @@ struct PreparedReinstall {
     final_name: String,
     stage_name: String,
     attempt_name: String,
-    full_save: Option<ArchiveSave>,
+    route: Option<ReinstallRoute>,
+}
+
+enum ReinstallRoute {
+    Full(ArchiveSave),
+    Paired(Box<PairedReinstall>),
+}
+
+struct PairedReinstall {
+    game: Source,
+    payload: BTreeMap<String, Payload>,
+    relative: String,
 }
 
 /// Result only after publication and full receipt, archive and tree readback.
@@ -82,6 +95,14 @@ pub struct ReinstalledArchive {
     save_assessment: &'static str,
     save_destination_relative: Option<String>,
     attempt_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_game_source: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_game_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_game_archive_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_save_archive_path: Option<PathBuf>,
 }
 
 fn rejected(message: &str) -> CommandError {
@@ -248,6 +269,11 @@ fn prepare_reinstall(
                 )
             })?;
             let game = open_original(original)?;
+            if game.identity == backup_source.identity {
+                return Err(rejected(
+                    "Choose two separate original game and save-only ZIP files.",
+                ));
+            }
             let digest = sha256_hex(&game.bytes);
             check_digest(expected_original, &digest)?;
             let payload = game_payload(&game).map_err(|_| {
@@ -290,18 +316,18 @@ fn prepare_reinstall(
                     preview.requirements = "Save origin is unknown. External save restoration is unsupported; preserve externally managed saves. An explicit skip is available.";
                 }
             }
-            Some(game)
+            Some((game, payload))
         }
     };
     if preview.content_files.is_empty() {
         return Err(rejected("The selected game layout contains no files."));
     }
     recheck(&mut backup_source)?;
-    if let Some(game) = &mut original_source {
+    if let Some((game, _)) = &mut original_source {
         recheck(game)?;
     }
     check_destination()?;
-    let full_save = if verified.manifest.mode == Mode::GameAndSave
+    let route = if verified.manifest.mode == Mode::GameAndSave
         && verified.manifest.save_root.as_deref() != Some("save")
     {
         let needs = verified
@@ -322,14 +348,39 @@ fn prepare_reinstall(
             &preview.content_files,
         )
         .map_err(|error| CommandError::other(error.to_string()))?;
-        preview.confirmation = Some(FullReinstallReview {
+        preview.confirmation = Some(ReinstallReview {
             scope: FULL_REINSTALL_SCOPE,
             requires_confirmation: true,
             confirmation_sha256: confirmation,
             stage_path: parent_path.join(&stage),
             attempt_path: parent_path.join(&attempt),
         });
-        Some(save)
+        Some(ReinstallRoute::Full(save))
+    } else if let (Some((game, payload)), SaveChoice::Relative(relative)) =
+        (original_source, choice)
+    {
+        let confirmation = paired_reinstall_confirmation(
+            &backup_source,
+            &game,
+            (parent_path, parent.dir.identity),
+            destination,
+            (&stage, &attempt),
+            relative,
+            (&preview.content_directories, &preview.content_files),
+        )
+        .map_err(|error| CommandError::other(error.to_string()))?;
+        preview.confirmation = Some(ReinstallReview {
+            scope: PAIRED_REINSTALL_SCOPE,
+            requires_confirmation: true,
+            confirmation_sha256: confirmation,
+            stage_path: parent_path.join(&stage),
+            attempt_path: parent_path.join(&attempt),
+        });
+        Some(ReinstallRoute::Paired(Box::new(PairedReinstall {
+            game,
+            payload,
+            relative: relative.to_owned(),
+        })))
     } else {
         None
     };
@@ -341,7 +392,7 @@ fn prepare_reinstall(
         final_name: name.to_owned(),
         stage_name: stage,
         attempt_name: attempt,
-        full_save,
+        route,
     })
 }
 
@@ -385,6 +436,28 @@ pub(super) fn full_reinstall_confirmation(
     Ok(sha256_hex(&bytes))
 }
 
+fn paired_reinstall_confirmation(
+    backup: &Source,
+    game: &Source,
+    parent: (&Path, super::FileIdentity),
+    destination: &Path,
+    names: (&str, &str),
+    relative: &str,
+    layout: (&[String], &[String]),
+) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        PAIRED_REINSTALL_SCOPE,
+        (&backup.path, backup.identity, sha256_hex(&backup.bytes)),
+        (&game.path, game.identity, sha256_hex(&game.bytes)),
+        parent,
+        destination,
+        names,
+        relative,
+        layout,
+    ))?;
+    Ok(sha256_hex(&bytes))
+}
+
 /// Rebuild the read-only preview for one exact full backup and new child.
 /// The explicit hash binds consent to held inputs but creates no authority
 /// over any existing installation, save or destination.
@@ -402,10 +475,47 @@ fn reinstall_confirmed_with_hook(
     confirmation: &str,
     checkpoint: impl FnMut(PublishPhase) -> Result<()>,
 ) -> CommandResult<ReinstalledArchive> {
+    confirm_reinstall(
+        backup,
+        None,
+        destination,
+        SaveChoice::Unchosen,
+        confirmation,
+        checkpoint,
+    )
+}
+
+/// Confirm an explicitly paired original game ZIP and save-only backup.
+/// The save is placed at the reviewed relative path in the new child only.
+pub fn reinstall_pair_confirmed(
+    backup: &Path,
+    original: &Path,
+    destination: &Path,
+    relative: &str,
+    confirmation: &str,
+) -> CommandResult<ReinstalledArchive> {
+    confirm_reinstall(
+        backup,
+        Some(original),
+        destination,
+        SaveChoice::Relative(relative),
+        confirmation,
+        |_| Ok(()),
+    )
+}
+
+fn confirm_reinstall(
+    backup: &Path,
+    original: Option<&Path>,
+    destination: &Path,
+    choice: SaveChoice<'_>,
+    confirmation: &str,
+    checkpoint: impl FnMut(PublishPhase) -> Result<()>,
+) -> CommandResult<ReinstalledArchive> {
     let changed = || {
         CommandError {
         kind: ZipPlanChanged,
-        message: "The full backup, destination or confirmation differs from the reviewed reinstall plan. Review the exact inputs again.".into(),
+        message: "The selected sources, relative placement, destination or confirmation differs from the reviewed reinstall plan. Review the exact inputs again.".into(),
     }
     };
     if confirmation.len() != 64 || !confirmation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -419,46 +529,67 @@ fn reinstall_confirmed_with_hook(
         final_name,
         stage_name,
         attempt_name,
-        full_save,
-    } = prepare_reinstall(backup, None, destination, SaveChoice::Unchosen, None, None)?;
-    let (Some(review), Some(save)) = (preview.confirmation, full_save) else {
-        return Err(rejected("Only a full GMM backup with an included in-game save or no declared save can be reinstalled. Preserve any separately archived external save."));
+        route,
+    } = prepare_reinstall(backup, original, destination, choice, None, None)?;
+    let (Some(review), Some(route)) = (preview.confirmation, route) else {
+        return Err(rejected("Choose a supported full backup or explicitly pair a save-only backup, original game ZIP and relative save placement. External saves remain untouched."));
     };
     if !confirmation.eq_ignore_ascii_case(&review.confirmation_sha256) {
         return Err(changed());
     }
-    // A claim is denial-only, just as for ordinary standalone ZIP install.
-    // Create exclusively, hold the exact record, and leave it even on partial
-    // failure so a replay cannot attempt a second publication.
+    let archive_digest = verified.digest.clone();
+    // A claim is denial-only. Create exclusively, hold the exact record and
+    // leave it even on partial failure so replay cannot publish again.
     let result = (|| -> Result<ReinstalledArchive> {
-        let claim = format!(
-            "{FULL_REINSTALL_SCOPE}\n{}\n",
-            confirmation.to_ascii_lowercase()
-        );
+        let claim = format!("{}\n{}\n", review.scope, confirmation.to_ascii_lowercase());
         let _attempt = write_archive_file(&parent.dir, &attempt_name, claim.as_bytes())?;
-        let staged = stage_full_archive(&source, &parent, &stage_name, &verified)?;
+        let (source, staged, full_save) = match route {
+            ReinstallRoute::Full(save) => {
+                let staged = stage_full_archive(&source, &parent, &stage_name, &verified)?;
+                (source, staged, Some(save))
+            }
+            ReinstallRoute::Paired(pair) => {
+                let PairedReinstall {
+                    game,
+                    payload,
+                    relative,
+                } = *pair;
+                let staged = stage_original_and_save(
+                    &game,
+                    &parent,
+                    &stage_name,
+                    &payload,
+                    Some((source, verified, relative)),
+                )?;
+                (game, staged, None)
+            }
+        };
         let _installed = publish(
             source,
             parent,
             &stage_name,
             &final_name,
             staged,
-            Some(save),
+            full_save,
             checkpoint,
         )?;
-        // publish independently verifies the exact new installation receipt,
-        // archive copy and complete literal content. The ordinary ZIP view
-        // remains unavailable for archive receipts; no selection is changed.
+        // Publish independently reopens the exact receipt, both retained
+        // archives for a pair, and the complete literal content tree.
+        let paired = review.scope == PAIRED_REINSTALL_SCOPE;
         Ok(ReinstalledArchive {
             installation: preview.destination,
             receipt_path: destination.join(INSTALL_RECEIPT),
-            archive_sha256: verified.digest,
-            scope: FULL_REINSTALL_SCOPE,
+            archive_sha256: archive_digest,
+            scope: review.scope,
             content_directories: preview.content_directories,
             content_files: preview.content_files,
             save_assessment: preview.save_assessment,
             save_destination_relative: preview.save_destination_relative,
             attempt_path: review.attempt_path,
+            original_game_source: preview.original_game_source,
+            original_game_sha256: preview.original_game_sha256,
+            retained_game_archive_path: paired.then(|| destination.join(ARCHIVE)),
+            retained_save_archive_path: paired.then(|| destination.join(SAVE_ARCHIVE)),
         })
     })();
     result.map_err(|error| CommandError {

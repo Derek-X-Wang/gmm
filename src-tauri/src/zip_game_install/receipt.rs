@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_R
 
 use super::common::*;
 use super::reinstall_archive::{
-    DestinationNeeds, ExternalDestination, Payload, SaveNeed, VerifiedArchive,
+    DestinationNeeds, ExternalDestination, Mode, Payload, SaveNeed, VerifiedArchive,
 };
 use super::{archive, private, windows_files, Result, ARCHIVE, CONTENT};
 use windows_files::{
@@ -304,6 +304,54 @@ pub(super) fn stage_payload(
     Ok(tree)
 }
 
+/// The shared original-game and optional save staging path. The literal
+/// combined inventory is checked before any new directory is created.
+pub(super) fn stage_original_and_save(
+    game: &Source,
+    parent: &Held,
+    stage_name: &str,
+    payload: &BTreeMap<String, Payload>,
+    save: Option<(Source, VerifiedArchive, String)>,
+) -> Result<StagedInstall> {
+    if let Some((source, verified, destination)) = &save {
+        if verified.manifest.mode != Mode::SaveOnly || verified.digest != sha256_hex(&source.bytes)
+        {
+            return Err("expected the exact held save-only archive".into());
+        }
+        archive::Budget::default().charge(destination)?;
+        destination
+            .split('/')
+            .try_for_each(archive::check_component)?;
+    }
+    let entries = super::reinstall_layout::combined_payload(
+        payload,
+        save.as_ref()
+            .map(|(_, verified, destination)| (destination.as_str(), verified)),
+    )?;
+    let stage = private::create(&parent.dir, stage_name)?;
+    let content = private::create(&stage, CONTENT)?;
+    let (pin, _) = write_archive_file(&stage, ARCHIVE, &game.bytes)?;
+    let tree = stage_payload(&content, entries)?;
+    let save = match save {
+        Some((source, _, destination)) => {
+            let (pin, _) = write_archive_file(&stage, SAVE_ARCHIVE, &source.bytes)?;
+            StagedSave::Imported {
+                source: Box::new(source),
+                pin,
+                destination,
+            }
+        }
+        None => StagedSave::Skipped,
+    };
+    Ok(StagedInstall {
+        stage,
+        content,
+        pin,
+        tree,
+        save: Some(save),
+    })
+}
+
 pub(super) struct StagedInstall {
     pub(super) stage: AnchoredDir,
     pub(super) content: AnchoredDir,
@@ -312,7 +360,6 @@ pub(super) struct StagedInstall {
     pub(super) save: Option<StagedSave>,
 }
 
-#[allow(dead_code)] // Only the separate archive experiments construct these routes.
 pub(super) enum StagedSave {
     Skipped,
     Imported {

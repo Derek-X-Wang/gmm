@@ -21,7 +21,8 @@ mod reinstall_archive;
 mod reinstall_layout;
 mod reinstall_preview;
 pub use reinstall_preview::{
-    preview_reinstall, reinstall_confirmed, ReinstallPreview, ReinstalledArchive, SaveChoice,
+    preview_reinstall, reinstall_confirmed, reinstall_pair_confirmed, ReinstallPreview,
+    ReinstalledArchive, SaveChoice,
 };
 mod session;
 pub(crate) use session::PlayAcknowledgement;
