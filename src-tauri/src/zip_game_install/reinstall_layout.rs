@@ -10,8 +10,13 @@ use super::{archive, check_plain_zip, Result, Source, READ_LIMIT};
 /// directory and normally filtered files. Every accepted file is read from
 /// the checked held ZIP, bounded and CRC-checked before any staging.
 pub(super) fn game_payload(source: &Source) -> Result<BTreeMap<String, Payload>> {
-    check_plain_zip(&source.bytes)?;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&source.bytes))?;
+    game_payload_bytes(&source.bytes)
+}
+
+/// Read the same literal layout from a held, verified retained archive copy.
+pub(super) fn game_payload_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Payload>> {
+    check_plain_zip(bytes)?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let mut entries = BTreeMap::new();
     let mut remaining = READ_LIMIT;
     for index in 0..zip.len() {
