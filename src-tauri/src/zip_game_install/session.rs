@@ -21,7 +21,9 @@ use super::windows_files::{read_open_regular, FileIdentity, Fingerprint};
 use super::{private, reopen_error, InstallationView, Result};
 
 const CLAIM: &str = "zip-play-pending-v1.json";
+mod acknowledgement;
 mod terminal;
+pub(crate) use acknowledgement::PlayAcknowledgement;
 type RootKey = (u32, u64);
 
 /// Opaque reference to an exact reservation, never a launch result.
@@ -122,6 +124,8 @@ impl HeldClaim {
         if !root.is_proven_absent(CLAIM)?
             || !root.is_proven_absent(terminal::STAGE)?
             || !root.is_proven_absent(terminal::RECORD)?
+            || !root.is_proven_absent(acknowledgement::STAGE)?
+            || !root.is_proven_absent(acknowledgement::RECORD)?
         {
             return Err("a ZIP Play reservation already exists; preserve its evidence".into());
         }
@@ -136,8 +140,12 @@ impl HeldClaim {
         if readback != bytes {
             return Err("Play reservation readback changed".into());
         }
-        if !root.is_proven_absent(terminal::STAGE)? || !root.is_proven_absent(terminal::RECORD)? {
-            return Err("Play terminal evidence appeared during reservation; preserve it".into());
+        if !root.is_proven_absent(terminal::STAGE)?
+            || !root.is_proven_absent(terminal::RECORD)?
+            || !root.is_proven_absent(acknowledgement::STAGE)?
+            || !root.is_proven_absent(acknowledgement::RECORD)?
+        {
+            return Err("Play historical evidence appeared during reservation; preserve it".into());
         }
         Ok(Self {
             file,
@@ -185,6 +193,12 @@ enum Drain {
 #[allow(dead_code)]
 trait OwnedDrain: Send {
     fn observe(&self) -> Result<Drain>;
+
+    // Active accounting, or an adapter returning success, cannot establish
+    // that the exact selected process actually started.
+    fn observed_start(&self) -> Result<acknowledgement::StartedProcess> {
+        Err("no positive selected process start evidence".into())
+    }
 }
 
 struct Owner {
@@ -194,6 +208,7 @@ struct Owner {
     play: HeldPlay,
     claim: HeldClaim,
     phase: Phase,
+    acknowledgement_attempted: bool,
 }
 
 // Internal transitions only. The registry holds its exclusive borrow through
@@ -297,6 +312,7 @@ impl PlaySessions {
             play,
             claim,
             phase: Phase::Reserved,
+            acknowledgement_attempted: false,
             session: None,
         });
         Ok(reservation)

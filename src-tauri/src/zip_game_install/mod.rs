@@ -20,6 +20,7 @@ mod reinstall_layout;
 mod reinstall_preview;
 pub use reinstall_preview::{preview_reinstall, ReinstallPreview, SaveChoice};
 mod session;
+pub(crate) use session::PlayAcknowledgement;
 pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]
 mod tests;

@@ -219,3 +219,170 @@ fn managed_play_pre_resume_custody_refuses_or_hands_off_exact_fixture() {
         prove_pre_resume(&image, case);
     }
 }
+
+// Exercise the acknowledgement boundary, not another owner-loss scenario.
+// Only the established fixed inert member can provide positive readiness.
+fn prove_acknowledgement(image: &[u8], partial: bool) {
+    let fixture = Fixture::new(&[(IMAGE, image), ("data.txt", b"generated")]);
+    let before = inventory(fixture.root());
+    let source = fs::read(&fixture.source).unwrap();
+    let sessions = PlaySessions::default();
+    let reservation = sessions.reserve_play(&fixture.view).unwrap();
+    let (controller, pid, created) = sessions
+        .with_owner(&reservation, |owner| {
+            owner.consume_unstarted().map_err(reopen_error)?;
+            let retained = retain_session(owner);
+            let mut native = retained.lock().unwrap();
+            let mut controller = native.prepare(&owner.play).map_err(reopen_error)?;
+            native
+                .verify_suspended_custody(&controller)
+                .map_err(reopen_error)?;
+            owner.recheck().map_err(reopen_error)?;
+            native
+                .job
+                .disarm_fixture_creation_cleanup()
+                .map_err(|error| reopen_error(error.into()))?;
+            resume_verified(owner, &mut native, &mut controller).map_err(reopen_error)?;
+            let member = native.process.as_ref().unwrap();
+            Ok((controller, member.pid, member.created.unwrap()))
+        })
+        .unwrap();
+    let stale = PlayReservation {
+        root: reservation.root,
+        token: Ulid::new().to_string(),
+    };
+    assert!(sessions
+        .with_owner(&stale, Owner::acknowledge_play)
+        .is_err());
+    assert!(PlaySessions::default()
+        .with_owner(&reservation, Owner::acknowledge_play)
+        .is_err());
+    let response = PlayAcknowledgement::from_result(if partial {
+        sessions.with_owner(&reservation, |owner| {
+            owner
+                .acknowledge_play_with(|file, bytes| {
+                    file.write_all(&bytes[..bytes.len() / 2])?;
+                    Err("generated acknowledgement write interrupted".into())
+                })
+                .map_err(reopen_error)
+        })
+    } else {
+        sessions.with_owner(&reservation, Owner::acknowledge_play)
+    });
+    if partial {
+        assert!(
+            matches!(response, PlayAcknowledgement::Ambiguous { reason } if reason.contains("generated acknowledgement write interrupted"))
+        );
+        assert_eq!(phase(&sessions, &reservation), Phase::Uncertain);
+        evidence("play-ack fixture selected start observed; interrupted durable acknowledgement is ambiguous");
+    } else {
+        assert_eq!(
+            response,
+            PlayAcknowledgement::Started {
+                selected: IMAGE.to_owned(),
+                pid,
+                created,
+            }
+        );
+        assert_eq!(phase(&sessions, &reservation), Phase::Owned);
+        evidence(&format!("play-ack fixture exact selected start acknowledged pid={pid} created={created} image_bytes={}; durable final readback, owner retained", image.len()));
+    }
+    // Model reply loss without dropping the owner or re-running the handoff.
+    assert!(matches!(
+        PlayAcknowledgement::lost_reply(),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert!(matches!(
+        sessions.request_play(&fixture.view),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert!(sessions
+        .with_owner(&reservation, Owner::acknowledge_play)
+        .is_err());
+    assert!(sessions
+        .with_owner(&reservation, Owner::publish_terminal)
+        .is_err());
+    assert!(sessions.retains(&reservation).unwrap());
+    evidence("play-ack lost reply modeled; exact owner retained and repeat refused");
+
+    // Only existing exact controlled fixture cleanup; no owner loss scenario.
+    assert_eq!(
+        controller.finish(Finish::ControllerCleanup).unwrap(),
+        CONTROLLER_CLEANUP
+    );
+    drop(sessions);
+    let pending = fs::read(fixture.claim()).unwrap();
+    let durable = fixture.root().join(if partial {
+        acknowledgement::STAGE
+    } else {
+        acknowledgement::RECORD
+    });
+    let durable_bytes = fs::read(&durable).unwrap();
+    if partial {
+        assert!(acknowledgement::reopen_started(&fixture.view).is_err());
+        assert!(!fixture
+            .root()
+            .join(acknowledgement::RECORD)
+            .try_exists()
+            .unwrap());
+    } else {
+        let history = acknowledgement::reopen_started(&fixture.view).unwrap();
+        assert_eq!(history.token, reservation.token);
+        assert_eq!(
+            (history.process.pid, history.process.created),
+            (pid, created)
+        );
+        evidence("play-ack independent historical start reopen; no reconstructed live owner or permission");
+    }
+    assert!(terminal::reopen_terminal(&fixture.view).is_err());
+    let independent = PlaySessions::default();
+    assert!(!independent.retains(&reservation).unwrap());
+    assert!(matches!(
+        independent.request_play(&fixture.view),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
+    assert_eq!(fs::read(&durable).unwrap(), durable_bytes);
+    let mut after = inventory(fixture.root());
+    assert!(after
+        .remove(Path::new(if partial {
+            acknowledgement::STAGE
+        } else {
+            acknowledgement::RECORD
+        }))
+        .is_some());
+    assert_eq!(after, before);
+    assert_eq!(fs::read(&fixture.source).unwrap(), source);
+    evidence("play-ack fixture cleanup exact exit 77; denial and payload retained");
+    if !partial {
+        // A different file containing the same historical bytes cannot
+        // replace the exact acknowledgement; keep both generated files.
+        let parked = fixture.root().join("parked-start-evidence.json");
+        fs::rename(&durable, &parked).unwrap();
+        let installed = Installed::open(fixture.root()).unwrap();
+        let mut replacement =
+            private::create_exclusive(&installed.root.dir, acknowledgement::RECORD).unwrap();
+        replacement.write_all(&durable_bytes).unwrap();
+        replacement.sync_all().unwrap();
+        drop((replacement, installed));
+        assert!(acknowledgement::reopen_started(&fixture.view).is_err());
+        assert!(matches!(
+            independent.request_play(&fixture.view),
+            PlayAcknowledgement::Ambiguous { .. }
+        ));
+        assert_eq!(fs::read(&durable).unwrap(), durable_bytes);
+        assert_eq!(fs::read(&parked).unwrap(), durable_bytes);
+        assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
+        evidence("play-ack same-byte replacement refused, both historical files and pending denial retained");
+    }
+}
+
+#[test]
+fn managed_play_acknowledgement_binds_positive_fixture_start_and_failed_publication() {
+    let _one = CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    prove_acknowledgement(&image, false);
+    prove_acknowledgement(&image, true);
+}

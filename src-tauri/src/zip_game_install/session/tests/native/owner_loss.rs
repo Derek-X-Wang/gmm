@@ -177,6 +177,7 @@ struct OwnerLoss {
     process: Option<Process>,
     thread: Option<OwnedHandle>,
     resume_gate_attempted: bool,
+    resumed_ready: bool,
     image: FileIdentity,
     job: Job,
 }
@@ -250,6 +251,7 @@ impl OwnerLoss {
         if receive(&controller.lines, "owner-loss-ready")? != "owner-loss-ready" {
             return Err("missing owner-loss fixture readiness".into());
         }
+        self.resumed_ready = true;
         Ok(())
     }
 
@@ -297,6 +299,22 @@ impl OwnedDrain for Arc<Mutex<OwnerLoss>> {
     fn observe(&self) -> Result<Drain> {
         self.lock().map_err(|_| "lost owner-loss session")?.active()
     }
+
+    fn observed_start(&self) -> Result<acknowledgement::StartedProcess> {
+        let native = self.lock().map_err(|_| "lost selected fixture owner")?;
+        if !native.resumed_ready || native.thread.is_some() {
+            return Err("selected fixture has no positive resume and readiness".into());
+        }
+        native.active()?;
+        let member = native.process.as_ref().ok_or("missing selected fixture")?;
+        Ok(acknowledgement::StartedProcess {
+            pid: member.pid,
+            created: member
+                .created
+                .ok_or("missing selected fixture creation identity")?,
+            image: native.image,
+        })
+    }
 }
 
 fn retain_session(owner: &mut Owner) -> Arc<Mutex<OwnerLoss>> {
@@ -304,6 +322,7 @@ fn retain_session(owner: &mut Owner) -> Arc<Mutex<OwnerLoss>> {
         process: None,
         thread: None,
         resume_gate_attempted: false,
+        resumed_ready: false,
         image: owner.play.pinned.candidate.file.identity,
         job: Job::create_owned(),
     }));

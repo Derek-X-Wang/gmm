@@ -9,7 +9,7 @@ use super::*;
 
 pub(super) const STAGE: &str = "zip-play-terminal-stage-v1.json";
 pub(super) const RECORD: &str = "zip-play-terminal-v1.json";
-const LIMIT: u64 = 64 * 1024;
+pub(super) const LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Outcome {
@@ -27,7 +27,11 @@ pub(super) struct TerminalEvidence {
     pub(super) outcome: Outcome,
 }
 
-fn read_exact(root: &AnchoredDir, name: &str, mut file: &File) -> Result<(Fingerprint, Vec<u8>)> {
+pub(super) fn read_exact(
+    root: &AnchoredDir,
+    name: &str,
+    mut file: &File,
+) -> Result<(Fingerprint, Vec<u8>)> {
     if Path::new(&normalized_handle_path(file)?) != root.path.join(name) {
         return Err("Play evidence spelling changed".into());
     }
@@ -132,15 +136,7 @@ impl Owner {
 pub(super) fn reopen_terminal(expected: &super::InstallationView) -> Result<TerminalEvidence> {
     let play = HeldPlay::open(expected)?;
     let root = &play.installed.root.dir;
-    let pending_file = private::open_file(root, CLAIM)?;
-    let (pending, pending_bytes) = read_exact(root, CLAIM, &pending_file)?;
-    let claim: ClaimEvidence = serde_json::from_slice(&pending_bytes)?;
-    if claim.token.parse::<Ulid>()?.to_string() != claim.token
-        || claim != ClaimEvidence::new(&play, &claim.token)
-        || serde_json::to_vec(&claim)? != pending_bytes
-    {
-        return Err("Play pending evidence changed".into());
-    }
+    let (_pending_file, pending, claim) = reopen_pending(&play)?;
     if !root.is_proven_absent(STAGE)? {
         return Err("Play terminal stage remains uncertain".into());
     }
@@ -160,4 +156,20 @@ pub(super) fn reopen_terminal(expected: &super::InstallationView) -> Result<Term
         return Err("Play terminal stage remains uncertain".into());
     }
     Ok(record)
+}
+
+// Historical readers share the exact pending verifier and retain the
+// independent read handle through the final evidence check.
+pub(super) fn reopen_pending(play: &HeldPlay) -> Result<(File, Fingerprint, ClaimEvidence)> {
+    let root = &play.installed.root.dir;
+    let file = private::open_file(root, CLAIM)?;
+    let (pending, bytes) = read_exact(root, CLAIM, &file)?;
+    let claim: ClaimEvidence = serde_json::from_slice(&bytes)?;
+    if claim.token.parse::<Ulid>()?.to_string() != claim.token
+        || claim != ClaimEvidence::new(play, &claim.token)
+        || serde_json::to_vec(&claim)? != bytes
+    {
+        return Err("Play pending evidence changed".into());
+    }
+    Ok((file, pending, claim))
 }
