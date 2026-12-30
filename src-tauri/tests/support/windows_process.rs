@@ -174,6 +174,21 @@ impl Job {
         Ok(limits)
     }
 
+    /// A temporary query-only duplicate from the independently launched
+    /// fixture owner. The observer must close it before the owner exits.
+    #[cfg(test)]
+    pub fn fixture_observation(handle: OwnedHandle) -> Self {
+        Self(handle)
+    }
+
+    #[cfg(test)]
+    pub fn verify_fixture_creation_cleanup(&self) -> io::Result<()> {
+        if self.fixture_limits()?.basic.limit_flags != KILL_ON_JOB_CLOSE {
+            return Err(io::Error::other("fixture creation cleanup is not armed"));
+        }
+        Ok(())
+    }
+
     /// The owner-loss fixtures use a separate Job. The creation safety net
     /// is disabled only after independent exact fixture cleanup is qualified.
     /// The caller must establish that boundary before changing the limits.
