@@ -15,6 +15,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "Ordinary ZIP installation requires Windows and local NTFS paths."
         } else if args.command == "zip-archive-show" {
             "GMM archive inspection requires Windows and local NTFS paths."
+        } else if args.command == "zip-paired-save-collisions" {
+            "GMM paired save collision inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall-plan" {
             "GMM reinstall preview requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall" {
@@ -42,6 +44,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
 
     if args.command == "zip-archive-show" {
         return archive_show(Path::new(args.value("--archive")));
+    }
+    if args.command == "zip-paired-save-collisions" {
+        return save_collisions(args);
     }
     if args.command == "zip-reinstall-plan" {
         return reinstall_preview(args);
@@ -134,6 +139,43 @@ fn archive_show(path: &std::path::Path) -> CommandResult<Value> {
     result["sessionState"] = json!("notAssessed");
     result["removalAuthority"] = json!(false);
     result["destinationAssessment"] = json!("notChecked");
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn save_collisions(args: &Args) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::preview_save_collisions;
+    use serde_json::json;
+    use std::path::Path;
+    let backup = Path::new(args.value("--archive"));
+    let installation = Path::new(args.value("--installation"));
+    if !full_dos_path(backup) {
+        return Err(source_unavailable());
+    }
+    if !full_dos_path(installation) {
+        return Err(CommandError {
+            kind: SurfaceFailureKind::ZipInstallationPathRejected,
+            message: "Supply the exact full local NTFS path of a paired reinstall.".into(),
+        });
+    }
+    let preview = preview_save_collisions(
+        backup,
+        args.value("--expected-sha256"),
+        installation,
+        args.value("--save-destination"),
+    )?;
+    let mut result = serde_json::to_value(preview)
+        .map_err(|_| CommandError::other("could not describe save collision evidence"))?;
+    result["scope"] = json!("pairedGmmSaveCollisionObservationV1");
+    result["assessment"] = json!("existingPathsObserved");
+    result["readOnly"] = json!(true);
+    result["incomingPayloadVerified"] = json!(true);
+    result["targetConsistency"] = json!("exactPairedReceiptAndHeldPayload");
+    result["restoreAuthority"] = json!(false);
+    result["overwriteSupported"] = json!(false);
+    result["externalSaveAccess"] = json!("notAccessed");
+    result["unobservedPaths"] = json!("notAssessedForFutureWrites");
+    result["choices"] = json!(["keepExistingAndSkip", "chooseAnotherSupportedDestination"]);
     Ok(result)
 }
 
