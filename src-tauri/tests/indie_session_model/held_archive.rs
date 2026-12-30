@@ -20,6 +20,9 @@ const CHOICE: &[&str] = &["--save", "content/saves"];
 #[path = "cross_process.rs"]
 mod cross_process;
 
+#[path = "writer_fence.rs"]
+mod writer_fence;
+
 #[path = "next_step.rs"]
 mod next_step;
 use next_step::Case;
@@ -97,7 +100,7 @@ fn held_case(mode: &str, lose_before_commit: bool, next: Option<Case>) {
     // Both the root and descendant enter the already-proven exact libtest
     // entry, never any program supplied by an archive or outside this test.
     let image = fs::read(std::env::current_exe().unwrap()).unwrap();
-    let inside_save = !matches!(next, Some(Case::External | Case::None));
+    let inside_save = !matches!(next, Some(Case::External | Case::WriterFence | Case::None));
     let original = generated_zip(&image, inside_save);
     fs::write(&source, &original).unwrap();
     let hash = crate::windows_files::sha256_hex(&original);
@@ -108,7 +111,7 @@ fn held_case(mode: &str, lose_before_commit: bool, next: Option<Case>) {
         private::create(&parent, "chosen-backups").unwrap();
         root.join("chosen-backups")
     });
-    let save_path = if matches!(next, Some(Case::External)) {
+    let save_path = if matches!(next, Some(Case::External | Case::WriterFence)) {
         let owned = AnchoredDir::open(&child).unwrap();
         let external = private::create(&owned, "external").unwrap();
         private::write_file(&external, "slot.dat", SAVE).unwrap();
@@ -142,6 +145,18 @@ fn held_case(mode: &str, lose_before_commit: bool, next: Option<Case>) {
         paths.push(path.join("slot.dat"));
     }
     let pristine: Vec<_> = paths.iter().map(|path| read_file(path)).collect();
+    // This generated source ZIP is outside the installed payload. The new
+    // writer case also retains its ordinary read-only pin through the sink.
+    let _source_pin = (next == Some(Case::WriterFence)).then(|| {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&paths[0])
+            .unwrap();
+        assert_eq!(read_open_regular(&file).unwrap(), pristine[0]);
+        file
+    });
     let content_names = names(&child.join("content"));
     let save_names = save_path.as_deref().map(names);
     let anchored = AnchoredDir::open(&child).unwrap();
@@ -279,7 +294,7 @@ fn held_case(mode: &str, lose_before_commit: bool, next: Option<Case>) {
             );
             assert!(names(&path.join("empty")).is_empty());
             let mut expected = save_names.unwrap();
-            if case == Case::Refusals {
+            if matches!(case, Case::Refusals | Case::WriterFence) {
                 expected.push("late.dat".into());
                 expected.sort();
             }

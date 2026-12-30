@@ -487,24 +487,27 @@ impl<'a> Operation<'a> {
     #[cfg(test)]
     #[allow(dead_code)] // The sealed generated composition consumes this.
     pub(crate) fn recheck(&self, current: Current) -> Result<()> {
+        self.checked_live(current).map(drop)
+    }
+
+    #[cfg(test)]
+    fn checked_live(&self, current: Current) -> Result<Live> {
         if current != self.current {
             return Err("current authority changed".into());
         }
-        self.compare_live(&live(
-            self.root,
-            self.layout,
-            &current,
-            self.selected_output,
-        )?)
+        let live = live(self.root, self.layout, &current, self.selected_output)?;
+        self.compare_live(&live)?;
+        Ok(live)
     }
 
     #[cfg(test)]
     #[allow(dead_code)] // The sealed generated composition consumes this.
-    pub(crate) fn recheck_completed(
+    pub(crate) fn with_completed_live(
         &self,
         current: Current,
         fingerprint: &Fingerprint,
         bytes: &[u8],
+        finish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let stage = self
             .stage
@@ -514,7 +517,14 @@ impl<'a> Operation<'a> {
             return Err("completed archive differs from captured stage".into());
         }
         self.verify_archive(bytes)?;
-        self.recheck(current)
+        // The exact original ZIP and every listed source file are opened
+        // read-share-only. Retain the handles from the successful comparison
+        // itself through the continuation, including the synthetic sink.
+        // Directory handles do not exclude creation of new children.
+        let live = self.checked_live(current)?;
+        let result = finish();
+        drop(live);
+        result
     }
 
     /// Reopen the final name under the captured output directory. Keep it and

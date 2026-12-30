@@ -17,6 +17,7 @@ pub(super) enum Case {
     LossAfterCompletion,
     LossBeforeNotice,
     CrossProcess,
+    WriterFence,
 }
 
 impl Case {
@@ -28,7 +29,7 @@ impl Case {
         };
         let save = match self {
             Self::None => SaveKnowledge::ConfirmedNone,
-            Self::External => SaveKnowledge::Selected("external"),
+            Self::External | Self::WriterFence => SaveKnowledge::Selected("external"),
             _ => SaveKnowledge::Selected("content/saves"),
         };
         Request {
@@ -71,6 +72,8 @@ pub(super) fn after_drain(
     let existing = read_file(&output.join("existing.zip"));
     if case == Case::CrossProcess {
         super::cross_process::after_drain(child, output, image, observe, lock);
+    } else if case == Case::WriterFence {
+        super::writer_fence::after_drain(child, output, image, observe, lock);
     } else if case == Case::Refusals {
         refusals(child, output, observe);
     } else if matches!(
