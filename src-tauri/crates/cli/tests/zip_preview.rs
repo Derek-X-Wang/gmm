@@ -3391,8 +3391,12 @@ fn archive_choice_cli_records_only_explicit_eligible_choice_and_preserves_restor
         assert_eq!(result["actionable"], false);
         assert_preserved(&before, &fixture.root);
         assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
-        assert!(child.join("zip-archive-selection-v1.json").is_file());
-        assert!(!child.join("zip-selection-v1.json").exists());
+        assert!(child
+            .join("zip-archive-selection-v1.json")
+            .metadata()
+            .unwrap()
+            .is_file());
+        assert!(!child.join("zip-selection-v1.json").try_exists().unwrap());
         let observed = fixture.unchanged(&archive_installed_args(&child), false, 0);
         assert_eq!(observed["selected"], candidate);
         assert_eq!(observed["readOnly"], true);
