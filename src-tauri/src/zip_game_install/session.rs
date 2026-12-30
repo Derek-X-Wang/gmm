@@ -6,10 +6,10 @@
 //! can preserve historical evidence; every existing claim still denies another
 //! reservation, including after owner loss. No native product adapter exists.
 
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek as _, Write as _};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -23,7 +23,7 @@ use super::{private, reopen_error, InstallationView, Result};
 const CLAIM: &str = "zip-play-pending-v1.json";
 mod acknowledgement;
 mod terminal;
-pub(crate) use acknowledgement::PlayAcknowledgement;
+pub(crate) use acknowledgement::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};
 type RootKey = (u32, u64);
 
 /// Opaque reference to an exact reservation, never a launch result.
@@ -119,7 +119,7 @@ struct HeldClaim {
 }
 
 impl HeldClaim {
-    fn create(play: &HeldPlay, reservation: &PlayReservation) -> Result<Self> {
+    fn prove_absent(play: &HeldPlay) -> Result<()> {
         let root = &play.installed.root.dir;
         if !root.is_proven_absent(CLAIM)?
             || !root.is_proven_absent(terminal::STAGE)?
@@ -129,6 +129,12 @@ impl HeldClaim {
         {
             return Err("a ZIP Play reservation already exists; preserve its evidence".into());
         }
+        Ok(())
+    }
+
+    fn create(play: &HeldPlay, reservation: &PlayReservation) -> Result<Self> {
+        Self::prove_absent(play)?;
+        let root = &play.installed.root.dir;
         let bytes = serde_json::to_vec(&ClaimEvidence::new(play, &reservation.token))?;
         // FILE_CREATE is the cross-process arbitration. No retry, truncate,
         // deletion or reopen-to-own after a collision or partial write.
@@ -272,50 +278,35 @@ impl PlaySessions {
     /// stops before execution. The returned reference cannot end or take over
     /// a session, and does not carry a path or a launch callback.
     pub fn reserve_play(&self, expected: &InstallationView) -> CommandResult<PlayReservation> {
-        let play = HeldPlay::open(expected).map_err(reopen_error)?;
+        self.prepare_reservation(expected)
+            .and_then(PreparedReservation::commit)
+            .map_err(PlayPreflightFailure::into_error)
+    }
+
+    // Read-only preflight. Retain the exact selection and registry guard
+    // through the decision to create a new claim; never adopt old evidence.
+    fn prepare_reservation(
+        &self,
+        expected: &InstallationView,
+    ) -> std::result::Result<PreparedReservation<'_>, PlayPreflightFailure> {
+        let play = HeldPlay::open(expected)
+            .map_err(|error| PlayPreflightFailure::NotAttempted(reopen_error(error)))?;
         let identity = play.installed.root.dir.identity;
         let root = (identity.volume_serial, identity.file_index);
-        let mut owners = self
-            .owners
-            .try_lock()
-            .map_err(|_| CommandError::other("ZIP Play ownership is busy or uncertain"))?;
-        let entry = match owners.entry(root) {
-            Entry::Occupied(_) => {
-                return Err(CommandError::other(
-                    "this installation already has a Play owner",
-                ));
+        let owners = self.owners.try_lock().map_err(|error| {
+            let reason = CommandError::other("ZIP Play ownership is busy or uncertain");
+            match error {
+                TryLockError::WouldBlock => PlayPreflightFailure::NotAttempted(reason),
+                TryLockError::Poisoned(_) => PlayPreflightFailure::Ambiguous(reason),
             }
-            Entry::Vacant(entry) => entry,
-        };
-        play.recheck().map_err(reopen_error)?;
-        let reservation = PlayReservation {
-            root,
-            token: Ulid::new().to_string(),
-        };
-        let claim = HeldClaim::create(&play, &reservation).map_err(|error| {
-            CommandError::other(format!(
-                "ZIP Play reservation refused or uncertain; preserve any evidence: {error}"
-            ))
         })?;
-        // A later failure preserves the denial witness. No native handoff
-        // may be attempted without the exact held evidence.
-        claim
-            .recheck()
-            .and_then(|()| play.recheck())
-            .map_err(|error| {
-                CommandError::other(format!(
-                    "ZIP Play reservation uncertain; preserve its evidence: {error}"
-                ))
-            })?;
-        entry.insert(Owner {
-            reservation: reservation.clone(),
-            play,
-            claim,
-            phase: Phase::Reserved,
-            acknowledgement_attempted: false,
-            session: None,
-        });
-        Ok(reservation)
+        if owners.contains_key(&root) {
+            return Err(PlayPreflightFailure::Ambiguous(CommandError::other(
+                "this installation already has a Play owner",
+            )));
+        }
+        HeldClaim::prove_absent(&play).map_err(reservation_uncertain)?;
+        Ok(PreparedReservation { play, owners, root })
     }
 
     /// Check reference identity against this live host only. This says
@@ -328,6 +319,59 @@ impl PlaySessions {
         Ok(owners
             .get(&reservation.root)
             .is_some_and(|owner| owner.reservation == *reservation))
+    }
+}
+
+struct PreparedReservation<'a> {
+    play: HeldPlay,
+    owners: MutexGuard<'a, BTreeMap<RootKey, Owner>>,
+    root: RootKey,
+}
+
+fn reservation_uncertain(error: Box<dyn std::error::Error>) -> PlayPreflightFailure {
+    PlayPreflightFailure::Ambiguous(CommandError::other(format!(
+        "ZIP Play reservation refused or uncertain; preserve any evidence: {error}"
+    )))
+}
+
+impl PreparedReservation<'_> {
+    fn commit(self) -> std::result::Result<PlayReservation, PlayPreflightFailure> {
+        let Self {
+            play,
+            mut owners,
+            root,
+        } = self;
+        play.recheck()
+            .map_err(|error| PlayPreflightFailure::NotAttempted(reopen_error(error)))?;
+        let reservation = PlayReservation {
+            root,
+            token: Ulid::new().to_string(),
+        };
+        // From this call onward even a returned error may leave a persistent
+        // claim. Never turn it into a definite pre-reservation refusal.
+        let claim = HeldClaim::create(&play, &reservation).map_err(reservation_uncertain)?;
+        // A later failure preserves the denial witness. No native handoff
+        // may be attempted without the exact held evidence.
+        claim
+            .recheck()
+            .and_then(|()| play.recheck())
+            .map_err(|error| {
+                PlayPreflightFailure::Ambiguous(CommandError::other(format!(
+                    "ZIP Play reservation uncertain; preserve its evidence: {error}"
+                )))
+            })?;
+        owners.insert(
+            root,
+            Owner {
+                reservation: reservation.clone(),
+                play,
+                claim,
+                phase: Phase::Reserved,
+                acknowledgement_attempted: false,
+                session: None,
+            },
+        );
+        Ok(reservation)
     }
 }
 

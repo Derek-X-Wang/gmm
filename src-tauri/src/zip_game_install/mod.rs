@@ -22,7 +22,7 @@ pub use reinstall_preview::{
     preview_reinstall, reinstall_confirmed, ReinstallPreview, ReinstalledArchive, SaveChoice,
 };
 mod session;
-pub(crate) use session::PlayAcknowledgement;
+pub(crate) use session::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};
 pub use session::{PlayReservation, PlaySessions};
 #[cfg(test)]
 mod tests;

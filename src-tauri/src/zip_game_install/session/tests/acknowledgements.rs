@@ -5,7 +5,11 @@ fn managed_play_request_without_execution_persists_refusal_and_denies_replay() {
     let fixture = Fixture::sole();
     let before = inventory(fixture.root());
     let sessions = PlaySessions::default();
-    let answer = sessions.request_play(&fixture.view);
+    let answer = sessions.request_play(
+        &fixture.view,
+        Some(QualifiedPlayAdapter::NoExecutionFixture),
+        || Ok(()),
+    );
     assert_eq!(
         answer,
         PlayAcknowledgement::NoExecutionRequested {
@@ -20,7 +24,7 @@ fn managed_play_request_without_execution_persists_refusal_and_denies_replay() {
         PlayAcknowledgement::Ambiguous { .. }
     ));
     assert!(matches!(
-        sessions.request_play(&fixture.view),
+        sessions.request_play(&fixture.view, None, || Ok(())),
         PlayAcknowledgement::Ambiguous { .. }
     ));
     drop(sessions);
@@ -30,7 +34,7 @@ fn managed_play_request_without_execution_persists_refusal_and_denies_replay() {
     let pending = fs::read(fixture.claim()).unwrap();
     let independent = PlaySessions::default();
     assert!(matches!(
-        independent.request_play(&fixture.view),
+        independent.request_play(&fixture.view, None, || Ok(())),
         PlayAcknowledgement::Ambiguous { .. }
     ));
     assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
@@ -81,7 +85,7 @@ fn managed_play_acknowledgement_never_infers_start_from_active_or_lost_handoff()
             .with_owner(&reservation, Owner::acknowledge_play)
             .is_err());
         assert!(matches!(
-            sessions.request_play(&fixture.view),
+            sessions.request_play(&fixture.view, None, || Ok(())),
             PlayAcknowledgement::Ambiguous { .. }
         ));
         drop(sessions);
@@ -113,11 +117,158 @@ fn managed_play_orphan_start_evidence_refuses_even_a_fresh_reservation() {
         drop((file, installed));
         let before = inventory(fixture.root());
         assert!(matches!(
-            PlaySessions::default().request_play(&fixture.view),
+            PlaySessions::default().request_play(&fixture.view, None, || Ok(())),
             PlayAcknowledgement::Ambiguous { .. }
         ));
         fixture.assert_no_claim();
         assert!(acknowledgement::reopen_started(&fixture.view).is_err());
         assert_eq!(inventory(fixture.root()), before);
     }
+}
+
+#[test]
+fn managed_play_preflight_refusals_preserve_selection_and_allow_later_explicit_attempt() {
+    let fixture = Fixture::multiple();
+    let sessions = PlaySessions::default();
+    let adapter = || Some(QualifiedPlayAdapter::NoExecutionFixture);
+    let assert_refused = |answer, reason: &str| {
+        assert!(
+            matches!(answer, PlayAcknowledgement::NotAttempted { reason: actual } if actual.contains(reason))
+        );
+        fixture.assert_no_claim();
+    };
+    let before = inventory(fixture.root());
+    assert_refused(
+        sessions.request_play(&fixture.view, adapter(), || Ok(())),
+        "select an exact EXE",
+    );
+    assert_eq!(inventory(fixture.root()), before);
+
+    let old = select(&fixture.view, "bin/chosen.exe").unwrap();
+    // A freshly reopened view can inspect the same bytes at a different
+    // identity, but an already displayed choice must refuse the replacement.
+    let name = super::super::receipt::SELECTION;
+    let path = fixture.root().join(name);
+    let bytes = fs::read(&path).unwrap();
+    fs::rename(&path, fixture.root().join("old-selection.json")).unwrap();
+    let installed = Installed::open(fixture.root()).unwrap();
+    private::write_file(&installed.root.dir, name, &bytes).unwrap();
+    drop(installed);
+    let selected = reopen(fixture.root()).unwrap();
+    assert_ne!(selected.selection, old.selection);
+    let before = inventory(fixture.root());
+    assert_refused(
+        sessions.request_play(&old, adapter(), || Ok(())),
+        "selection changed",
+    );
+    assert_eq!(inventory(fixture.root()), before);
+    assert_refused(
+        sessions.request_play(&selected, None, || panic!("adapter unavailable")),
+        "no qualified execution adapter",
+    );
+    assert_eq!(inventory(fixture.root()), before);
+    let busy = sessions.owners.lock().unwrap();
+    assert_refused(
+        sessions.request_play(&selected, adapter(), || panic!("owner busy")),
+        "ownership is busy",
+    );
+    drop(busy);
+    assert_eq!(inventory(fixture.root()), before);
+    assert_refused(
+        sessions.request_play(&selected, adapter(), || {
+            Err(CommandError::other("generated interaction closed"))
+        }),
+        "interaction closed",
+    );
+    assert_eq!(inventory(fixture.root()), before);
+    windows_process::evidence("play-preflight missing/stale choice, unavailable adapter, busy owner and closed interaction refused before claim; folder unchanged");
+
+    // A separately deliberate test request, with a test-local qualified
+    // no-exec adapter, may now create the one-shot witness. No retry occurred.
+    let result = sessions.request_play(&selected, adapter(), || Ok(()));
+    assert_eq!(
+        result,
+        PlayAcknowledgement::NoExecutionRequested {
+            selected: "bin/chosen.exe".into()
+        }
+    );
+    assert!(matches!(
+        sessions.request_play(&selected, adapter(), || panic!(
+            "repeat reached interaction"
+        )),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    drop(sessions);
+    let terminal = terminal::reopen_terminal(&selected).unwrap();
+    assert_eq!(terminal.outcome, terminal::Outcome::NeverStarted);
+    let pending = fs::read(fixture.claim()).unwrap();
+    let terminal_bytes = fs::read(fixture.root().join(terminal::RECORD)).unwrap();
+    assert!(matches!(
+        PlaySessions::default()
+            .request_play(&selected, None, || panic!("history reached interaction")),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
+    assert_eq!(
+        fs::read(fixture.root().join(terminal::RECORD)).unwrap(),
+        terminal_bytes
+    );
+    assert!(acknowledgement::reopen_started(&selected).is_err());
+    let mut after = inventory(fixture.root());
+    assert!(after.remove(Path::new(terminal::RECORD)).is_some());
+    assert_eq!(after, before);
+    windows_process::evidence("play-preflight later explicit qualified no-exec attempt durable NeverStarted; existing witness and history denied replay");
+}
+
+#[test]
+fn managed_play_preflight_racing_witness_and_poisoned_owner_remain_ambiguous() {
+    let fixture = Fixture::sole();
+    let before = inventory(fixture.root());
+    let sessions = PlaySessions::default();
+    let installed = Installed::open(fixture.root()).unwrap();
+    let result = sessions.request_play(
+        &fixture.view,
+        Some(QualifiedPlayAdapter::NoExecutionFixture),
+        || {
+            // Model another claimant publishing after the absence check.
+            let mut file = private::create_exclusive(&installed.root.dir, CLAIM).unwrap();
+            file.write_all(b"generated partial claim").unwrap();
+            file.sync_all().unwrap();
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, PlayAcknowledgement::Ambiguous { reason } if reason.contains("reservation already exists"))
+    );
+    assert!(sessions.owners.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read(fixture.claim()).unwrap(),
+        b"generated partial claim"
+    );
+    assert_eq!(inventory(fixture.root()), before);
+    assert!(matches!(
+        PlaySessions::default().request_play(&fixture.view, None, || panic!("claim adopted")),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert!(terminal::reopen_terminal(&fixture.view).is_err());
+    assert!(acknowledgement::reopen_started(&fixture.view).is_err());
+    windows_process::evidence("play-preflight racing partial claim remained ambiguous; no owner adopted or history written");
+
+    let fixture = Fixture::sole();
+    let before = inventory(fixture.root());
+    let sessions = PlaySessions::default();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = sessions.owners.lock().unwrap();
+        panic!("generated registry interruption");
+    }));
+    assert!(matches!(
+        sessions.request_play(
+            &fixture.view,
+            Some(QualifiedPlayAdapter::NoExecutionFixture),
+            || panic!("poisoned owner")
+        ),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    fixture.assert_no_claim();
+    assert_eq!(inventory(fixture.root()), before);
 }

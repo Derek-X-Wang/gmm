@@ -293,7 +293,7 @@ fn prove_acknowledgement(image: &[u8], partial: bool) {
         PlayAcknowledgement::Ambiguous { .. }
     ));
     assert!(matches!(
-        sessions.request_play(&fixture.view),
+        sessions.request_play(&fixture.view, None, || Ok(())),
         PlayAcknowledgement::Ambiguous { .. }
     ));
     assert!(sessions
@@ -338,7 +338,7 @@ fn prove_acknowledgement(image: &[u8], partial: bool) {
     let independent = PlaySessions::default();
     assert!(!independent.retains(&reservation).unwrap());
     assert!(matches!(
-        independent.request_play(&fixture.view),
+        independent.request_play(&fixture.view, None, || Ok(())),
         PlayAcknowledgement::Ambiguous { .. }
     ));
     assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
@@ -367,7 +367,7 @@ fn prove_acknowledgement(image: &[u8], partial: bool) {
         drop((replacement, installed));
         assert!(acknowledgement::reopen_started(&fixture.view).is_err());
         assert!(matches!(
-            independent.request_play(&fixture.view),
+            independent.request_play(&fixture.view, None, || Ok(())),
             PlayAcknowledgement::Ambiguous { .. }
         ));
         assert_eq!(fs::read(&durable).unwrap(), durable_bytes);
