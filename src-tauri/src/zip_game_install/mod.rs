@@ -10,7 +10,10 @@ mod archive;
 pub(crate) mod archive_copy;
 mod archive_inspection;
 mod archive_installed;
-pub use archive_installed::{inspect_archive_installed, ArchiveInstalledView};
+pub use archive_installed::{
+    inspect_archive_installed, plan_archive_selection, select_archive_confirmed,
+    ArchiveInstalledView, ArchiveSelectionReview,
+};
 mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
@@ -21,7 +24,8 @@ mod reinstall_archive;
 mod reinstall_layout;
 mod reinstall_preview;
 pub use reinstall_preview::{
-    preview_reinstall, reinstall_confirmed, ReinstallPreview, ReinstalledArchive, SaveChoice,
+    preview_reinstall, reinstall_confirmed, reinstall_pair_confirmed, ReinstallPreview,
+    ReinstalledArchive, SaveChoice,
 };
 mod session;
 pub(crate) use session::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};

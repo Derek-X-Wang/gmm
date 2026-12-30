@@ -107,8 +107,10 @@ impl Args {
             "zip-reinstall" => &["--archive", "--destination", "--confirm-plan"],
             "zip-install-plan" => &["--archive", "--parent"],
             "zip-show" | "zip-archive-installed-show" => &["--installation"],
-            "zip-select-plan" => &["--installation", "--candidate"],
-            "zip-select" => &["--installation", "--candidate", "--confirm-plan"],
+            "zip-select-plan" | "zip-archive-select-plan" => &["--installation", "--candidate"],
+            "zip-select" | "zip-archive-select" => {
+                &["--installation", "--candidate", "--confirm-plan"]
+            }
             "zip-install" => &["--archive", "--parent", "--install-id", "--confirm-plan"],
             "adopt" => &["--game", "--from", "--name"],
             _ => return Err(format!("unknown command {command}")),
@@ -123,6 +125,8 @@ impl Args {
                 && !required.contains(&key.as_str())
                 && !(command == "mods" && key == "--game")
                 && !(command == "zip-install-plan" && key == "--expected-sha256")
+                && !(command == "zip-reinstall"
+                    && matches!(key.as_str(), "--game-archive" | "--save-destination"))
                 && !(command == "zip-reinstall-plan"
                     && matches!(
                         key.as_str(),
@@ -155,7 +159,12 @@ impl Args {
         }
         if matches!(
             command.as_str(),
-            "zip-show" | "zip-archive-installed-show" | "zip-select-plan" | "zip-select"
+            "zip-show"
+                | "zip-archive-installed-show"
+                | "zip-select-plan"
+                | "zip-select"
+                | "zip-archive-select-plan"
+                | "zip-archive-select"
         ) && values.contains_key("--data-dir")
         {
             return Err(format!(
@@ -171,6 +180,20 @@ impl Args {
             && values.contains_key("--data-dir")
         {
             return Err(format!("{command} does not accept --data-dir"));
+        }
+        if command == "zip-reinstall" {
+            let original = values.get("--game-archive");
+            let relative = values.get("--save-destination");
+            if original.is_some() != relative.is_some()
+                || [original, relative]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.trim().is_empty())
+            {
+                return Err(
+                    "paired reinstall requires both --game-archive and --save-destination".into(),
+                );
+            }
         }
         if command == "zip-reinstall-plan" {
             for key in ["--game-archive", "--save-destination"] {
@@ -277,6 +300,8 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             | "zip-archive-installed-show"
             | "zip-select-plan"
             | "zip-select"
+            | "zip-archive-select-plan"
+            | "zip-archive-select"
     ) {
         return match zip_preview::execute(&args) {
             Ok(result) => Outcome::success(result),

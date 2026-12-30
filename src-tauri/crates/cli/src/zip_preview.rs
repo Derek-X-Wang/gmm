@@ -23,6 +23,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "GMM restored installation inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
+        } else if matches!(args.command.as_str(), "zip-archive-select-plan" | "zip-archive-select") {
+            "GMM archive initial selection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
             "Ordinary ZIP initial selection requires Windows and local NTFS paths."
         } else {
@@ -49,6 +51,12 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     }
     if args.command == "zip-archive-installed-show" {
         return archive_installed(Path::new(args.value("--installation")));
+    }
+    if matches!(
+        args.command.as_str(),
+        "zip-archive-select-plan" | "zip-archive-select"
+    ) {
+        return archive_selection(args, Path::new(args.value("--installation")));
     }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
@@ -186,29 +194,36 @@ fn reinstall_preview(args: &Args) -> CommandResult<Value> {
 
 #[cfg(windows)]
 fn reinstall_execution(args: &Args) -> CommandResult<Value> {
-    use gmm_lib::zip_game_install::reinstall_confirmed;
+    use gmm_lib::zip_game_install::{reinstall_confirmed, reinstall_pair_confirmed};
     use serde_json::json;
     use std::path::Path;
     use SurfaceFailureKind::*;
 
     let backup = Path::new(args.value("--archive"));
     let destination = Path::new(args.value("--destination"));
-    if !full_dos_path(backup) {
+    let original = args.values.get("--game-archive").map(Path::new);
+    if !full_dos_path(backup) || original.is_some_and(|path| !full_dos_path(path)) {
         return Err(source_unavailable());
     }
     if !full_dos_path(destination) {
         return Err(parent_rejected());
     }
-    let installed = reinstall_confirmed(backup, destination, args.value("--confirm-plan"))
+    let confirmation = args.value("--confirm-plan");
+    let installed = match original {
+        Some(original) => reinstall_pair_confirmed(
+            backup, original, destination, args.value("--save-destination"), confirmation,
+        ),
+        None => reinstall_confirmed(backup, destination, confirmation),
+    }
         .map_err(|error| match error.kind {
-            ZipPlanChanged => error.map_message(|_| "The confirmation no longer matches the reviewed full backup, destination identity or scope. Review the exact inputs again.".into()),
+            ZipPlanChanged => error.map_message(|_| "The confirmation no longer matches the reviewed archive inputs, explicit placement, destination identity or scope. Review the exact inputs again.".into()),
             ZipDestinationOccupied => error.map_message(|_| "The reviewed installation, stage or attempt name is occupied. Preserve and inspect all reviewed paths; do not automatically retry.".into()),
             ZipInstallUncertain => reinstall_uncertain(),
             ZipSourceUnavailable => source_unavailable(),
             ZipSourceChanged => source_changed(),
-            ZipArchiveTooLarge | ZipArchiveRejected => CommandError {
+            ZipArchiveTooLarge => CommandError {
                 kind: ZipArchiveRejected,
-                message: "Choose one verified full GMM backup with included in-game save or no declared save, within supported archive limits. Saves-only and external-save routes remain preview only.".into(),
+                message: "Choose a complete GMM backup within the supported archive size limit.".into(),
             },
             _ => error,
         })?;
@@ -225,6 +240,13 @@ fn reinstall_execution(args: &Args) -> CommandResult<Value> {
     result["sessionState"] = json!("notAssessed");
     result["externalSaveAccess"] = json!("notAccessed");
     result["removalAuthority"] = json!(false);
+    if original.is_some() {
+        result["saveOrigin"] = json!("unknown");
+        result["playSupported"] = json!(false);
+        result["replayAuthority"] = json!(false);
+        result["restoreAuthority"] = json!(false);
+        result["actionable"] = json!(false);
+    }
     Ok(result)
 }
 
@@ -239,7 +261,6 @@ fn reinstall_uncertain() -> CommandError {
 #[cfg(windows)]
 fn archive_installed(path: &std::path::Path) -> CommandResult<Value> {
     use gmm_lib::zip_game_install::inspect_archive_installed;
-    use serde_json::json;
     use SurfaceFailureKind::*;
 
     if !full_dos_path(path) {
@@ -254,9 +275,23 @@ fn archive_installed(path: &std::path::Path) -> CommandResult<Value> {
         };
         error.map_message(|_| message.into())
     })?;
+    archive_view_json(view, true)
+}
+
+#[cfg(windows)]
+fn archive_view_json(
+    view: gmm_lib::zip_game_install::ArchiveInstalledView,
+    read_only: bool,
+) -> CommandResult<Value> {
+    use serde_json::json;
+    use SurfaceFailureKind::*;
     let mut result = serde_json::to_value(view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
-    result["assessment"] = json!("archiveInstallationVerified");
-    result["readOnly"] = json!(true);
+    result["assessment"] = json!(if read_only {
+        "archiveInstallationVerified"
+    } else {
+        "archiveSelectionVerified"
+    });
+    result["readOnly"] = json!(read_only);
     result["receiptReopened"] = json!(true);
     result["payloadVerified"] = json!(true);
     result["provenance"] = json!("artifactAndMatchingReceipt");
@@ -266,10 +301,16 @@ fn archive_installed(path: &std::path::Path) -> CommandResult<Value> {
     result["originalSourceState"] = json!("notAssessed");
     result["candidateAssessment"] = json!("eligiblePathsOnly");
     result["actionable"] = json!(false);
-    result["selected"] = Value::Null;
-    result["selectionState"] = json!("unavailable");
-    result["selectionSupported"] = json!(false);
+    let unset = result["selected"].is_null();
+    result["selectionState"] = json!(if unset { "unset" } else { "recorded" });
+    result["selectionSupported"] = json!(
+        unset
+            && result["candidates"]
+                .as_array()
+                .is_some_and(|paths| !paths.is_empty())
+    );
     result["playSupported"] = json!(false);
+    result["replayAuthority"] = json!(false);
     result["currentSaveState"] = json!("unknown");
     result["compatibility"] = json!("unknown");
     result["sessionState"] = json!("notAssessed");
@@ -307,6 +348,55 @@ fn installed(path: &std::path::Path) -> CommandResult<Value> {
     result["readOnly"] = json!(true);
     result["payloadVerified"] = json!(false);
     Ok(result)
+}
+
+#[cfg(windows)]
+fn archive_selection(args: &Args, path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::{plan_archive_selection, select_archive_confirmed};
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let program = args.value("--candidate");
+    if args.command == "zip-archive-select-plan" {
+        let review = plan_archive_selection(path, program).map_err(archive_selection_error)?;
+        let mut result =
+            serde_json::to_value(review).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+        result["assessment"] = json!("archiveInitialSelectionAvailable");
+        result["selectionState"] = json!("unset");
+        result["readOnly"] = json!(true);
+        result["payloadVerified"] = json!(true);
+        result["playSupported"] = json!(false);
+        result["replayAuthority"] = json!(false);
+        result["sessionState"] = json!("notAssessed");
+        result["removalAuthority"] = json!(false);
+        Ok(result)
+    } else {
+        let view = select_archive_confirmed(path, program, args.value("--confirm-plan"))
+            .map_err(archive_selection_error)?;
+        archive_view_json(view, false).map_err(|error| {
+            archive_selection_error(CommandError {
+                kind: ZipSelectionUncertain,
+                message: error.message,
+            })
+        })
+    }
+}
+
+#[cfg(windows)]
+fn archive_selection_error(error: CommandError) -> CommandError {
+    use SurfaceFailureKind::*;
+    let message = match error.kind {
+        ZipInstallationUnsupported => "Choose a verified full GMM archive reinstall; other installation types are outside this choice.",
+        ZipPlanChanged => "The confirmation no longer matches the exact restored folder and chosen EXE. Review the current installation again.",
+        ZipReceiptStale => "Choose an exact eligible EXE outside the declared save subtree. If the current receipt or payload changed, preserve the folder and attempt.",
+        ZipSelectionOccupied => "An archive choice is already recorded. Inspect it with zip-archive-installed-show; another choice cannot be written.",
+        ZipSelectionUncertain => "Publication did not return a verified archive choice. Preserve all files and the attempt. Inspect with zip-archive-installed-show; do not retry the write.",
+        _ => return receipt_error(error.kind),
+    };
+    error.map_message(|_| message.into())
 }
 
 #[cfg(windows)]

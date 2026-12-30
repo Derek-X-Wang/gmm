@@ -220,43 +220,22 @@ impl Plan {
             return Err("the confirmed game, save, history or destination plan changed".into());
         }
         let stage_name = format!("stage-zip-install-{}", Ulid::new());
-        let stage = private::create(&self.parent.dir, &stage_name)?;
-        let content = private::create(&stage, CONTENT)?;
-        let (pin, _) = write_archive_file(&stage, ARCHIVE, &self.game.bytes)?;
-        let tree = stage_payload(
-            &content,
-            combined_payload(
-                &self.payload,
-                self.save.as_ref().map(ChosenSave::payload_at_destination),
-            )?,
-        )?;
-        // Retain the verified history handles until the publication returns.
+        // Retain the verified history handles until publication returns.
         let (save, _history) = match self.save {
-            Some(save) => {
-                let (pin, _) = write_archive_file(&stage, SAVE_ARCHIVE, &save.source.bytes)?;
-                (
-                    StagedSave::Imported {
-                        source: Box::new(save.source),
-                        pin,
-                        destination: save.destination,
-                    },
-                    save.history,
-                )
-            }
-            None => (StagedSave::Skipped, None),
+            Some(save) => (
+                Some((save.source, save.verified, save.destination)),
+                save.history,
+            ),
+            None => (None, None),
         };
+        let staged =
+            stage_original_and_save(&self.game, &self.parent, &stage_name, &self.payload, save)?;
         publish(
             self.game,
             self.parent,
             &stage_name,
             &self.final_name,
-            StagedInstall {
-                stage,
-                content,
-                pin,
-                tree,
-                save: Some(save),
-            },
+            staged,
             None,
         )
     }

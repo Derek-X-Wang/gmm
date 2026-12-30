@@ -43,8 +43,8 @@ close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
-`zip-archive-show`, `zip-archive-installed-show`, `zip-reinstall-plan` and
-`zip-reinstall` refuse it.
+`zip-archive-show`, `zip-archive-installed-show`, `zip-archive-select-plan`,
+`zip-archive-select`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -66,11 +66,13 @@ before using the CLI against the same data directory.
 | `zip-inspect` | `--archive PATH` | Ordinary ZIP inventory and EXE candidates |
 | `zip-archive-show` | `--archive PATH` | Independently verified GMM archive payload and reinstall requirements |
 | `zip-reinstall-plan` | `--archive PATH --destination NEW_CHILD` (save-only also requires `--game-archive PATH`) | Read-only literal reinstall layout, destination observation and supported full-backup confirmation |
-| `zip-reinstall` | `--archive PATH --destination NEW_CHILD --confirm-plan HEX` | Confirmed fresh installation from one supported full GMM backup |
+| `zip-reinstall` | `--archive PATH --destination NEW_CHILD --confirm-plan HEX` (paired save-only also requires `--game-archive PATH --save-destination RELATIVE`) | Confirmed fresh full or explicitly paired reinstall |
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
-| `zip-archive-installed-show` | `--installation PATH` | Read-only literal full-reinstall folder inventory and eligible EXE paths |
+| `zip-archive-installed-show` | `--installation PATH` | Current verified full-reinstall inventory and archive choice |
+| `zip-archive-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible full-reinstall EXE |
+| `zip-archive-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Create and verify one isolated archive choice |
 | `zip-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one exact initial EXE choice |
 | `zip-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Confirmed initial choice and verified selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
@@ -211,9 +213,12 @@ A full backup with an included in-game save or no declared save returns
 `executionSupported: true`, `scope: "fullGmmArchiveReinstallV1"`, the exact
 `stagePath` and `attemptPath`, `requiresConfirmation: true`, and a
 `confirmationSha256` for the reviewed backup, native source and parent
-identities, destination, mode and literal layout. All other routes return
-`executionSupported: false` with no confirmation token. The save-only and
-separate external-save previews remain available for review.
+identities, destination, mode and literal layout. An explicitly paired
+save-only backup and original game ZIP with a collision-free relative save
+placement also returns a confirmation, with scope
+`pairedGmmSaveOnlyReinstallV1` and both sources bound by exact native identity
+and SHA-256. Unchosen, skipped and external-save routes return
+`executionSupported: false` with no confirmation token.
 
 ## Confirm a full backup reinstall (Windows)
 
@@ -225,11 +230,10 @@ the exact same backup and destination and the returned 64-digit digest.
 gmm-cli zip-reinstall --archive "C:\Test\full-backup.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --confirm-plan REVIEWED_SHA256
 ```
 
-This command supports only a full GMM backup declaring an included in-game
-save or no selected save. It accepts exactly the archive, destination and
-confirmation. Save-only restoration, selecting another original game ZIP,
-external-save placement, explicit save mixing, and profile or mutation options
-are outside this route. No separate external save is opened or changed.
+For a full GMM backup, the command accepts exactly the archive, destination
+and confirmation. The backup must declare an included in-game save or no
+selected save. Separate original-game and save-placement options are refused
+for full backups; profile and mutation options are refused for either route. No separate external save is opened or changed.
 The archive declaration establishes only the included layout; current save
 locations and game/save compatibility remain unknown.
 
@@ -254,6 +258,42 @@ or final child may exist. Existing children are never replaced, including
 late collisions. Preserve and inspect those paths and the backup before any
 new review. The command attempts no alternative location or automatic retry.
 All operation errors use exit code 2 and contain no success result.
+
+## Confirm a paired save-only reinstall (Windows)
+
+```powershell
+gmm-cli zip-reinstall-plan --archive "C:\Test\save-only.zip" --game-archive "C:\Test\original.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --save-destination "wrapper/saves"
+gmm-cli zip-reinstall --archive "C:\Test\save-only.zip" --game-archive "C:\Test\original.zip" --destination "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --save-destination "wrapper/saves" --confirm-plan REVIEWED_SHA256
+```
+
+Explicitly select two separate files and a new, absent installation child.
+The preview verifies the literal layout and returns the confirmation for the
+two exact source identities and bytes, relative placement, destination
+identity, stage and denial-only attempt names. Review the paths and supply
+the same options and digest. The confirmation freshly opens and checks both
+sources, holds them through publication and rereads both retained copies,
+the paired receipt and the complete content tree. The chosen save subtree
+must be absent in the original game ZIP, including case aliases or files
+above it. No existing save or destination is overwritten.
+
+A successful result reports `reinstalledAndReopened`,
+`scope: "pairedGmmSaveOnlyReinstallV1"`, `originalGameSource`,
+`originalGameSha256`, the backup's `archiveSha256`,
+`retainedGameArchivePath` (archive.zip), `retainedSaveArchivePath`
+(save-archive.zip), the reviewed relative save destination and literal content
+inventory. The existing paired receipt records the original game and imported
+save identities, digests and explicitly chosen relative path. The receipt is
+outside ordinary show/selection/Play and full-archive installed inspection.
+An EXE in the imported save subtree is excluded from recorded game candidates.
+
+Save origin, actual save location, compatibility, and current session remain
+unknown or unassessed. No latest-save suggestion is consumed and no external
+save is opened or changed. Skip, external and unchosen routes remain read-only
+previews; use the separate ordinary ZIP installation flow if installing without
+an imported save. The paired result grants no launch, replay or removal
+authority. Any failure after attempting publication is uncertain, so preserve
+both originals and all reviewed paths; there is no alternate destination or
+automatic retry.
 
 ## Inspect a confirmed full-archive reinstall (Windows)
 
@@ -280,12 +320,13 @@ The output contains `assessment: "archiveInstallationVerified"`,
 `recordedSourcePath`, `archiveSha256`, `manifestVersion`, `scope`, and declared
 save disposition. `candidates` lists exact EXE paths relative to `content`
 outside any declared save subtree. `excludedSaveCandidates` lists the EXEs
-inside that subtree. These are eligible paths for a future deliberate choice;
-there is no automatic selection even for a sole candidate. The old archive
-receipt's preselection is checked for consistency but is never returned as
-selection. `selected` is null, `selectionState` is `unavailable`, and
-`actionable`, `selectionSupported`, `playSupported` and `removalAuthority`
-are false. The ordinary `zip-show`, `zip-select-plan`, `zip-select` and Play
+inside that subtree. These are eligible paths for an explicit archive choice.
+There is no automatic selection even for a sole candidate. The old archive
+receipt's preselection is checked for consistency and never used as a choice.
+Before an explicit choice, `selected` is null and `selectionState` is `unset`.
+After a verified choice, the view reports its path, `selectionState: "recorded"`
+and `selectionSupported: false`. `actionable`, `playSupported` and
+`removalAuthority` remain false. The ordinary `zip-show`, `zip-select-plan`, `zip-select` and Play
 keep their existing refusal for archive receipts.
 
 This is a current consistency observation of the held bytes and recorded
@@ -296,10 +337,41 @@ original. The attempt is denial-only and does not attest completion or grant
 permission. The result reports `historicalIdentityVerified: false`,
 `completionEvidence`, `originalSourceState` and `sessionState` as
 `notAssessed`, and compatibility and current save state as `unknown`. The
-caller cannot treat the inventory or an EXE path as authorization to run,
-select, overwrite, restore or remove anything. External saves are untouched.
+caller must separately review and confirm an exact eligible path to record
+a choice. The inventory and choice grant no launch, replay or removal authority. External saves are untouched.
 The command accepts no profile, archive, candidate, confirmation or mutation
 options; it writes no files. An error (exit 2) contains no view result.
+
+## Record an explicit full-archive EXE choice (Windows)
+
+```powershell
+gmm-cli zip-archive-select-plan --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe"
+gmm-cli zip-archive-select --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe" --confirm-plan <confirmationSha256>
+```
+
+Use the exact eligible path from the archive-installed view and pass the
+preview's `confirmationSha256` after reviewing it. The preview writes nothing.
+The confirmed command freshly holds and verifies the receipt, retained attempt,
+archive copy, literal payload, directory identities and candidate. It binds
+the confirmation to those current identities and bytes and creates only
+`zip-archive-selection-v1.json`. A verified result reports
+`assessment: "archiveSelectionVerified"`, `selectionState: "recorded"` and
+`selected`. The separate record contains no ordinary selection or Play
+authority. The immutable installation receipt, archive, payload and denial
+attempt are preserved. No save subtree EXE is eligible, even when the old
+receipt recorded it as the sole candidate.
+
+A stale confirmation is `zipPlanChanged`. A verified existing choice is
+`zipSelectionOccupied`. Malformed, substituted, incomplete or unexpected
+evidence refuses inspection and selection. After attempted publication, a
+failed readback or late collision reports `zipSelectionUncertain`. Preserve
+the files and inspect with `zip-archive-installed-show`; the command makes no
+automatic retry or replacement and supports no change of choice. The same
+current exact-byte and identity checks apply on later inspection, so added
+or modified save, setting or log files can make the view refuse. This is a
+choice record for an as-restored folder, with no author, historical identity,
+session ownership, app registration or launch proof. Both commands refuse
+profiles, automatic selection, external and save-only restore routes.
 
 ## Ordinary local ZIP installation (Windows)
 
