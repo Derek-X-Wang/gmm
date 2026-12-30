@@ -44,7 +44,7 @@ pub struct ReinstallPreview {
     confirmation: Option<FullReinstallReview>,
 }
 
-const FULL_REINSTALL_SCOPE: &str = "fullGmmArchiveReinstallV1";
+pub(super) const FULL_REINSTALL_SCOPE: &str = "fullGmmArchiveReinstallV1";
 
 /// Only a supported full backup can supply this create-only review. The
 /// receipt, native identities and layout are rebuilt at confirmation time.
@@ -174,14 +174,8 @@ fn prepare_reinstall(
         })?;
     check_digest(expected_backup, &verified.digest)?;
     let (parent_path, name) = split(destination).map_err(|_| destination_rejected())?;
-    installation_name(name).map_err(|_| destination_rejected())?;
+    let (stage, attempt) = reinstall_names(name).map_err(|_| destination_rejected())?;
     let parent = open_parent(parent_path).map_err(|_| destination_rejected())?;
-    let stage = format!("stage-{name}");
-    let attempt = format!(
-        "zip-install-attempt-{}.claim",
-        name.strip_prefix("zip-install-")
-            .expect("validated installation name")
-    );
     let check_destination = || -> CommandResult<()> {
         refuse_nested(&parent).map_err(|_| destination_rejected())?;
         for entry in [name, stage.as_str(), attempt.as_str()] {
@@ -314,28 +308,24 @@ fn prepare_reinstall(
             .destination_needs(None, ExternalDestination::Unchosen)
             .map_err(|error| rejected(&error.to_string()))?;
         let save = full_archive_save(needs).map_err(|error| rejected(&error.to_string()))?;
-        // Domain-separate from ordinary ZIP install and initial selection.
-        // The complete archive digest covers every manifest and payload byte;
-        // bind the exact native file/parent identities and reviewed names too.
-        let bytes = serde_json::to_vec(&(
-            FULL_REINSTALL_SCOPE,
-            &backup_source.path,
-            backup_source.identity,
-            &verified.digest,
-            parent_path,
-            parent.dir.identity,
+        let confirmation = full_reinstall_confirmation(
+            (
+                &backup_source.path,
+                backup_source.identity,
+                &verified.digest,
+            ),
+            (parent_path, parent.dir.identity),
             destination,
-            &stage,
-            &attempt,
+            (&stage, &attempt),
             &save,
             &preview.content_directories,
             &preview.content_files,
-        ))
+        )
         .map_err(|error| CommandError::other(error.to_string()))?;
         preview.confirmation = Some(FullReinstallReview {
             scope: FULL_REINSTALL_SCOPE,
             requires_confirmation: true,
-            confirmation_sha256: sha256_hex(&bytes),
+            confirmation_sha256: confirmation,
             stage_path: parent_path.join(&stage),
             attempt_path: parent_path.join(&attempt),
         });
@@ -353,6 +343,46 @@ fn prepare_reinstall(
         attempt_name: attempt,
         full_save,
     })
+}
+
+/// The existing exact #580 destination and denial-only attempt names.
+pub(super) fn reinstall_names(name: &str) -> Result<(String, String)> {
+    installation_name(name)?;
+    let token = name
+        .strip_prefix("zip-install-")
+        .ok_or("invalid installation name")?;
+    Ok((
+        format!("stage-{name}"),
+        format!("zip-install-attempt-{token}.claim"),
+    ))
+}
+
+/// Preserve the v1 confirmation serialization. A read-only inspection may
+/// rederive it from the receipt and verified archive copy, never as authority.
+pub(super) fn full_reinstall_confirmation(
+    source: (&str, super::FileIdentity, &str),
+    parent: (&Path, super::FileIdentity),
+    destination: &Path,
+    names: (&str, &str),
+    save: &ArchiveSave,
+    directories: &[String],
+    files: &[String],
+) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        FULL_REINSTALL_SCOPE,
+        source.0,
+        source.1,
+        source.2,
+        parent.0,
+        parent.1,
+        destination,
+        names.0,
+        names.1,
+        save,
+        directories,
+        files,
+    ))?;
+    Ok(sha256_hex(&bytes))
 }
 
 /// Rebuild the read-only preview for one exact full backup and new child.

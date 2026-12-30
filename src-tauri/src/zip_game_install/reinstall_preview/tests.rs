@@ -231,3 +231,31 @@ fn full_reinstall_published_but_unverified_result_is_not_success() {
         fixture.refuses_replay();
     }
 }
+
+#[test]
+fn full_reinstall_confirmation_keeps_original_v1_digest_serialization() {
+    let fixture = Fixture::new();
+    let source = Source::open(&fixture.source).unwrap();
+    let parent = Held::open(&fixture.parent).unwrap();
+    let stage = fixture.stage.file_name().unwrap().to_str().unwrap();
+    let attempt = fixture.attempt.file_name().unwrap().to_str().unwrap();
+    let digest = sha256_hex(&source.bytes);
+    // The original #580 tuple order and values. This is the one saved on disk
+    // by existing installations, before the shared calculation was extracted.
+    let bytes = serde_json::to_vec(&(
+        FULL_REINSTALL_SCOPE,
+        &source.path,
+        source.identity,
+        &digest,
+        &fixture.parent,
+        parent.dir.identity,
+        &fixture.destination,
+        stage,
+        attempt,
+        ArchiveSave::NoSave,
+        Vec::<String>::new(),
+        vec!["data.dat".to_owned()],
+    ))
+    .unwrap();
+    assert_eq!(fixture.confirmation, sha256_hex(&bytes));
+}

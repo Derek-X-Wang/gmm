@@ -19,6 +19,8 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "GMM reinstall preview requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall" {
             "GMM reinstall requires Windows and local NTFS paths."
+        } else if args.command == "zip-archive-installed-show" {
+            "GMM restored installation inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
         } else if matches!(args.command.as_str(), "zip-select-plan" | "zip-select") {
@@ -44,6 +46,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     }
     if args.command == "zip-reinstall" {
         return reinstall_execution(args);
+    }
+    if args.command == "zip-archive-installed-show" {
+        return archive_installed(Path::new(args.value("--installation")));
     }
     if args.command == "zip-show" {
         return installed(Path::new(args.value("--installation")));
@@ -229,6 +234,48 @@ fn reinstall_uncertain() -> CommandError {
         kind: SurfaceFailureKind::ZipInstallUncertain,
         message: "The reinstall attempt did not return verified success. The reviewed attempt, stage or new installation may exist. Preserve and inspect all reviewed paths before any new review; no alternative destination was attempted.".into(),
     }
+}
+
+#[cfg(windows)]
+fn archive_installed(path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::inspect_archive_installed;
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let view = inspect_archive_installed(path).map_err(|error| {
+        let message = match error.kind {
+            ZipInstallationUnsupported => "Choose the exact new folder from a confirmed full GMM reinstall. Ordinary and paired save-only installs are outside this view.",
+            ZipInstallationPathRejected | ZipInstallationMissing | ZipInstallationUnavailable => return receipt_error(error.kind),
+            ZipReceiptMissing => "The installation receipt is missing. Preserve the folder, stage and attempt.",
+            _ => "The restored folder, retained attempt, receipt or literal payload could not be verified together. Preserve the reviewed paths and close any writer before another inspection.",
+        };
+        error.map_message(|_| message.into())
+    })?;
+    let mut result = serde_json::to_value(view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+    result["assessment"] = json!("archiveInstallationVerified");
+    result["readOnly"] = json!(true);
+    result["receiptReopened"] = json!(true);
+    result["payloadVerified"] = json!(true);
+    result["provenance"] = json!("artifactAndMatchingReceipt");
+    result["completionEvidence"] = json!("notAssessed");
+    result["attemptMatched"] = json!(true);
+    result["historicalIdentityVerified"] = json!(false);
+    result["originalSourceState"] = json!("notAssessed");
+    result["candidateAssessment"] = json!("eligiblePathsOnly");
+    result["actionable"] = json!(false);
+    result["selected"] = Value::Null;
+    result["selectionState"] = json!("unavailable");
+    result["selectionSupported"] = json!(false);
+    result["playSupported"] = json!(false);
+    result["currentSaveState"] = json!("unknown");
+    result["compatibility"] = json!("unknown");
+    result["sessionState"] = json!("notAssessed");
+    result["externalSaveAccess"] = json!("notAccessed");
+    result["removalAuthority"] = json!(false);
+    Ok(result)
 }
 
 #[cfg(windows)]
