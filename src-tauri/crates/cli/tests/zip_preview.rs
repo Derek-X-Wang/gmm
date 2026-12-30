@@ -2887,6 +2887,8 @@ fn archive_installed_show_reads_literal_full_reinstall_and_filters_save_exes() {
                 ),
             ]);
         }
+        // The writer sorts manifest paths without directory trailing slashes.
+        entries.sort_by_key(|(name, _, _)| name.trim_end_matches('/'));
         gmm_zip(
             &fixture.source,
             1,
