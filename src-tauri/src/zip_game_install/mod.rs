@@ -9,6 +9,8 @@
 mod archive;
 pub(crate) mod archive_copy;
 mod archive_inspection;
+mod archive_installed;
+pub use archive_installed::{inspect_archive_installed, ArchiveInstalledView};
 mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
