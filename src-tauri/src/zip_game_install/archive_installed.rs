@@ -61,28 +61,48 @@ fn stale(message: &str) -> Box<dyn std::error::Error> {
 
 const CHOICE: &str = "zip-archive-selection-v1.json";
 const CHOICE_SCOPE: &str = "fullGmmArchiveInitialSelectionV1";
+const PAIRED_CHOICE: &str = "zip-paired-selection-v1.json";
+const PAIRED_CHOICE_SCOPE: &str = "pairedGmmSaveOnlyInitialSelectionV1";
 
-fn root_names(root: &AnchoredDir) -> Result<BTreeSet<OsString>> {
-    Ok(fs::read_dir(&root.path)?
-        .take(5)
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<_>>()?)
+#[derive(Clone, Copy)]
+enum ChoiceRoute {
+    Full,
+    Paired,
 }
 
-fn check_root(root: &AnchoredDir) -> Result<bool> {
-    let names = root_names(root)?;
+impl ChoiceRoute {
+    fn record(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Full => (CHOICE_SCOPE, CHOICE),
+            Self::Paired => (PAIRED_CHOICE_SCOPE, PAIRED_CHOICE),
+        }
+    }
+}
+
+fn check_root(root: &AnchoredDir, route: ChoiceRoute) -> Result<bool> {
     let mut expected: BTreeSet<OsString> = [ARCHIVE, CONTENT, INSTALL_RECEIPT]
         .into_iter()
         .map(Into::into)
         .collect();
-    let choice = names.contains(&OsString::from(CHOICE));
+    if matches!(route, ChoiceRoute::Paired) {
+        expected.insert(SAVE_ARCHIVE.into());
+    }
+    // Read one more entry than the largest permitted set. The paired route
+    // has two retained ZIPs and may now also have its own choice record.
+    let names = fs::read_dir(&root.path)?
+        .take(expected.len() + 2)
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let choice_name = OsString::from(route.record().1);
+    let choice = names.contains(&choice_name);
     if choice {
-        expected.insert(CHOICE.into());
+        expected.insert(choice_name);
     }
     if names != expected {
-        return Err(stale(
-            "the reinstated folder has missing or unexpected entries",
-        ));
+        return Err(stale(match route {
+            ChoiceRoute::Full => "the reinstated folder has missing or unexpected entries",
+            ChoiceRoute::Paired => "the paired folder has missing or unexpected entries",
+        }));
     }
     Ok(choice)
 }
@@ -104,17 +124,32 @@ struct ArchiveChoice {
     confirmation_sha256: String,
 }
 
-struct HeldArchive {
-    view: ArchiveInstalledView,
+struct HeldArchive<V> {
+    view: V,
+    evidence: HeldEvidence,
+}
+
+struct HeldRecord {
+    _pin: File,
+    fingerprint: Fingerprint,
+    program: String,
+}
+
+/// Keep every checked object held through publication and the complete fresh
+/// readback. A paired archive has an additional independently verified copy.
+struct HeldEvidence {
+    installation: PathBuf,
+    eligible: Vec<String>,
     installed: Installed,
     _parent: Held,
     _content: AnchoredDir,
     tree: Tree,
     _archive_pin: File,
     archive: Fingerprint,
+    save: Option<(File, Fingerprint)>,
     _attempt_pin: File,
     attempt: Fingerprint,
-    choice: Option<(File, Fingerprint)>,
+    choice: Option<HeldRecord>,
 }
 
 fn directory_identities(tree: &Tree) -> Vec<(&str, FileIdentity)> {
@@ -127,9 +162,17 @@ fn directory_identities(tree: &Tree) -> Vec<(&str, FileIdentity)> {
     directories
 }
 
-impl HeldArchive {
+impl HeldEvidence {
+    fn route(&self) -> ChoiceRoute {
+        if self.save.is_some() {
+            ChoiceRoute::Paired
+        } else {
+            ChoiceRoute::Full
+        }
+    }
+
     fn choice_for(&self, program: &str) -> Result<ArchiveChoice> {
-        if !self.view.candidates.iter().any(|path| path == program) {
+        if !self.eligible.iter().any(|path| path == program) {
             return Err(stale(
                 "choose an exact eligible EXE outside the declared save subtree",
             ));
@@ -141,19 +184,36 @@ impl HeldArchive {
             .iter()
             .find(|candidate| candidate.path == program)
             .ok_or_else(|| stale("candidate evidence is missing"))?;
-        let bytes = serde_json::to_vec(&(
-            CHOICE_SCOPE,
-            CHOICE,
-            &self.view.installation,
-            &self.installed.receipt,
-            &self.archive,
-            &self.attempt,
-            directory_identities(&self.tree),
-            &self.tree.files,
-            candidate,
-        ))?;
+        let (scope, name) = self.route().record();
+        // Preserve the existing full-archive digest exactly. Only the paired
+        // scope adds the independently held save archive fingerprint.
+        let bytes = match &self.save {
+            None => serde_json::to_vec(&(
+                scope,
+                name,
+                &self.installation,
+                &self.installed.receipt,
+                &self.archive,
+                &self.attempt,
+                directory_identities(&self.tree),
+                &self.tree.files,
+                candidate,
+            ))?,
+            Some((_, save)) => serde_json::to_vec(&(
+                scope,
+                name,
+                &self.installation,
+                &self.installed.receipt,
+                &self.archive,
+                save,
+                &self.attempt,
+                directory_identities(&self.tree),
+                &self.tree.files,
+                candidate,
+            ))?,
+        };
         Ok(ArchiveChoice {
-            scope: CHOICE_SCOPE.into(),
+            scope: scope.into(),
             installation: self.installed.receipt.clone(),
             candidate: candidate.clone(),
             confirmation_sha256: sha256_hex(&bytes),
@@ -168,6 +228,31 @@ impl HeldArchive {
             ));
         }
         self.choice_for(program)
+    }
+
+    fn read_choice(&mut self, choice_present: bool) -> Result<Option<String>> {
+        if choice_present {
+            let (_, name) = self.route().record();
+            let (pin, fingerprint, bytes) = read_exact_file(&self.installed.root.dir, name)?;
+            let choice: ArchiveChoice = serde_json::from_slice(&bytes)
+                .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
+            if choice != self.choice_for(&choice.candidate.path)?
+                || serde_json::to_vec(&choice)? != bytes
+            {
+                return Err(stale(
+                    "archive choice differs from the exact current evidence",
+                ));
+            }
+            self.choice = Some(HeldRecord {
+                _pin: pin,
+                fingerprint,
+                program: choice.candidate.path,
+            });
+        }
+        if check_root(&self.installed.root.dir, self.route())? != choice_present {
+            return Err(stale("archive choice changed during inspection"));
+        }
+        Ok(self.choice.as_ref().map(|choice| choice.program.clone()))
     }
 }
 
@@ -282,7 +367,7 @@ fn recheck_tree(content: &AnchoredDir, tree: &Tree, parent: &Held, stage: &str) 
     Ok(())
 }
 
-fn read(installation: &Path) -> Result<HeldArchive> {
+fn read(installation: &Path) -> Result<HeldArchive<ArchiveInstalledView>> {
     let installed = Installed::open(installation)?;
     let record = &installed.record;
     let save = record
@@ -299,7 +384,7 @@ fn read(installation: &Path) -> Result<HeldArchive> {
     let (parent_path, name) = split(installation)?;
     let (stage, attempt) = reinstall_names(name)?;
     let parent = reviewed_parent(parent_path, record.parent, &stage)?;
-    let choice_present = check_root(&installed.root.dir)?;
+    let choice_present = check_root(&installed.root.dir, ChoiceRoute::Full)?;
     let (archive_pin, archive, bytes) = read_exact_file(&installed.root.dir, ARCHIVE)?;
     let verified =
         reinstall_archive::read(&bytes).map_err(|error| receipt_failure(ZipReceiptStale, error))?;
@@ -367,36 +452,23 @@ fn read(installation: &Path) -> Result<HeldArchive> {
             .collect(),
         selected: None,
     };
-    let mut held = HeldArchive {
-        view,
+    let mut evidence = HeldEvidence {
+        installation: installation.to_owned(),
+        eligible: view.candidates.clone(),
         installed,
         _parent: parent,
         _content: content,
         tree,
         _archive_pin: archive_pin,
         archive,
+        save: None,
         _attempt_pin: attempt_pin,
         attempt: attempt_fingerprint,
         choice: None,
     };
-    if choice_present {
-        let (pin, fingerprint, bytes) = read_exact_file(&held.installed.root.dir, CHOICE)?;
-        let choice: ArchiveChoice = serde_json::from_slice(&bytes)
-            .map_err(|error| receipt_failure(ZipReceiptMalformed, error))?;
-        if choice != held.choice_for(&choice.candidate.path)?
-            || serde_json::to_vec(&choice)? != bytes
-        {
-            return Err(stale(
-                "archive choice differs from the exact current evidence",
-            ));
-        }
-        held.view.selected = Some(choice.candidate.path);
-        held.choice = Some((pin, fingerprint));
-    }
-    if check_root(&held.installed.root.dir)? != choice_present {
-        return Err(stale("archive choice changed during inspection"));
-    }
-    Ok(held)
+    let mut view = view;
+    view.selected = evidence.read_choice(choice_present)?;
+    Ok(HeldArchive { view, evidence })
 }
 
 /// Current consistency of the explicit original-game and save-only route.
@@ -425,21 +497,12 @@ pub struct PairedInstalledView {
 }
 
 pub fn inspect_paired_installed(installation: &Path) -> CommandResult<PairedInstalledView> {
-    read_paired(installation).map_err(reopen_error)
+    read_paired(installation)
+        .map(|held| held.view)
+        .map_err(reopen_error)
 }
 
-fn check_paired_root(root: &AnchoredDir) -> Result<()> {
-    let expected: BTreeSet<OsString> = [ARCHIVE, SAVE_ARCHIVE, CONTENT, INSTALL_RECEIPT]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-    if root_names(root)? != expected {
-        return Err(stale("the paired folder has missing or unexpected entries"));
-    }
-    Ok(())
-}
-
-fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
+fn read_paired(installation: &Path) -> Result<HeldArchive<PairedInstalledView>> {
     let installed = Installed::open(installation)?;
     let record = &installed.record;
     let Some(SaveImport::Imported {
@@ -477,10 +540,10 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
     let (parent_path, name) = split(installation)?;
     let (stage, attempt) = reinstall_names(name)?;
     let parent = reviewed_parent(parent_path, record.parent, &stage)?;
-    check_paired_root(&installed.root.dir)?;
+    let choice_present = check_root(&installed.root.dir, ChoiceRoute::Paired)?;
 
-    let (_game_pin, game, game_bytes) = read_exact_file(&installed.root.dir, ARCHIVE)?;
-    let (_save_pin, save, save_bytes) = read_exact_file(&installed.root.dir, SAVE_ARCHIVE)?;
+    let (game_pin, game, game_bytes) = read_exact_file(&installed.root.dir, ARCHIVE)?;
+    let (save_pin, save, save_bytes) = read_exact_file(&installed.root.dir, SAVE_ARCHIVE)?;
     if game.sha256 != record.archive_sha256
         || save.sha256 != *archive_sha256
         || game.identity == save.identity
@@ -501,7 +564,7 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
     let combined = combined_payload(&game_entries, Some((destination, &verified)))
         .map_err(|error| receipt_failure(ZipReceiptStale, error))?;
     let inventory = LiteralInventory::from_entries(combined)?;
-    let (_attempt_pin, _, claim) = read_exact_file(&parent.dir, &attempt)?;
+    let (attempt_pin, attempt_fingerprint, claim) = read_exact_file(&parent.dir, &attempt)?;
     let confirmation = paired_reinstall_confirmation(
         (source_path, *source, archive_sha256),
         (&record.source_path, record.source, &record.archive_sha256),
@@ -521,14 +584,13 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
     // A sole legacy preselection is checked, but never exposed as a choice.
     check_recorded_candidates(&installed, &eligible)?;
     recheck_tree(&content, &tree, &parent, &stage)?;
-    check_paired_root(&installed.root.dir)?;
 
     let (game_files, imported_save_files) = inventory
         .files
         .iter()
         .cloned()
         .partition(|path| game_entries.contains_key(path));
-    Ok(PairedInstalledView {
+    let mut view = PairedInstalledView {
         installation: installation.to_owned(),
         install_id: name
             .strip_prefix("zip-install-")
@@ -539,8 +601,8 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
         recorded_save_source_path: source_path.clone(),
         retained_game_archive_path: installation.join(ARCHIVE),
         retained_save_archive_path: installation.join(SAVE_ARCHIVE),
-        original_game_sha256: game.sha256,
-        save_archive_sha256: save.sha256,
+        original_game_sha256: game.sha256.clone(),
+        save_archive_sha256: save.sha256.clone(),
         manifest_version: verified.manifest.version,
         save_destination_relative: destination.clone(),
         content_directories: inventory.directories,
@@ -556,7 +618,23 @@ fn read_paired(installation: &Path) -> Result<PairedInstalledView> {
             .map(|candidate| candidate.path)
             .collect(),
         selected: None,
-    })
+    };
+    let mut evidence = HeldEvidence {
+        installation: installation.to_owned(),
+        eligible: view.candidates.clone(),
+        installed,
+        _parent: parent,
+        _content: content,
+        tree,
+        _archive_pin: game_pin,
+        archive: game,
+        save: Some((save_pin, save)),
+        _attempt_pin: attempt_pin,
+        attempt: attempt_fingerprint,
+        choice: None,
+    };
+    view.selected = evidence.read_choice(choice_present)?;
+    Ok(HeldArchive { view, evidence })
 }
 
 /// Consent preview for one explicit eligible path. It carries no live authority.
@@ -577,7 +655,10 @@ pub fn plan_archive_selection(
     program: &str,
 ) -> CommandResult<ArchiveSelectionReview> {
     let held = read(installation).map_err(reopen_error)?;
-    let choice = held.initial_choice(program).map_err(reopen_error)?;
+    let choice = held
+        .evidence
+        .initial_choice(program)
+        .map_err(reopen_error)?;
     Ok(ArchiveSelectionReview {
         installation: installation.to_owned(),
         candidate: program.into(),
@@ -586,6 +667,43 @@ pub fn plan_archive_selection(
         confirmation_sha256: choice.confirmation_sha256,
         selection_path: installation.join(CHOICE),
         archive_sha256: held.view.archive_sha256,
+    })
+}
+
+/// Consent preview for one explicit game candidate in a paired reinstall.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedSelectionReview {
+    installation: PathBuf,
+    candidates: Vec<String>,
+    candidate: String,
+    scope: &'static str,
+    requires_confirmation: bool,
+    pub(super) confirmation_sha256: String,
+    selection_path: PathBuf,
+    original_game_sha256: String,
+    save_archive_sha256: String,
+}
+
+pub fn plan_paired_selection(
+    installation: &Path,
+    program: &str,
+) -> CommandResult<PairedSelectionReview> {
+    let held = read_paired(installation).map_err(reopen_error)?;
+    let choice = held
+        .evidence
+        .initial_choice(program)
+        .map_err(reopen_error)?;
+    Ok(PairedSelectionReview {
+        installation: installation.to_owned(),
+        candidates: held.view.candidates,
+        candidate: program.into(),
+        scope: PAIRED_CHOICE_SCOPE,
+        requires_confirmation: true,
+        confirmation_sha256: choice.confirmation_sha256,
+        selection_path: installation.join(PAIRED_CHOICE),
+        original_game_sha256: held.view.original_game_sha256,
+        save_archive_sha256: held.view.save_archive_sha256,
     })
 }
 
@@ -605,8 +723,44 @@ pub(super) fn select_archive_confirmed_with_hook(
     confirmation: &str,
     after_write: impl FnOnce() -> Result<()>,
 ) -> CommandResult<ArchiveInstalledView> {
+    confirm_choice(installation, program, confirmation, read, after_write)
+}
+
+pub fn select_paired_confirmed(
+    installation: &Path,
+    program: &str,
+    confirmation: &str,
+) -> CommandResult<PairedInstalledView> {
+    select_paired_confirmed_with_hook(installation, program, confirmation, || Ok(()))
+}
+
+pub(super) fn select_paired_confirmed_with_hook(
+    installation: &Path,
+    program: &str,
+    confirmation: &str,
+    after_write: impl FnOnce() -> Result<()>,
+) -> CommandResult<PairedInstalledView> {
+    confirm_choice(
+        installation,
+        program,
+        confirmation,
+        read_paired,
+        after_write,
+    )
+}
+
+fn confirm_choice<V>(
+    installation: &Path,
+    program: &str,
+    confirmation: &str,
+    read: impl Fn(&Path) -> Result<HeldArchive<V>>,
+    after_write: impl FnOnce() -> Result<()>,
+) -> CommandResult<V> {
     let held = read(installation).map_err(reopen_error)?;
-    let choice = held.initial_choice(program).map_err(reopen_error)?;
+    let choice = held
+        .evidence
+        .initial_choice(program)
+        .map_err(reopen_error)?;
     if !confirmation.eq_ignore_ascii_case(&choice.confirmation_sha256) {
         return Err(CommandError {
             kind: ZipPlanChanged,
@@ -619,12 +773,17 @@ pub(super) fn select_archive_confirmed_with_hook(
         kind: ZipSelectionUncertain,
         message: error.to_string(),
     };
+    let (_, name) = held.evidence.route().record();
     let (_pin, fingerprint) =
-        write_archive_file(&held.installed.root.dir, CHOICE, &bytes).map_err(uncertain)?;
+        write_archive_file(&held.evidence.installed.root.dir, name, &bytes).map_err(uncertain)?;
     after_write().map_err(uncertain)?;
     let current = read(installation).map_err(uncertain)?;
-    if current.choice.as_ref().map(|(_, fingerprint)| fingerprint) != Some(&fingerprint)
-        || current.view.selected.as_deref() != Some(program)
+    if current
+        .evidence
+        .choice
+        .as_ref()
+        .map(|record| (&record.fingerprint, record.program.as_str()))
+        != Some((&fingerprint, program))
     {
         return Err(uncertain(
             "the created archive choice could not be verified".into(),

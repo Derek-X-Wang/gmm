@@ -469,3 +469,156 @@ fn paired_reinstall_confirmation_keeps_original_v1_digest_serialization() {
     .unwrap();
     assert_eq!(fixture.confirmation, sha256_hex(&bytes));
 }
+
+#[test]
+fn full_archive_choice_keeps_original_v1_confirmation_serialization() {
+    use crate::zip_game_install::{
+        common::Tree, plan_archive_selection, private, receipt::Installed,
+        windows_files::read_open_regular,
+    };
+
+    let fixture = Fixture::with_payload("inert.exe");
+    fixture.apply(|_| Ok(())).unwrap();
+    let review = plan_archive_selection(&fixture.destination, "inert.exe").unwrap();
+    let installed = Installed::open(&fixture.destination).unwrap();
+    let parent = Held::open(&fixture.parent).unwrap();
+    let archive_pin = private::open_file(&installed.root.dir, "archive.zip").unwrap();
+    let (archive, _) = read_open_regular(&archive_pin).unwrap();
+    let attempt_pin = private::open_file(
+        &parent.dir,
+        fixture.attempt.file_name().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    let (attempt, _) = read_open_regular(&attempt_pin).unwrap();
+    let content = private::open_directory(&installed.root.dir, "content").unwrap();
+    let tree = Tree::hold(&content).unwrap();
+    let mut directories: Vec<_> = tree
+        .held_directories
+        .iter()
+        .map(|dir| (dir.canonical.as_str(), dir.identity))
+        .collect();
+    directories.sort_unstable_by_key(|entry| entry.0);
+    let candidate = installed
+        .record
+        .candidates
+        .iter()
+        .find(|candidate| candidate.path == "inert.exe")
+        .unwrap();
+    // Independently reproduce the exact #585 full-choice digest, including
+    // its route and original record name, without the new shared helper.
+    let original_bytes = serde_json::to_vec(&(
+        "fullGmmArchiveInitialSelectionV1",
+        "zip-archive-selection-v1.json",
+        &fixture.destination,
+        &installed.receipt,
+        &archive,
+        &attempt,
+        directories,
+        &tree.files,
+        candidate,
+    ))
+    .unwrap();
+    assert_eq!(review.confirmation_sha256, sha256_hex(&original_bytes));
+}
+
+#[test]
+fn paired_choice_same_byte_replacements_invalidate_exact_plan() {
+    use crate::zip_game_install::{
+        inspect_paired_installed, plan_paired_selection, private, select_paired_confirmed,
+    };
+
+    for name in ["archive.zip", "save-archive.zip", INSTALL_RECEIPT] {
+        let fixture = Fixture::with_mode(Mode::SaveOnly);
+        fixture.apply(|_| Ok(())).unwrap();
+        let review = plan_paired_selection(&fixture.destination, "game.exe").unwrap();
+        let path = fixture.destination.join(name);
+        let bytes = fs::read(&path).unwrap();
+        let retained = fixture.parent.join("retained exact old copy");
+        fs::rename(&path, &retained).unwrap();
+        let root = Held::open(&fixture.destination).unwrap();
+        private::write_file(&root.dir, name, &bytes).unwrap();
+        drop(root);
+        // The current literal view still has the right bytes and private
+        // policy. The previously confirmed native identity is now stale.
+        let current =
+            serde_json::to_value(inspect_paired_installed(&fixture.destination).unwrap()).unwrap();
+        assert_eq!(current["selected"], serde_json::Value::Null);
+        assert_eq!(
+            select_paired_confirmed(
+                &fixture.destination,
+                "game.exe",
+                &review.confirmation_sha256
+            )
+            .unwrap_err()
+            .kind,
+            ZipPlanChanged,
+            "{name}"
+        );
+        let new_review = plan_paired_selection(&fixture.destination, "game.exe").unwrap();
+        assert_ne!(
+            new_review.confirmation_sha256, review.confirmation_sha256,
+            "{name}"
+        );
+        assert!(!fixture
+            .destination
+            .join("zip-paired-selection-v1.json")
+            .try_exists()
+            .unwrap());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read(retained).unwrap(), bytes);
+        fixture.refuses_replay();
+    }
+}
+
+#[test]
+fn paired_choice_uncertain_after_create_keeps_record_copies_and_denial() {
+    use crate::zip_game_install::{
+        archive_installed::select_paired_confirmed_with_hook, inspect_paired_installed,
+        plan_paired_selection, select_paired_confirmed,
+    };
+
+    let fixture = Fixture::with_mode(Mode::SaveOnly);
+    fixture.apply(|_| Ok(())).unwrap();
+    let review = plan_paired_selection(&fixture.destination, "game.exe").unwrap();
+    let paths = [
+        "archive.zip",
+        "save-archive.zip",
+        INSTALL_RECEIPT,
+        "content/game.exe",
+        "content/saves/slot.dat",
+    ];
+    let before: Vec<_> = paths
+        .iter()
+        .map(|path| fs::read(fixture.destination.join(path)).unwrap())
+        .collect();
+    let attempt = fs::read(&fixture.attempt).unwrap();
+    let error = select_paired_confirmed_with_hook(
+        &fixture.destination,
+        "game.exe",
+        &review.confirmation_sha256,
+        || Err("generated loss after writing paired choice".into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ZipSelectionUncertain);
+    let marker = fixture.destination.join("zip-paired-selection-v1.json");
+    let bytes = fs::read(&marker).unwrap();
+    let view =
+        serde_json::to_value(inspect_paired_installed(&fixture.destination).unwrap()).unwrap();
+    assert_eq!(view["selected"], "game.exe");
+    assert_eq!(
+        select_paired_confirmed(
+            &fixture.destination,
+            "game.exe",
+            &review.confirmation_sha256
+        )
+        .unwrap_err()
+        .kind,
+        ZipSelectionOccupied
+    );
+    assert_eq!(fs::read(marker).unwrap(), bytes);
+    for (path, expected) in paths.iter().zip(before) {
+        assert_eq!(fs::read(fixture.destination.join(path)).unwrap(), expected);
+    }
+    assert_eq!(fs::read(&fixture.attempt).unwrap(), attempt);
+    fixture.refuses_replay();
+}

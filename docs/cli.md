@@ -47,7 +47,8 @@ The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
 `zip-archive-show`, `zip-archive-installed-show`, `zip-paired-installed-show`,
-`zip-archive-select-plan`, `zip-archive-select`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
+`zip-archive-select-plan`, `zip-archive-select`, `zip-paired-select-plan`,
+`zip-paired-select`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -79,6 +80,8 @@ before using the CLI against the same data directory.
 | `zip-paired-installed-show` | `--installation PATH` | Current verified paired reinstall inventory, including imported save files |
 | `zip-archive-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible full-reinstall EXE |
 | `zip-archive-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Create and verify one isolated archive choice |
+| `zip-paired-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible paired-reinstall game EXE |
+| `zip-paired-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Create and verify one isolated paired choice |
 | `zip-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one exact initial EXE choice |
 | `zip-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Confirmed initial choice and verified selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
@@ -379,10 +382,13 @@ retained ZIP supplies each file in that exact layout. The directory inventory
 also includes any ancestors needed for the explicit placement. `candidates`
 contains only EXE paths outside the entire imported save subtree.
 `excludedSaveCandidates` identifies EXEs inside it, including nested paths.
-Even a sole legacy preselection is checked for consistency and yields
-`selected: null`. `selectionState: "unavailable"` and
-`selectionSupported: false` apply to this route. Full-archive choice and
-ordinary inspection have their own unchanged route requirements.
+Even a sole legacy preselection is checked for consistency. Before an explicit
+paired choice, `selected: null` and `selectionState: "unset"` apply.
+`selectionSupported` is true only when a choice is unset and at least one
+candidate is eligible. After verifying a paired choice the view reports that
+path, `selectionState: "recorded"` and `selectionSupported: false`.
+Full-archive choice and ordinary inspection retain their separate route
+requirements.
 
 This is a bounded current consistency observation. Original source paths are
 recorded descriptions and are never opened. The existing v1 receipt does not
@@ -392,10 +398,52 @@ checks is indistinguishable for those objects. The view reports
 `historicalIdentityVerified: false`; completion, original source state and
 session state are unassessed. Actual save origin, compatibility and current
 save state remain unknown. The file-origin arrays describe ZIP contents and
-explicit import placement only. Selection, Play, replay, restore and removal
-authority are unavailable. The command writes nothing, opens no external
-save or profile, and accepts only the exact installation path. A refusal
-(exit 2) has no view result.
+explicit import placement only. Play, replay, restore and removal authority
+are unavailable. The command writes nothing, opens no external save or profile,
+and accepts only the exact installation path. A refusal (exit 2) has no view
+result.
+
+## Record an explicit paired-reinstall game EXE choice (Windows)
+
+```powershell
+gmm-cli zip-paired-select-plan --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe"
+gmm-cli zip-paired-select --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe" --confirm-plan <confirmationSha256>
+```
+
+Supply one exact eligible relative path from the paired-installed view, even if
+only one EXE is eligible. The plan writes nothing and names `candidates`, the
+explicit `candidate`, `selectionPath`, both retained archive digests and
+`confirmationSha256` under `scope: "pairedGmmSaveOnlyInitialSelectionV1"`.
+Review that plan and confirm the same path and digest. There is no automatic
+choice or EXE fallback. A path within any portion of the imported save subtree
+is ineligible.
+
+Confirmation freshly reopens and holds the typed paired receipt, both retained
+ZIP copies, matching denial-only attempt, literal inventory, native directory
+and file identities and candidate through create and readback. Its digest
+binds all those current objects, the exact path and private choice scope.
+Any changed evidence refuses the confirmation; a same-byte replacement of a
+currently bound object with a different identity invalidates the old plan.
+The historical limitations of the paired view still apply before a plan is
+made. The only created file is `zip-paired-selection-v1.json`, separate from
+the full-archive and ordinary selection formats. It is create-only, never
+replaced. Successful confirmation checks the exact new record and full current
+installation again, returning `assessment: "pairedSelectionVerified"`,
+`selected` and `selectionState: "recorded"`. Subsequent paired inspection
+validates that record and reports the choice. Neither the legacy receipt
+preselection nor the new record grants permission to start a program.
+
+A changed review gives `zipPlanChanged`, a verified existing record gives
+`zipSelectionOccupied`, and invalid or uncertain current evidence refuses
+inspection and choice. If creation or later verification is uncertain, preserve
+all files and inspect with `zip-paired-installed-show`; the command reports
+`zipSelectionUncertain` and does not retry or clean up. The retained ZIPs,
+payload, imported saves, original source paths and reinstall attempt are
+preserved. An unexpected entry or changed save can prevent a later readback.
+The result is a current consistency record, with historical identity, actual
+save origin, compatibility and current session unassessed or unknown. There
+is no Play, replay, restore or removal authority, profile access, or execution
+of the candidate.
 
 ## Inspect a confirmed full-archive reinstall (Windows)
 

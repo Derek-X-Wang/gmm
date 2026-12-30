@@ -110,8 +110,10 @@ impl Args {
             "zip-show" | "zip-archive-installed-show" | "zip-paired-installed-show" => {
                 &["--installation"]
             }
-            "zip-select-plan" | "zip-archive-select-plan" => &["--installation", "--candidate"],
-            "zip-select" | "zip-archive-select" => {
+            "zip-select-plan" | "zip-archive-select-plan" | "zip-paired-select-plan" => {
+                &["--installation", "--candidate"]
+            }
+            "zip-select" | "zip-archive-select" | "zip-paired-select" => {
                 &["--installation", "--candidate", "--confirm-plan"]
             }
             "zip-install" => &["--archive", "--parent", "--install-id", "--confirm-plan"],
@@ -168,7 +170,9 @@ impl Args {
                 | "zip-select-plan"
                 | "zip-select"
                 | "zip-archive-select-plan"
+                | "zip-paired-select-plan"
                 | "zip-archive-select"
+                | "zip-paired-select"
         ) && values.contains_key("--data-dir")
         {
             return Err(format!(
@@ -309,7 +313,9 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             | "zip-select-plan"
             | "zip-select"
             | "zip-archive-select-plan"
+            | "zip-paired-select-plan"
             | "zip-archive-select"
+            | "zip-paired-select"
     ) {
         return match zip_preview::execute(&args) {
             Ok(result) => Outcome::success(result),
