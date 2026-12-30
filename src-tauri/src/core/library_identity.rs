@@ -114,13 +114,17 @@ fn identity_from_handle(handle: &File) -> io::Result<DirectoryIdentity> {
 
 #[cfg(unix)]
 fn identity_from_handle(handle: &File) -> io::Result<DirectoryIdentity> {
+    Ok(identity_from_metadata(&handle.metadata()?))
+}
+
+#[cfg(unix)]
+fn identity_from_metadata(metadata: &std::fs::Metadata) -> DirectoryIdentity {
     use std::os::unix::fs::MetadataExt as _;
 
-    let metadata = handle.metadata()?;
-    Ok(DirectoryIdentity {
+    DirectoryIdentity {
         volume: metadata.dev(),
         file: metadata.ino(),
-    })
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -129,6 +133,17 @@ fn identity_from_handle(_handle: &File) -> io::Result<DirectoryIdentity> {
         io::ErrorKind::Unsupported,
         "directory identity is unsupported on this platform",
     ))
+}
+
+/// Same filesystem identity for an existing, canonical database path.
+/// On Unix, avoid opening and closing an extra descriptor for a SQLite
+/// database while SQLite holds process-associated advisory locks on it.
+pub(super) fn database_identity(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    let identity = identity_from_metadata(&std::fs::metadata(path)?);
+    #[cfg(not(unix))]
+    let identity = identity_from_handle(&File::open(path)?)?;
+    Ok(identity.durable_key())
 }
 
 #[cfg(test)]

@@ -1,9 +1,8 @@
 //! Apply complete per-Game snapshots through the existing per-Mod actions.
 use serde::Serialize;
-use sqlx::{Executor, Row, Sqlite, SqliteConnection};
-use std::collections::BTreeMap;
+use sqlx::{Executor, Sqlite, SqliteConnection};
 
-use super::{conflicts::ConflictReport, presets::Preset, Core, Error, GameCode, Mod, Result};
+use super::{conflicts::ConflictReport, Core, Error, GameCode, Mod, Result};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -82,33 +81,13 @@ pub struct PresetPreview {
 }
 
 impl Core {
-    async fn require_preset<'e>(
-        game: GameCode,
-        preset_id: &str,
-        executor: impl Executor<'e, Database = Sqlite>,
-    ) -> Result<Preset> {
-        Self::list_presets_with(game, executor)
-            .await?
-            .into_iter()
-            .find(|preset| preset.id == preset_id)
-            .ok_or(Error::PresetNotFound)
-    }
-
     // Shared recorded target decisions for desktop application and preview.
     async fn preset_plan(
         game: GameCode,
         preset_id: &str,
         connection: &mut SqliteConnection,
     ) -> Result<Vec<PresetPlanEntry>> {
-        let mut entries: BTreeMap<String, Option<String>> = sqlx::query(
-            "SELECT mod_id, active_variant_id FROM preset_entries WHERE preset_id = ? ORDER BY mod_id",
-        )
-        .bind(preset_id)
-        .fetch_all(&mut *connection)
-        .await?
-        .into_iter()
-        .map(|row| Ok((row.try_get("mod_id")?, row.try_get("active_variant_id")?)))
-        .collect::<Result<_>>()?;
+        let mut entries = Self::preset_entries_with(preset_id, connection).await?;
         let library = Self::list_mods_with(game, connection).await?;
         let mut plan = Vec::new();
         for row in library {

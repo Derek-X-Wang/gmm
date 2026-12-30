@@ -40,9 +40,10 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
-The `catalog` and `preset-plan` commands require the existing database and
-instance lock, open both read-only, and refuse missing, stale, or WAL-mode
-stores without creating a profile, running migrations, or detecting game paths.
+The `catalog`, `preset-plan` and `preset-rename-plan` commands require the
+existing database and instance lock, open both read-only, and refuse missing,
+stale, or WAL-mode stores without creating a profile, running migrations, or
+detecting game paths. The confirmed Preset rename uses the same prerequisites.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
@@ -62,6 +63,8 @@ before using the CLI against the same data directory.
 | `games` | None | Supported Games, detected paths, configured install paths |
 | `catalog` | Optional `--game CODE` | Known Game codes, configured-path flags, saved Preset IDs and recorded enabled Mod/Variant IDs |
 | `preset-plan` | `--game CODE --preset-id ID` | Preview recorded enabled and Variant states before and after a saved Preset |
+| `preset-rename-plan` | `--game CODE --preset-id ID --name NAME` | Read-only review of a saved Preset's new name |
+| `preset-rename` | `--game CODE --preset-id ID --name NAME --confirm-plan HEX` | Confirmed rename of the reviewed saved Preset |
 | `mods` | Optional `--game CODE` | Mods with enabled state, Variants, active selection |
 | `importer` | `--game CODE` | Installed version, installed Origin, Importer Pin |
 | `status` | None | All attention reports and `safeToProceed` |
@@ -148,6 +151,29 @@ Library files, or deployed Junctions are consistent. No detection, conflict
 scan, process inspection, deployment or mutation takes place. The output
 does not authorize or guarantee a future apply; applying remains a separate
 desktop operation with its own validation and recovery checks.
+
+## Rename a saved Preset
+
+```powershell
+gmm-cli preset-rename-plan --game gimi --preset-id 01ARZ3NDEKTSV4RRFFQ69G5FAV --name "New name"
+gmm-cli preset-rename --game gimi --preset-id 01ARZ3NDEKTSV4RRFFQ69G5FAV --name "New name" --confirm-plan REVIEWED_SHA256
+```
+
+Review the plan's resolved database, current Preset, normalized new name,
+`noOp` flag and `confirmationSha256`. Pass the reviewed digest to the second
+command with the same resolved profile, Game, ID and normalized name.
+Confirmation binds the database's path and filesystem identity, the current
+Preset record and its captured Mod/Variant IDs, and the requested name.
+The command refuses changed evidence, unavailable Presets and occupied names
+in the same Game. Names use the desktop's normalization and case-sensitive
+uniqueness. An unchanged normalized name succeeds with `changed: false`.
+
+The confirmed rename rechecks the current record inside a SQLite writer
+transaction and returns the saved Preset and `changed` flag. It edits only
+the Preset name, preserving all captured entries and other metadata. It
+never applies a Preset, checks deployment, cleans recovery records, creates
+a profile, or runs migrations. The confirmation describes current state and
+has no persisted history or one-time receipt.
 
 ## Inspect a GMM backup archive (Windows)
 

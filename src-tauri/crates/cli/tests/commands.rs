@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use gmm_cli::{run, Outcome};
 use gmm_lib::core::{Core, GameCode};
 use serde_json::Value;
-use sqlx::{Connection, SqlitePool};
+use sqlx::{Connection, Row, SqlitePool};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -428,6 +428,507 @@ async fn seed_preset_preview(env: &Fixture) -> (String, String) {
     core.close().await;
     drop(lock);
     (captured.id, empty.id)
+}
+
+async fn preset_rename_plan(env: &Fixture, id: &str, name: &str) -> Value {
+    result(
+        env.invoke(&[
+            "preset-rename-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            id,
+            "--name",
+            name,
+        ])
+        .await,
+    )
+}
+
+async fn preset_rename_confirm(env: &Fixture, id: &str, name: &str, digest: &str) -> Outcome {
+    env.invoke(&[
+        "preset-rename",
+        "--game",
+        "gimi",
+        "--preset-id",
+        id,
+        "--name",
+        name,
+        "--confirm-plan",
+        digest,
+    ])
+    .await
+}
+
+// Every logical row, including migrations and recovery/session bookkeeping.
+// SQLite changes page and journal bookkeeping during a successful update.
+async fn preset_rename_rows(env: &Fixture) -> BTreeMap<String, Vec<Vec<String>>> {
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let mut snapshot = BTreeMap::new();
+    for table in tables {
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+            .bind(&table)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let projection = columns
+            .iter()
+            .map(|column| format!("quote(\"{column}\")"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = sqlx::query(&format!("SELECT {projection} FROM \"{table}\""))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let mut rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| (0..columns.len()).map(|index| row.get(index)).collect())
+            .collect();
+        rows.sort();
+        snapshot.insert(table, rows);
+    }
+    pool.close().await;
+    snapshot
+}
+
+#[tokio::test]
+async fn preset_rename_changes_only_name_and_preserves_recorded_payloads() {
+    let env = Fixture::new();
+    let (id, _) = seed_preset_preview(&env).await;
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    for query in [
+        "INSERT INTO active_session (id, game_code, pid, started_at) VALUES (1, 'srmi', 42, '2026-01-01')",
+        "INSERT INTO settings (key, value) VALUES ('library.relocationJournal', '{}')",
+        "INSERT INTO presets (id, game_code, name, created_at) VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAY', 'srmi', 'Screen shot', '2026-01-01')",
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    std::fs::write(
+        env.data.join("library").join("payload"),
+        b"generated payload",
+    )
+    .unwrap();
+    let mut expected = preset_rename_rows(&env).await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let name = "\u{200b}\u{a0}Screen  \u{2003}shot\u{2060} ";
+    let plan = preset_rename_plan(&env, &id, name).await;
+    assert_eq!(plan["preset"]["id"], id);
+    assert_eq!(plan["preset"]["name"], "Captured");
+    assert_eq!(plan["newName"], "Screen shot");
+    assert_eq!(plan["noOp"], false);
+    assert_eq!(plan, preset_rename_plan(&env, &id, "Screen shot").await);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let renamed = result(preset_rename_confirm(&env, &id, name, digest).await);
+    let mut record = plan["preset"].clone();
+    record["name"] = Value::String("Screen shot".into());
+    assert_eq!(
+        renamed,
+        serde_json::json!({"preset": record, "changed": true})
+    );
+    let row = expected
+        .get_mut("presets")
+        .unwrap()
+        .iter_mut()
+        .find(|row| row[0] == format!("'{id}'"))
+        .unwrap();
+    row[2] = "'Screen shot'".into();
+    assert_eq!(preset_rename_rows(&env).await, expected);
+    let catalog = result(env.invoke(&["catalog", "--game", "gimi"]).await);
+    let catalog_record = catalog["games"][0]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["id"] == id)
+        .unwrap();
+    assert_eq!(catalog_record, &renamed["preset"]);
+    println!("generated rename plan: {plan}");
+    println!("generated rename readback: {renamed}");
+    println!("generated catalog readback: {catalog_record}");
+    let mut before = before;
+    let mut after = snapshot_with_lock(env.tmp.path(), true);
+    before.remove(Path::new("data/gmm.db"));
+    after.remove(Path::new("data/gmm.db"));
+    assert_eq!(before, after);
+
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert_eq!(
+        preset_rename_confirm(&env, &id, name, digest)
+            .await
+            .exit_code,
+        2
+    );
+    let no_op = preset_rename_plan(&env, &id, name).await;
+    assert_eq!(no_op["noOp"], true);
+    assert_eq!(
+        result(
+            preset_rename_confirm(
+                &env,
+                &id,
+                name,
+                no_op["confirmationSha256"].as_str().unwrap(),
+            )
+            .await
+        )["changed"],
+        false
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let case = preset_rename_plan(&env, &id, "screen shot").await;
+    assert_eq!(
+        case["noOp"], false,
+        "desktop names use case-sensitive uniqueness"
+    );
+    assert_eq!(
+        result(
+            preset_rename_confirm(
+                &env,
+                &id,
+                "screen shot",
+                case["confirmationSha256"].as_str().unwrap(),
+            )
+            .await
+        )["preset"]["name"],
+        "screen shot"
+    );
+    let reverse = preset_rename_plan(&env, &id, "Captured").await;
+    assert_eq!(
+        result(
+            preset_rename_confirm(
+                &env,
+                &id,
+                "Captured",
+                reverse["confirmationSha256"].as_str().unwrap(),
+            )
+            .await
+        )["preset"],
+        plan["preset"]
+    );
+    expected
+        .get_mut("presets")
+        .unwrap()
+        .iter_mut()
+        .find(|row| row[0] == format!("'{id}'"))
+        .unwrap()[2] = "'Captured'".into();
+    // Existing desktop callers still have the original Core method and
+    // desktop normalization/error semantics on this same generated store.
+    let core = Core::new_without_recovery(env.data.join("library"), &env.url)
+        .await
+        .unwrap();
+    assert!(matches!(
+        core.rename_preset(GameCode::Gimi, &id, " Empty ").await,
+        Err(gmm_lib::core::Error::PresetNameTaken { .. })
+    ));
+    core.rename_preset(GameCode::Gimi, &id, name).await.unwrap();
+    let desktop = core
+        .list_presets(GameCode::Gimi)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|preset| preset.id == id)
+        .unwrap();
+    assert_eq!(serde_json::to_value(desktop).unwrap(), renamed["preset"]);
+    core.rename_preset(GameCode::Gimi, &id, "Captured")
+        .await
+        .unwrap();
+    core.close().await;
+    assert_eq!(preset_rename_rows(&env).await, expected);
+}
+
+#[tokio::test]
+async fn preset_rename_refuses_wrong_record_profile_name_and_stale_entries() {
+    let env = Fixture::new();
+    let (id, other) = seed_preset_preview(&env).await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let plan = preset_rename_plan(&env, &id, "Renamed").await;
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    for (game, target, name) in [
+        ("srmi", id.as_str(), "Renamed"),
+        ("gimi", other.as_str(), "Renamed"),
+        ("gimi", "missing", "Renamed"),
+        ("gimi", id.as_str(), " Empty "),
+        ("gimi", id.as_str(), "Different"),
+        ("gimi", id.as_str(), "\u{200b}"),
+        ("gimi", id.as_str(), "control\nname"),
+    ] {
+        let refused = env
+            .invoke(&[
+                "preset-rename",
+                "--game",
+                game,
+                "--preset-id",
+                target,
+                "--name",
+                name,
+                "--confirm-plan",
+                digest,
+            ])
+            .await;
+        assert_eq!(refused.exit_code, 2, "{game} {target} {name:?}");
+    }
+    for (game, target, name) in [
+        ("srmi", id.as_str(), "Renamed"),
+        ("gimi", "missing", "Renamed"),
+        ("gimi", id.as_str(), " Empty "),
+        ("gimi", id.as_str(), "\u{200b}"),
+    ] {
+        assert_eq!(
+            env.invoke(&[
+                "preset-rename-plan",
+                "--game",
+                game,
+                "--preset-id",
+                target,
+                "--name",
+                name,
+            ])
+            .await
+            .exit_code,
+            2
+        );
+    }
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let copy = Fixture::new();
+    drop(gmm_lib::core::instance_lock::acquire(&copy.data).unwrap());
+    std::fs::copy(env.data.join("gmm.db"), copy.data.join("gmm.db")).unwrap();
+    let copied_before = snapshot_with_lock(copy.tmp.path(), true);
+    assert_eq!(
+        preset_rename_confirm(&copy, &id, "Renamed", digest)
+            .await
+            .exit_code,
+        2
+    );
+    assert_eq!(copied_before, snapshot_with_lock(copy.tmp.path(), true));
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query(
+        "UPDATE preset_entries SET active_variant_id = ? WHERE preset_id = ? AND mod_id = ?",
+    )
+    .bind(PREVIEW_RED)
+    .bind(&id)
+    .bind(PREVIEW_A)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let current = preset_rename_plan(&env, &id, "Renamed").await;
+    assert_eq!(plan["preset"], current["preset"], "same-count entry change");
+    assert_ne!(plan["confirmationSha256"], current["confirmationSha256"]);
+    assert_eq!(
+        preset_rename_confirm(&env, &id, "Renamed", digest)
+            .await
+            .exit_code,
+        2
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    // Replacing the generated database at the same spelling must also change
+    // the confirmation, even when the replacement has identical records.
+    let old_db = env.data.join("prior-generated.db");
+    std::fs::rename(env.data.join("gmm.db"), &old_db).unwrap();
+    std::fs::copy(&old_db, env.data.join("gmm.db")).unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let replacement = preset_rename_plan(&env, &id, "Renamed").await;
+    assert_eq!(current["preset"], replacement["preset"]);
+    assert_ne!(
+        current["confirmationSha256"],
+        replacement["confirmationSha256"]
+    );
+    assert_eq!(
+        preset_rename_confirm(
+            &env,
+            &id,
+            "Renamed",
+            current["confirmationSha256"].as_str().unwrap(),
+        )
+        .await
+        .exit_code,
+        2
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_rename_requires_existing_store_and_explicit_confirmation() {
+    let env = Fixture::new();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let digest = "0".repeat(64);
+    assert_eq!(
+        env.invoke(&[
+            "preset-rename",
+            "--game",
+            "gimi",
+            "--preset-id",
+            "missing",
+            "--name",
+            "New",
+        ])
+        .await
+        .exit_code,
+        1
+    );
+    assert_eq!(
+        env.invoke(&[
+            "preset-rename-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            "missing",
+            "--name",
+            "New",
+            "--confirm-plan",
+            &digest,
+        ])
+        .await
+        .exit_code,
+        1
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    for initialized in [false, true] {
+        if initialized {
+            drop(gmm_lib::core::instance_lock::acquire(&env.data).unwrap());
+        }
+        let before = snapshot_with_lock(env.tmp.path(), true);
+        assert_eq!(
+            env.invoke(&[
+                "preset-rename-plan",
+                "--game",
+                "gimi",
+                "--preset-id",
+                "missing",
+                "--name",
+                "New",
+            ])
+            .await
+            .exit_code,
+            2
+        );
+        assert_eq!(
+            preset_rename_confirm(&env, "missing", "New", &digest)
+                .await
+                .exit_code,
+            2
+        );
+        assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    }
+    let (id, _) = seed_preset_preview(&env).await;
+    let plan = preset_rename_plan(&env, &id, "New").await;
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let lock = gmm_lib::core::instance_lock::acquire_existing(&env.data).unwrap();
+    assert_eq!(
+        preset_rename_confirm(&env, &id, "New", digest)
+            .await
+            .exit_code,
+        2
+    );
+    drop(lock);
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let stale = preset_rename_confirm(&env, &id, "New", digest).await;
+    assert_eq!(stale.exit_code, 2);
+    assert!(stale.error.unwrap().message.contains("schema"));
+    let stale_plan = env
+        .invoke(&[
+            "preset-rename-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            &id,
+            "--name",
+            "New",
+        ])
+        .await;
+    assert_eq!(stale_plan.exit_code, 2);
+    assert!(stale_plan.error.unwrap().message.contains("schema"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let mut connection = sqlx::SqliteConnection::connect(&env.url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    connection.close().await.unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let wal = preset_rename_confirm(&env, &id, "New", digest).await;
+    assert_eq!(wal.exit_code, 2);
+    assert!(wal.error.unwrap().message.contains("rollback-journal"));
+    let wal_plan = env
+        .invoke(&[
+            "preset-rename-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            &id,
+            "--name",
+            "New",
+        ])
+        .await;
+    assert_eq!(wal_plan.exit_code, 2);
+    assert!(wal_plan.error.unwrap().message.contains("rollback-journal"));
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_rename_does_not_overwrite_a_competing_database_writer() {
+    use std::process::{Command, Stdio};
+    let env = Fixture::new();
+    let (id, _) = seed_preset_preview(&env).await;
+    let plan = preset_rename_plan(&env, &id, "Renamed").await;
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE presets SET name = 'Competing rename' WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    // The separate process opens the same generated profile. The raw writer
+    // deliberately does not hold GMM's instance lock.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gmm-cli"))
+        .args([
+            "--data-dir",
+            env.data.to_str().unwrap(),
+            "preset-rename",
+            "--game",
+            "gimi",
+            "--preset-id",
+            &id,
+            "--name",
+            "Renamed",
+            "--confirm-plan",
+            digest,
+        ])
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    writer.commit().await.unwrap();
+    pool.close().await;
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(outcome["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer current"));
+    let current = preset_rename_plan(&env, &id, "Renamed").await;
+    assert_eq!(current["preset"]["name"], "Competing rename");
 }
 
 #[tokio::test]
