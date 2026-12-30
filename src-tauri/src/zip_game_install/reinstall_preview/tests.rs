@@ -438,3 +438,34 @@ fn archive_choice_uncertain_after_create_preserves_exact_record_and_denies_repla
     );
     fixture.refuses_replay();
 }
+
+#[test]
+fn paired_reinstall_confirmation_keeps_original_v1_digest_serialization() {
+    let fixture = Fixture::with_mode(Mode::SaveOnly);
+    let backup = Source::open(&fixture.source).unwrap();
+    let original = Source::open(fixture.original.as_deref().unwrap()).unwrap();
+    let parent = Held::open(&fixture.parent).unwrap();
+    let stage = fixture.stage.file_name().unwrap().to_str().unwrap();
+    let attempt = fixture.attempt.file_name().unwrap().to_str().unwrap();
+    // Exact #586 tuple with source identities and owned hex digests, before
+    // sharing the calculation with the reader of an existing installation.
+    let bytes = serde_json::to_vec(&(
+        PAIRED_REINSTALL_SCOPE,
+        (&backup.path, backup.identity, sha256_hex(&backup.bytes)),
+        (
+            &original.path,
+            original.identity,
+            sha256_hex(&original.bytes),
+        ),
+        (&fixture.parent, parent.dir.identity),
+        &fixture.destination,
+        (stage, attempt),
+        "saves",
+        (
+            &["saves".to_owned()][..],
+            &["game.exe".to_owned(), "saves/slot.dat".to_owned()][..],
+        ),
+    ))
+    .unwrap();
+    assert_eq!(fixture.confirmation, sha256_hex(&bytes));
+}

@@ -4028,3 +4028,448 @@ fn archive_choice_cli_competing_confirmations_create_at_most_one_record() {
     assert_preserved(&before, &fixture.root);
     assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
 }
+
+fn paired_installed_args(child: &Path) -> [&str; 3] {
+    [
+        "zip-paired-installed-show",
+        "--installation",
+        child.to_str().unwrap(),
+    ]
+}
+
+#[test]
+fn paired_installed_show_requires_exact_child_and_no_mutation_options() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    let args = paired_installed_args(&child);
+    assert_eq!(fixture.unchanged(&args[..1], false, 1)["kind"], "other");
+    assert_eq!(fixture.unchanged(&args, true, 1)["kind"], "other");
+    for extra in [
+        vec!["--archive", "other.zip"],
+        vec!["--game-archive", "other.zip"],
+        vec!["--save-destination", "other"],
+        vec!["--candidate", "game.exe"],
+        vec!["--confirm-plan", ABC_SHA256],
+        vec!["--confirm"],
+        vec!["--dry-run"],
+        vec!["--allow-attention"],
+        vec!["--installation", child.to_str().unwrap()],
+    ] {
+        let mut command = args.to_vec();
+        command.extend(extra);
+        assert_eq!(fixture.unchanged(&command, false, 1)["kind"], "other");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn paired_installed_show_refuses_unsupported_platform_without_profile() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.unchanged(
+            &paired_installed_args(&reinstall_destination(&fixture)),
+            false,
+            2,
+        )["kind"],
+        "unsupportedPlatform"
+    );
+}
+
+#[cfg(windows)]
+fn restore_for_paired_view(
+    fixture: &Fixture,
+    game_entries: &[(&str, &[u8])],
+) -> (PathBuf, PathBuf, Value) {
+    let destination = reinstall_destination(fixture);
+    let original = fixture.root.join("original game.zip");
+    write_zip(&original, game_entries);
+    gmm_zip(
+        &fixture.source,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            ("save/deep/", b"", None),
+            ("save/deep/slot.EXE", b"abc", Some(ABC_SHA256)),
+            ("save/empty/", b"", None),
+            ("save/slot.dat", b"abc", Some(ABC_SHA256)),
+        ],
+    );
+    fs::write(fixture.root.join("external.dat"), b"preserve external").unwrap();
+    fs::write(
+        fixture.parent.join("old-backup.zip"),
+        b"preserve old backup",
+    )
+    .unwrap();
+    let relative = "wrapper/SaveRoot/new";
+    let preview = paired_review(fixture, &original, &destination, relative);
+    let args = paired_reinstall_args(
+        fixture,
+        &original,
+        &destination,
+        relative,
+        preview["confirmationSha256"].as_str().unwrap(),
+    );
+    let before = snapshot(&fixture.root);
+    let restored = response(fixture.command(&args, false).output().unwrap(), 0);
+    assert_eq!(restored["scope"], "pairedGmmSaveOnlyReinstallV1");
+    assert_eq!(restored["contentFiles"], preview["contentFiles"]);
+    assert_eq!(
+        restored["contentDirectories"],
+        preview["contentDirectories"]
+    );
+    assert_preserved(&before, &fixture.root);
+    (destination, original, preview)
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_installed_show_verifies_both_copies_and_literal_inventory_without_selection() {
+    for program in ["wrapper/SaveRoot/new-other/game.EXE", "wrapper/data.dat"] {
+        let fixture = Fixture::new();
+        let (child, original, preview) = restore_for_paired_view(
+            &fixture,
+            &[
+                (program, b"generated game"),
+                ("wrapper/__MACOSX/literal", b"kept"),
+            ],
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(child.join("zip-install-v1.json")).unwrap()).unwrap();
+        let eligible = if program.ends_with(".EXE") {
+            assert_eq!(receipt["preselected"], program);
+            json!([program])
+        } else {
+            assert!(receipt["preselected"].is_null());
+            json!([])
+        };
+        assert_eq!(
+            fs::read(child.join("archive.zip")).unwrap(),
+            fs::read(&original).unwrap()
+        );
+        assert_eq!(
+            fs::read(child.join("save-archive.zip")).unwrap(),
+            fs::read(&fixture.source).unwrap()
+        );
+
+        let view = fixture.unchanged(&paired_installed_args(&child), false, 0);
+        assert_eq!(view["scope"], "pairedGmmSaveOnlyReinstallV1");
+        assert_eq!(view["assessment"], "pairedInstallationVerified");
+        assert_eq!(view["installation"], json!(child));
+        assert_eq!(view["recordedGameSourcePath"], receipt["source_path"]);
+        assert_eq!(
+            view["recordedSaveSourcePath"],
+            receipt["save_import"]["imported"]["source_path"]
+        );
+        assert_eq!(
+            view["retainedGameArchivePath"],
+            json!(child.join("archive.zip"))
+        );
+        assert_eq!(
+            view["retainedSaveArchivePath"],
+            json!(child.join("save-archive.zip"))
+        );
+        assert_eq!(view["originalGameSha256"], preview["originalGameSha256"]);
+        assert_eq!(
+            view["saveArchiveSha256"],
+            preview["archive"]["archiveSha256"]
+        );
+        assert_eq!(view["manifestVersion"], 1);
+        assert_eq!(view["saveDestinationRelative"], "wrapper/SaveRoot/new");
+        assert_eq!(view["contentFiles"], preview["contentFiles"]);
+        assert_eq!(view["contentDirectories"], preview["contentDirectories"]);
+        let mut game_files = ["wrapper/__MACOSX/literal", program];
+        game_files.sort_unstable();
+        assert_eq!(view["gameFiles"], json!(game_files));
+        assert_eq!(
+            view["importedSaveFiles"],
+            json!([
+                "wrapper/SaveRoot/new/deep/slot.EXE",
+                "wrapper/SaveRoot/new/slot.dat"
+            ])
+        );
+        assert_eq!(view["candidates"], eligible);
+        assert_eq!(
+            view["excludedSaveCandidates"],
+            json!(["wrapper/SaveRoot/new/deep/slot.EXE"])
+        );
+        assert!(view["selected"].is_null());
+        assert_eq!(view["selectionState"], "unavailable");
+        for key in [
+            "readOnly",
+            "payloadVerified",
+            "receiptReopened",
+            "attemptMatched",
+        ] {
+            assert_eq!(view[key], true, "{key}");
+        }
+        for key in [
+            "historicalIdentityVerified",
+            "actionable",
+            "selectionSupported",
+            "playSupported",
+            "replayAuthority",
+            "restoreAuthority",
+            "removalAuthority",
+        ] {
+            assert_eq!(view[key], false, "{key}");
+        }
+        for key in ["compatibility", "saveOrigin", "currentSaveState"] {
+            assert_eq!(view[key], "unknown", "{key}");
+        }
+        for key in ["sessionState", "completionEvidence", "originalSourceState"] {
+            assert_eq!(view[key], "notAssessed", "{key}");
+        }
+        assert_eq!(view["externalSaveAccess"], "notAccessed");
+        assert_eq!(
+            fixture.show(&child, 2)["kind"],
+            "zipInstallationUnsupported"
+        );
+        assert_eq!(
+            fixture.unchanged(&archive_installed_args(&child), false, 2)["kind"],
+            "zipInstallationUnsupported"
+        );
+        for command in ["zip-select-plan", "zip-archive-select-plan"] {
+            assert_eq!(
+                fixture.unchanged(
+                    &[
+                        command,
+                        "--installation",
+                        child.to_str().unwrap(),
+                        "--candidate",
+                        "wrapper/SaveRoot/new/deep/slot.EXE",
+                    ],
+                    false,
+                    2
+                )["kind"],
+                "zipInstallationUnsupported"
+            );
+        }
+        // Source paths are recorded descriptions. The same result must come
+        // only from the retained copies, even after both originals are moved.
+        fs::rename(&original, fixture.root.join("retained original.zip")).unwrap();
+        fs::rename(&fixture.source, fixture.root.join("retained save.zip")).unwrap();
+        assert_eq!(
+            fixture.unchanged(&paired_installed_args(&child), false, 0),
+            view
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_installed_show_refuses_changed_copies_receipt_payload_and_claim_without_writes() {
+    for fault in [
+        "missingGame",
+        "missingSave",
+        "substitutedGame",
+        "substitutedSave",
+        "swappedCopies",
+        "gameAlias",
+        "saveAlias",
+        "receipt",
+        "receiptSchema",
+        "receiptSource",
+        "unsafeDestination",
+        "forgedSaveSelection",
+        "missingReceipt",
+        "gamePayload",
+        "savePayload",
+        "extraPayload",
+        "missingPayload",
+        "candidateIdentity",
+        "attempt",
+        "missingAttempt",
+        "remainingStage",
+        "selection",
+    ] {
+        let fixture = Fixture::new();
+        let (child, original, preview) =
+            restore_for_paired_view(&fixture, &[("wrapper/game.exe", b"game")]);
+        let game_copy = child.join("archive.zip");
+        let save_copy = child.join("save-archive.zip");
+        let receipt = child.join("zip-install-v1.json");
+        let content = child.join("content");
+        let original_before = fs::read(&original).unwrap();
+        let save_before = fs::read(&fixture.source).unwrap();
+        let expected = match fault {
+            "missingGame" | "missingSave" => {
+                let copy = if fault == "missingGame" {
+                    &game_copy
+                } else {
+                    &save_copy
+                };
+                fs::rename(copy, fixture.root.join("retained copy.zip")).unwrap();
+                "zipReceiptStale"
+            }
+            "substitutedGame" => {
+                let substitute = fixture.root.join("other game.zip");
+                write_zip(&substitute, &[("wrapper/game.exe", b"different game")]);
+                fs::write(&game_copy, fs::read(substitute).unwrap()).unwrap();
+                "zipReceiptStale"
+            }
+            "substitutedSave" => {
+                let other = Fixture::new();
+                generated_save_backup(&other);
+                fs::write(&save_copy, fs::read(&other.source).unwrap()).unwrap();
+                "zipReceiptStale"
+            }
+            "swappedCopies" => {
+                fs::write(&game_copy, &save_before).unwrap();
+                fs::write(&save_copy, &original_before).unwrap();
+                "zipReceiptStale"
+            }
+            "gameAlias" | "saveAlias" => {
+                let copy = if fault == "gameAlias" {
+                    &game_copy
+                } else {
+                    &save_copy
+                };
+                let retained = fixture.root.join("retained aliased copy.zip");
+                fs::rename(copy, &retained).unwrap();
+                fs::hard_link(&retained, copy).unwrap();
+                "zipReceiptUnreadable"
+            }
+            "receipt" => {
+                fs::write(&receipt, b"invalid JSON").unwrap();
+                "zipReceiptMalformed"
+            }
+            "receiptSchema" => {
+                let bytes = fs::read(&receipt).unwrap();
+                let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+                value["unexpected"] = json!(true);
+                fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+                "zipReceiptMalformed"
+            }
+            "receiptSource" | "unsafeDestination" | "forgedSaveSelection" => {
+                // Preserve writer field order using a single textual replacement.
+                let value = fs::read_to_string(&receipt).unwrap();
+                let (from, to, kind) = match fault {
+                    "receiptSource" => {
+                        ("original game.zip", "different name.zip", "zipReceiptStale")
+                    }
+                    "unsafeDestination" => {
+                        ("wrapper/SaveRoot/new", "../outside", "zipReceiptMalformed")
+                    }
+                    _ => (
+                        "\"preselected\":\"wrapper/game.exe\"",
+                        "\"preselected\":\"wrapper/SaveRoot/new/deep/slot.EXE\"",
+                        "zipReceiptStale",
+                    ),
+                };
+                let changed = value.replace(from, to);
+                assert_ne!(value, changed);
+                fs::write(&receipt, changed).unwrap();
+                kind
+            }
+            "missingReceipt" => {
+                fs::rename(&receipt, fixture.root.join("retained receipt.json")).unwrap();
+                "zipReceiptMissing"
+            }
+            "gamePayload" | "savePayload" => {
+                let file = if fault == "gamePayload" {
+                    "wrapper/game.exe"
+                } else {
+                    "wrapper/SaveRoot/new/slot.dat"
+                };
+                fs::write(content.join(file), b"changed").unwrap();
+                "zipReceiptStale"
+            }
+            "extraPayload" => {
+                fs::write(content.join("extra.dat"), b"extra").unwrap();
+                "zipReceiptStale"
+            }
+            "missingPayload" => {
+                fs::rename(
+                    content.join("wrapper/SaveRoot/new/slot.dat"),
+                    fixture.root.join("retained slot.dat"),
+                )
+                .unwrap();
+                "zipReceiptStale"
+            }
+            "candidateIdentity" => {
+                let path = content.join("wrapper/game.exe");
+                fs::rename(&path, fixture.root.join("retained game.exe")).unwrap();
+                fs::write(path, b"game").unwrap();
+                "zipReceiptStale"
+            }
+            "attempt" => {
+                fs::write(reviewed_path(&preview, "attemptPath"), b"wrong claim").unwrap();
+                "zipReceiptStale"
+            }
+            "missingAttempt" => {
+                fs::rename(
+                    reviewed_path(&preview, "attemptPath"),
+                    fixture.root.join("retained claim"),
+                )
+                .unwrap();
+                "zipReceiptUnreadable"
+            }
+            "remainingStage" => {
+                fs::create_dir(reviewed_path(&preview, "stagePath")).unwrap();
+                "zipReceiptStale"
+            }
+            "selection" => {
+                fs::write(child.join("zip-selection-v1.json"), b"unrelated record").unwrap();
+                "zipReceiptStale"
+            }
+            _ => unreachable!(),
+        };
+        let error = fixture.unchanged(&paired_installed_args(&child), false, 2);
+        assert_eq!(error["kind"], expected, "{fault}: {error}");
+        assert_eq!(fs::read(&original).unwrap(), original_before);
+        assert_eq!(fs::read(&fixture.source).unwrap(), save_before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_installed_show_refuses_full_plain_and_unpublished_routes() {
+    let fixture = Fixture::new();
+    generated_full_backup(&fixture, false);
+    let child = reinstall_destination(&fixture);
+    let preview = restore_for_archive_view(&fixture, &child);
+    assert_eq!(
+        fixture.unchanged(&paired_installed_args(&child), false, 2)["kind"],
+        "zipInstallationUnsupported"
+    );
+    assert_eq!(
+        fixture.unchanged(&archive_installed_args(&child), false, 0)["assessment"],
+        "archiveInstallationVerified"
+    );
+    let stage = reviewed_path(&preview, "stagePath");
+    fs::rename(&child, &stage).unwrap();
+    assert_eq!(
+        fixture.unchanged(&paired_installed_args(&stage), false, 2)["kind"],
+        "zipInstallationPathRejected"
+    );
+    assert_eq!(
+        fixture.unchanged(&paired_installed_args(&child), false, 2)["kind"],
+        "zipInstallationMissing"
+    );
+
+    let fixture = Fixture::new();
+    write_zip(&fixture.source, &[("game.exe", b"abc")]);
+    let plan = fixture.plan(&fixture.parent, &[], 0);
+    let output = response(
+        fixture
+            .command(
+                &fixture.install_args(
+                    plan["installId"].as_str().unwrap(),
+                    plan["confirmationSha256"].as_str().unwrap(),
+                ),
+                false,
+            )
+            .output()
+            .unwrap(),
+        0,
+    );
+    let child = PathBuf::from(output["installation"].as_str().unwrap());
+    assert_eq!(
+        fixture.unchanged(&paired_installed_args(&child), false, 2)["kind"],
+        "zipInstallationUnsupported"
+    );
+    assert_eq!(fixture.show(&child, 0)["selected"], "game.exe");
+}

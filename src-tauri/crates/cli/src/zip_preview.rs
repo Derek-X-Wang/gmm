@@ -19,7 +19,7 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
             "GMM reinstall preview requires Windows and local NTFS paths."
         } else if args.command == "zip-reinstall" {
             "GMM reinstall requires Windows and local NTFS paths."
-        } else if args.command == "zip-archive-installed-show" {
+        } else if matches!(args.command.as_str(), "zip-archive-installed-show" | "zip-paired-installed-show") {
             "GMM restored installation inspection requires Windows and local NTFS paths."
         } else if args.command == "zip-show" {
             "Ordinary ZIP installation receipt inspection requires Windows and local NTFS paths."
@@ -51,6 +51,9 @@ pub(super) fn execute(args: &Args) -> CommandResult<Value> {
     }
     if args.command == "zip-archive-installed-show" {
         return archive_installed(Path::new(args.value("--installation")));
+    }
+    if args.command == "zip-paired-installed-show" {
+        return paired_installed(Path::new(args.value("--installation")));
     }
     if matches!(
         args.command.as_str(),
@@ -292,6 +295,21 @@ fn archive_view_json(
         "archiveSelectionVerified"
     });
     result["readOnly"] = json!(read_only);
+    archive_consistency_fields(&mut result);
+    let unset = result["selected"].is_null();
+    result["selectionState"] = json!(if unset { "unset" } else { "recorded" });
+    result["selectionSupported"] = json!(
+        unset
+            && result["candidates"]
+                .as_array()
+                .is_some_and(|paths| !paths.is_empty())
+    );
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn archive_consistency_fields(result: &mut Value) {
+    use serde_json::json;
     result["receiptReopened"] = json!(true);
     result["payloadVerified"] = json!(true);
     result["provenance"] = json!("artifactAndMatchingReceipt");
@@ -301,14 +319,6 @@ fn archive_view_json(
     result["originalSourceState"] = json!("notAssessed");
     result["candidateAssessment"] = json!("eligiblePathsOnly");
     result["actionable"] = json!(false);
-    let unset = result["selected"].is_null();
-    result["selectionState"] = json!(if unset { "unset" } else { "recorded" });
-    result["selectionSupported"] = json!(
-        unset
-            && result["candidates"]
-                .as_array()
-                .is_some_and(|paths| !paths.is_empty())
-    );
     result["playSupported"] = json!(false);
     result["replayAuthority"] = json!(false);
     result["currentSaveState"] = json!("unknown");
@@ -316,6 +326,35 @@ fn archive_view_json(
     result["sessionState"] = json!("notAssessed");
     result["externalSaveAccess"] = json!("notAccessed");
     result["removalAuthority"] = json!(false);
+}
+
+#[cfg(windows)]
+fn paired_installed(path: &std::path::Path) -> CommandResult<Value> {
+    use gmm_lib::zip_game_install::inspect_paired_installed;
+    use serde_json::json;
+    use SurfaceFailureKind::*;
+
+    if !full_dos_path(path) {
+        return Err(receipt_error(ZipInstallationPathRejected));
+    }
+    let view = inspect_paired_installed(path).map_err(|error| {
+        let message = match error.kind {
+            ZipInstallationUnsupported => "Choose the exact new folder from a confirmed paired save-only reinstall.",
+            ZipInstallationPathRejected | ZipInstallationMissing | ZipInstallationUnavailable => return receipt_error(error.kind),
+            ZipReceiptMissing => "The installation receipt is missing. Preserve the folder, both archives and attempt.",
+            _ => "The paired folder, both retained archives, receipt, attempt or literal payload could not be verified together. Preserve the reviewed paths and close any writer before another inspection.",
+        };
+        error.map_message(|_| message.into())
+    })?;
+    let mut result = serde_json::to_value(view).map_err(|_| receipt_error(ZipReceiptUnreadable))?;
+    archive_consistency_fields(&mut result);
+    result["assessment"] = json!("pairedInstallationVerified");
+    result["readOnly"] = json!(true);
+    result["saveAssessment"] = json!("explicitRelativePlacement");
+    result["saveOrigin"] = json!("unknown");
+    result["selectionState"] = json!("unavailable");
+    result["selectionSupported"] = json!(false);
+    result["restoreAuthority"] = json!(false);
     Ok(result)
 }
 

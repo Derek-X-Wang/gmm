@@ -11,8 +11,8 @@ pub(crate) mod archive_copy;
 mod archive_inspection;
 mod archive_installed;
 pub use archive_installed::{
-    inspect_archive_installed, plan_archive_selection, select_archive_confirmed,
-    ArchiveInstalledView, ArchiveSelectionReview,
+    inspect_archive_installed, inspect_paired_installed, plan_archive_selection,
+    select_archive_confirmed, ArchiveInstalledView, ArchiveSelectionReview, PairedInstalledView,
 };
 mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
