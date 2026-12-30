@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
 use super::super::windows_files;
+mod acknowledgements;
 mod native;
 mod terminal_records;
 #[path = "../../../tests/support/windows_process.rs"]

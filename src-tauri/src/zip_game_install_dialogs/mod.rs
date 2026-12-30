@@ -20,7 +20,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
-use crate::zip_game_install::{self, InstallationView, PlayReservation, PlaySessions};
+use crate::zip_game_install::{
+    self, InstallationView, PlayAcknowledgement, PlayReservation, PlaySessions,
+};
 
 // Callback-based archive-copy backend only. No native dialog or command
 // registration for this operation.
@@ -91,6 +93,29 @@ pub async fn reserve_play<R: Runtime>(
     .map_err(|error| CommandError::other(format!("ZIP Play reservation task failed: {error}")))?
 }
 
+/// Unregistered application entry for one deliberate Play request. The
+/// current shared core requests no execution. A lost worker reply is an
+/// ambiguous attempt, never permission for a replay or a historical answer.
+#[allow(dead_code)]
+pub(crate) async fn request_play<R: Runtime>(
+    window: &WebviewWindow<R>,
+    installation: &InstallationView,
+    sessions: &PlaySessions,
+) -> PlayAcknowledgement {
+    let window = window.clone();
+    let installation = installation.clone();
+    let sessions = sessions.clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        Flow::begin(NativeDialogs(&window), &ACTIVE)?.request_play(&installation, &sessions)
+    })
+    .await
+    {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => PlayAcknowledgement::ambiguous(error.message),
+        Err(_) => PlayAcknowledgement::lost_reply(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ticket {
     window: usize,
@@ -152,6 +177,15 @@ impl<'a, D: Dialogs> Flow<'a, D> {
     ) -> CommandResult<PlayReservation> {
         self.check_window()?;
         sessions.reserve_play(installation)
+    }
+
+    fn request_play(
+        self,
+        installation: &InstallationView,
+        sessions: &PlaySessions,
+    ) -> CommandResult<PlayAcknowledgement> {
+        self.check_window()?;
+        Ok(sessions.request_play(installation))
     }
 
     fn ask(&mut self, prompt: Prompt) -> CommandResult<Answer> {

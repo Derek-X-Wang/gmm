@@ -971,3 +971,45 @@ fn play_reservation_is_separate_from_install_and_choose_and_opens_no_prompt() {
     assert!(claim.try_exists().unwrap());
     fixture.assert_preserved(1);
 }
+
+#[test]
+fn play_request_reports_no_execution_and_never_replays_a_lost_reply() {
+    let fixture = Fixture::new(&[("game.exe", b"generated inert bytes")]);
+    let installed = fixture.install();
+    let sessions = PlaySessions::default();
+    let result = Flow::begin(
+        Fake::new(|_, _| panic!("explicit Play must not open a picker")),
+        &fixture.gate,
+    )
+    .unwrap()
+    .request_play(&installed, &sessions)
+    .unwrap();
+    assert_eq!(
+        result,
+        PlayAcknowledgement::NoExecutionRequested {
+            selected: "game.exe".to_owned(),
+        }
+    );
+    // This fake worker flow exercises only the no-execution application
+    // boundary. A lost result does not replay the explicit interaction.
+    assert!(matches!(
+        PlayAcknowledgement::lost_reply(),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert!(matches!(
+        Flow::begin(
+            Fake::new(|_, _| panic!("a replay must not open a picker")),
+            &fixture.gate,
+        )
+        .unwrap()
+        .request_play(&installed, &sessions)
+        .unwrap(),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    drop(sessions);
+    let root = installed.installation();
+    assert!(root.join("zip-play-pending-v1.json").try_exists().unwrap());
+    assert!(root.join("zip-play-terminal-v1.json").try_exists().unwrap());
+    assert!(!root.join("zip-play-start-v1.json").try_exists().unwrap());
+    fixture.assert_preserved(1);
+}
