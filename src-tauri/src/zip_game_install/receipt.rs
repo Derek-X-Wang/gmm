@@ -129,7 +129,7 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-fn candidates(content: &AnchoredDir, tree: &Tree) -> Result<Vec<Candidate>> {
+pub(super) fn candidates(content: &AnchoredDir, tree: &Tree) -> Result<Vec<Candidate>> {
     tree.files
         .iter()
         .filter(|file| is_exe(&file.path))
@@ -245,7 +245,13 @@ pub(super) fn stage_full_archive(
 /// The reader already verified every entry, including explicit parents.
 /// Strip exactly the game root and create every entry once, using those bytes.
 fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Result<Tree> {
-    let entries = verified
+    stage_payload(content, archive_game_entries(verified)?)
+}
+
+pub(super) fn archive_game_entries(
+    verified: &VerifiedArchive,
+) -> Result<BTreeMap<String, &Payload>> {
+    verified
         .payload()
         .iter()
         .filter(|(path, payload)| !(path.as_str() == "game" && **payload == Payload::Directory))
@@ -257,8 +263,7 @@ fn stage_archive_game(content: &AnchoredDir, verified: &VerifiedArchive) -> Resu
                 payload,
             ))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    stage_payload(content, entries)
+        .collect()
 }
 
 pub(super) fn stage_payload(
