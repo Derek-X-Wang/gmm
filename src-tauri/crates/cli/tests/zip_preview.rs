@@ -2942,8 +2942,11 @@ fn archive_installed_show_reads_literal_full_reinstall_and_filters_save_exes() {
         assert_eq!(result["compatibility"], "unknown");
         assert_eq!(result["candidateAssessment"], "eligiblePathsOnly");
         assert_eq!(result["selected"], Value::Null);
-        assert_eq!(result["selectionState"], "unavailable");
-        assert_eq!(result["selectionSupported"], false);
+        assert_eq!(result["selectionState"], "unset");
+        assert_eq!(
+            result["selectionSupported"],
+            matches!(route, "sole" | "multiple")
+        );
         assert_eq!(result["playSupported"], false);
         assert_eq!(result["removalAuthority"], false);
         assert_eq!(
@@ -3258,4 +3261,341 @@ fn archive_installed_show_refuses_plain_staged_and_unsafe_paths() {
         fixture.unchanged(&archive_installed_args(&child), false, 2)["kind"],
         "zipInstallationMissing"
     );
+}
+
+fn archive_choice_plan_args<'a>(child: &'a Path, candidate: &'a str) -> [&'a str; 5] {
+    [
+        "zip-archive-select-plan",
+        "--installation",
+        child.to_str().unwrap(),
+        "--candidate",
+        candidate,
+    ]
+}
+
+fn archive_choice_args<'a>(child: &'a Path, candidate: &'a str, digest: &'a str) -> [&'a str; 7] {
+    [
+        "zip-archive-select",
+        "--installation",
+        child.to_str().unwrap(),
+        "--candidate",
+        candidate,
+        "--confirm-plan",
+        digest,
+    ]
+}
+
+#[test]
+fn archive_choice_commands_require_explicit_candidate_confirmation_and_no_profile() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    let plan = archive_choice_plan_args(&child, "game.exe");
+    let apply = archive_choice_args(&child, "game.exe", ABC_SHA256);
+    for args in [
+        &plan[..3],
+        &apply[..5],
+        &archive_choice_args(&child, "game.exe", "bad")[..],
+    ] {
+        assert_eq!(fixture.unchanged(args, false, 1)["kind"], "other");
+    }
+    for args in [&plan[..], &apply[..]] {
+        assert_eq!(fixture.unchanged(args, true, 1)["kind"], "other");
+        for flag in ["--confirm", "--dry-run", "--allow-attention"] {
+            let mut invalid = args.to_vec();
+            invalid.push(flag);
+            assert_eq!(fixture.unchanged(&invalid, false, 1)["kind"], "other");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn archive_choice_commands_refuse_unsupported_platform_without_profile() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    for args in [
+        &archive_choice_plan_args(&child, "game.exe")[..],
+        &archive_choice_args(&child, "game.exe", ABC_SHA256)[..],
+    ] {
+        assert_eq!(
+            fixture.unchanged(args, false, 2)["kind"],
+            "unsupportedPlatform"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_choice_cli_records_only_explicit_eligible_choice_and_preserves_restore() {
+    for sole in [true, false] {
+        let fixture = Fixture::new();
+        let child = reinstall_destination(&fixture);
+        if sole {
+            gmm_zip(
+                &fixture.source,
+                1,
+                "game_and_save",
+                Some("game"),
+                Some("game/saves"),
+                &[
+                    ("game/", b"", None),
+                    ("game/game.exe", b"abc", Some(ABC_SHA256)),
+                    ("game/saves/", b"", None),
+                    ("game/saves/slot.exe", b"abc", Some(ABC_SHA256)),
+                ],
+            );
+        } else {
+            generated_full_backup(&fixture, true);
+        }
+        let external = fixture.root.join("untouched-external.dat");
+        fs::write(&external, b"keep external").unwrap();
+        restore_for_archive_view(&fixture, &child);
+        let view = fixture.unchanged(&archive_installed_args(&child), false, 0);
+        assert_eq!(view["selected"], Value::Null);
+        assert_eq!(
+            view["candidates"].as_array().unwrap().len(),
+            if sole { 1 } else { 2 }
+        );
+        let candidate = if sole { "game.exe" } else { "wrapper/b.exe" };
+        let plan = fixture.unchanged(&archive_choice_plan_args(&child, candidate), false, 0);
+        assert_eq!(plan["scope"], "fullGmmArchiveInitialSelectionV1");
+        assert_eq!(plan["candidate"], candidate);
+        assert_eq!(plan["readOnly"], true);
+        assert_eq!(plan["requiresConfirmation"], true);
+        assert_eq!(plan["playSupported"], false);
+        assert_eq!(plan["removalAuthority"], false);
+        let digest = plan["confirmationSha256"].as_str().unwrap();
+        assert_eq!(
+            fixture.unchanged(
+                &archive_choice_args(&child, candidate, ABC_SHA256),
+                false,
+                2
+            )["kind"],
+            "zipPlanChanged"
+        );
+        let before = snapshot(&fixture.root);
+        let result = response(
+            fixture
+                .command(&archive_choice_args(&child, candidate, digest), false)
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_eq!(result["assessment"], "archiveSelectionVerified");
+        assert_eq!(result["selected"], candidate);
+        assert_eq!(result["selectionState"], "recorded");
+        assert_eq!(result["selectionSupported"], false);
+        assert_eq!(result["readOnly"], false);
+        assert_eq!(result["playSupported"], false);
+        assert_eq!(result["removalAuthority"], false);
+        assert_eq!(result["actionable"], false);
+        assert_preserved(&before, &fixture.root);
+        assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
+        assert!(child.join("zip-archive-selection-v1.json").is_file());
+        assert!(!child.join("zip-selection-v1.json").exists());
+        let observed = fixture.unchanged(&archive_installed_args(&child), false, 0);
+        assert_eq!(observed["selected"], candidate);
+        assert_eq!(observed["readOnly"], true);
+        assert_eq!(
+            fixture.unchanged(&archive_choice_plan_args(&child, candidate), false, 2)["kind"],
+            "zipSelectionOccupied"
+        );
+        assert_eq!(
+            fixture.unchanged(&archive_choice_args(&child, candidate, digest), false, 2)["kind"],
+            "zipSelectionOccupied"
+        );
+        assert_eq!(
+            fixture.show(&child, 2)["kind"],
+            "zipInstallationUnsupported"
+        );
+        assert_eq!(
+            fixture.unchanged(
+                &[
+                    "zip-select-plan",
+                    "--installation",
+                    child.to_str().unwrap(),
+                    "--candidate",
+                    candidate
+                ],
+                false,
+                2
+            )["kind"],
+            "zipInstallationUnsupported"
+        );
+        if sole {
+            let marker = child.join("zip-archive-selection-v1.json");
+            let mut record: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+            record["candidate"]["path"] = json!("saves/slot.exe");
+            fs::write(&marker, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert_eq!(
+                fixture.unchanged(&archive_installed_args(&child), false, 2)["kind"],
+                "zipReceiptStale"
+            );
+            assert_eq!(
+                fixture.unchanged(
+                    &archive_choice_plan_args(&child, "saves/slot.exe"),
+                    false,
+                    2
+                )["kind"],
+                "zipReceiptStale"
+            );
+            fs::write(&marker, b"{").unwrap();
+            assert_eq!(
+                fixture.unchanged(&archive_choice_args(&child, candidate, digest), false, 2)
+                    ["kind"],
+                "zipReceiptMalformed"
+            );
+            assert_preserved(&before, &fixture.root);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_choice_cli_rejects_save_fallback_stale_bytes_and_occupied_alias() {
+    for fault in [
+        "saveOnlyExe",
+        "staleNonExeIdentity",
+        "changedPayload",
+        "occupiedAlias",
+    ] {
+        let fixture = Fixture::new();
+        let child = reinstall_destination(&fixture);
+        if fault == "saveOnlyExe" {
+            gmm_zip(
+                &fixture.source,
+                1,
+                "game_and_save",
+                Some("game"),
+                Some("game/saves"),
+                &[
+                    ("game/", b"", None),
+                    ("game/saves/", b"", None),
+                    ("game/saves/slot.exe", b"abc", Some(ABC_SHA256)),
+                ],
+            );
+        } else {
+            generated_full_backup(&fixture, true);
+        }
+        restore_for_archive_view(&fixture, &child);
+        if fault == "saveOnlyExe" {
+            assert_eq!(
+                fixture.unchanged(&archive_installed_args(&child), false, 0)["selected"],
+                Value::Null
+            );
+            for candidate in [
+                "saves/slot.exe",
+                "SAVES/slot.exe",
+                "saves/../saves/slot.exe",
+            ] {
+                assert_eq!(
+                    fixture.unchanged(&archive_choice_plan_args(&child, candidate), false, 2)
+                        ["kind"],
+                    "zipReceiptStale"
+                );
+                assert_eq!(
+                    fixture.unchanged(
+                        &archive_choice_args(&child, candidate, ABC_SHA256),
+                        false,
+                        2
+                    )["kind"],
+                    "zipReceiptStale"
+                );
+            }
+            continue;
+        }
+        let candidate = "wrapper/a.exe";
+        let plan = fixture.unchanged(&archive_choice_plan_args(&child, candidate), false, 0);
+        let digest = plan["confirmationSha256"].as_str().unwrap();
+        let expected = match fault {
+            "staleNonExeIdentity" => {
+                let data = child.join("content/wrapper/desktop.ini");
+                let bytes = fs::read(&data).unwrap();
+                fs::rename(&data, fixture.root.join("retained-original-data")).unwrap();
+                fs::write(&data, bytes).unwrap();
+                // The literal archive view can still match; the review binds current native identity.
+                assert_eq!(
+                    fixture.unchanged(&archive_installed_args(&child), false, 0)["payloadVerified"],
+                    true
+                );
+                "zipPlanChanged"
+            }
+            "changedPayload" => {
+                fs::write(child.join("content/wrapper/saves/slot.dat"), b"changed").unwrap();
+                "zipReceiptStale"
+            }
+            "occupiedAlias" => {
+                fs::write(
+                    child.join("ZIP-ARCHIVE-SELECTION-V1.JSON"),
+                    b"keep occupied alias",
+                )
+                .unwrap();
+                "zipReceiptStale"
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            fixture.unchanged(&archive_choice_args(&child, candidate, digest), false, 2)["kind"],
+            expected
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_choice_cli_competing_confirmations_create_at_most_one_record() {
+    let fixture = Fixture::new();
+    let child = reinstall_destination(&fixture);
+    generated_full_backup(&fixture, true);
+    restore_for_archive_view(&fixture, &child);
+    let before = snapshot(&fixture.root);
+    let mut processes = Vec::new();
+    for candidate in ["wrapper/a.exe", "wrapper/b.exe"] {
+        let plan = fixture.unchanged(&archive_choice_plan_args(&child, candidate), false, 0);
+        processes.push((candidate, plan));
+    }
+    let children: Vec<_> = processes
+        .iter()
+        .map(|(candidate, plan)| {
+            fixture
+                .command(
+                    &archive_choice_args(
+                        &child,
+                        candidate,
+                        plan["confirmationSha256"].as_str().unwrap(),
+                    ),
+                    false,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut successes = Vec::new();
+    for child in children {
+        let result = child.wait_with_output().unwrap();
+        if result.status.success() {
+            successes.push(response(result, 0)["selected"].clone());
+        } else {
+            let error = response(result, 2);
+            assert!(
+                matches!(
+                    error["kind"].as_str().unwrap(),
+                    "zipSelectionOccupied"
+                        | "zipSelectionUncertain"
+                        | "zipReceiptStale"
+                        | "zipReceiptUnreadable"
+                ),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(successes.len(), 1);
+    assert_eq!(
+        fixture.unchanged(&archive_installed_args(&child), false, 0)["selected"],
+        successes[0]
+    );
+    assert_preserved(&before, &fixture.root);
+    assert_eq!(snapshot(&fixture.root).len(), before.len() + 1);
 }
