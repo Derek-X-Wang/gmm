@@ -982,8 +982,11 @@ fn play_request_reports_no_execution_and_never_replays_a_lost_reply() {
         &fixture.gate,
     )
     .unwrap()
-    .request_play(&installed, &sessions)
-    .unwrap();
+    .request_play(
+        &installed,
+        &sessions,
+        Some(QualifiedPlayAdapter::NoExecutionFixture),
+    );
     assert_eq!(
         result,
         PlayAcknowledgement::NoExecutionRequested {
@@ -1002,12 +1005,119 @@ fn play_request_reports_no_execution_and_never_replays_a_lost_reply() {
             &fixture.gate,
         )
         .unwrap()
-        .request_play(&installed, &sessions)
-        .unwrap(),
+        .request_play(&installed, &sessions, None),
         PlayAcknowledgement::Ambiguous { .. }
     ));
     drop(sessions);
     let root = installed.installation();
+    assert!(root.join("zip-play-pending-v1.json").try_exists().unwrap());
+    assert!(root.join("zip-play-terminal-v1.json").try_exists().unwrap());
+    assert!(!root.join("zip-play-start-v1.json").try_exists().unwrap());
+    fixture.assert_preserved(1);
+}
+
+#[test]
+fn play_preflight_busy_closed_and_changed_window_leave_no_witness() {
+    struct ChangedWindow {
+        reads: Cell<usize>,
+        fail_at: usize,
+        closed: bool,
+    }
+    impl Dialogs for ChangedWindow {
+        fn window_id(&self) -> CommandResult<usize> {
+            let reads = self.reads.get() + 1;
+            self.reads.set(reads);
+            if reads != self.fail_at {
+                return Ok(42);
+            }
+            if self.closed {
+                Err(CommandError::other("generated window closed"))
+            } else {
+                Ok(43)
+            }
+        }
+        fn ask(&mut self, _: Ticket, _: Prompt) -> CommandResult<Reply> {
+            panic!("Play must not open a picker")
+        }
+    }
+
+    let fixture = Fixture::new(&[("game.exe", b"generated inert bytes")]);
+    let installed = fixture.install();
+    let root = installed.installation();
+    let entries = || {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let receipt = fs::read(root.join("zip-install-v1.json")).unwrap();
+    let adapter = || Some(QualifiedPlayAdapter::NoExecutionFixture);
+    let sessions = PlaySessions::default();
+    let active = fixture.gate.lock().unwrap();
+    assert!(
+        matches!(play_interaction(Fake::new(|_, _| panic!("busy picker")), &fixture.gate, &installed, &sessions, adapter()), PlayAcknowledgement::NotAttempted { reason } if reason.contains("already active"))
+    );
+    drop(active);
+    assert_eq!(entries(), before);
+    for (fail_at, closed) in [(1, true), (2, false), (3, true), (3, false)] {
+        let answer = play_interaction(
+            ChangedWindow {
+                reads: Cell::new(0),
+                fail_at,
+                closed,
+            },
+            &fixture.gate,
+            &installed,
+            &sessions,
+            adapter(),
+        );
+        assert!(
+            matches!(answer, PlayAcknowledgement::NotAttempted { reason } if reason.contains(if closed { "window closed" } else { "window changed" }))
+        );
+        assert_eq!(entries(), before);
+        assert_eq!(fs::read(root.join("zip-install-v1.json")).unwrap(), receipt);
+        assert_eq!(
+            fs::read(root.join("content/game.exe")).unwrap(),
+            b"generated inert bytes"
+        );
+    }
+    assert!(
+        matches!(play_interaction(Fake::new(|_, _| panic!("missing adapter picker")), &fixture.gate, &installed, &sessions, None), PlayAcknowledgement::NotAttempted { reason } if reason.contains("no qualified execution adapter"))
+    );
+    assert_eq!(entries(), before);
+    let poison = Mutex::new(());
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = poison.lock().unwrap();
+        panic!("generated interaction interruption");
+    });
+    assert!(matches!(
+        play_interaction(
+            Fake::new(|_, _| panic!("poisoned picker")),
+            &poison,
+            &installed,
+            &sessions,
+            adapter()
+        ),
+        PlayAcknowledgement::Ambiguous { .. }
+    ));
+    assert_eq!(entries(), before);
+    fixture.assert_preserved(1);
+    // A new deliberate request with a fresh valid window can cross the
+    // boundary. Its no-exec result is durable and not a retry permission.
+    assert_eq!(
+        play_interaction(
+            Fake::new(|_, _| panic!("valid Play picker")),
+            &fixture.gate,
+            &installed,
+            &sessions,
+            adapter()
+        ),
+        PlayAcknowledgement::NoExecutionRequested {
+            selected: "game.exe".into()
+        }
+    );
+    drop(sessions);
     assert!(root.join("zip-play-pending-v1.json").try_exists().unwrap());
     assert!(root.join("zip-play-terminal-v1.json").try_exists().unwrap());
     assert!(!root.join("zip-play-start-v1.json").try_exists().unwrap());

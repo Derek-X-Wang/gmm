@@ -25,7 +25,15 @@ impl Fixture {
         Self::with_mode(Mode::GameAndSave)
     }
 
+    fn with_payload(name: &str) -> Self {
+        Self::with_mode_and_payload(Mode::GameAndSave, name)
+    }
+
     fn with_mode(mode: Mode) -> Self {
+        Self::with_mode_and_payload(mode, "data.dat")
+    }
+
+    fn with_mode_and_payload(mode: Mode, name: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(temp.path()).unwrap();
         let root = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
@@ -40,9 +48,9 @@ impl Fixture {
         let paired = mode == Mode::SaveOnly;
         let archive_root = if paired { "save" } else { "game" };
         let archive_file = if paired {
-            "save/slot.dat"
+            "save/slot.dat".to_owned()
         } else {
-            "game/data.dat"
+            format!("game/{name}")
         };
         let manifest = Manifest {
             version: 1,
@@ -56,7 +64,7 @@ impl Fixture {
                     sha256: None,
                 },
                 Entry {
-                    path: archive_file.into(),
+                    path: archive_file.clone(),
                     bytes: Some(payload.len() as u64),
                     sha256: Some(sha256_hex(payload)),
                 },
@@ -377,4 +385,56 @@ fn paired_reinstall_faults_keep_both_archives_claim_and_deny_replay() {
         assert_eq!(fs::read(original).unwrap(), original_bytes);
         assert_eq!(fixture.stage.try_exists().unwrap(), staged);
     }
+}
+
+#[test]
+fn archive_choice_uncertain_after_create_preserves_exact_record_and_denies_replay() {
+    use crate::zip_game_install::archive_installed::select_archive_confirmed_with_hook;
+    use crate::zip_game_install::{
+        inspect_archive_installed, plan_archive_selection, select_archive_confirmed,
+    };
+
+    let fixture = Fixture::with_payload("inert.exe");
+    fixture.apply(|_| Ok(())).unwrap();
+    let choice = plan_archive_selection(&fixture.destination, "inert.exe").unwrap();
+    let receipt = fs::read(fixture.destination.join(INSTALL_RECEIPT)).unwrap();
+    let attempt = fs::read(&fixture.attempt).unwrap();
+    let error = select_archive_confirmed_with_hook(
+        &fixture.destination,
+        "inert.exe",
+        &choice.confirmation_sha256,
+        || Err("generated loss after writing choice".into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ZipSelectionUncertain);
+    let selection = fixture.destination.join("zip-archive-selection-v1.json");
+    let bytes = fs::read(&selection).unwrap();
+    let view =
+        serde_json::to_value(inspect_archive_installed(&fixture.destination).unwrap()).unwrap();
+    assert_eq!(view["selected"], "inert.exe");
+    assert_eq!(
+        select_archive_confirmed(
+            &fixture.destination,
+            "inert.exe",
+            &choice.confirmation_sha256
+        )
+        .unwrap_err()
+        .kind,
+        ZipSelectionOccupied
+    );
+    assert_eq!(fs::read(selection).unwrap(), bytes);
+    assert_eq!(
+        fs::read(fixture.destination.join(INSTALL_RECEIPT)).unwrap(),
+        receipt
+    );
+    assert_eq!(fs::read(&fixture.attempt).unwrap(), attempt);
+    assert_eq!(
+        fs::read(fixture.destination.join("archive.zip")).unwrap(),
+        fixture.bytes
+    );
+    assert_eq!(
+        fs::read(fixture.destination.join("content/inert.exe")).unwrap(),
+        b"generated inert payload"
+    );
+    fixture.refuses_replay();
 }

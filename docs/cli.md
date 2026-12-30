@@ -43,8 +43,8 @@ close the GMM window first. Usage errors are returned before state is opened.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
-`zip-archive-show`, `zip-archive-installed-show`, `zip-reinstall-plan` and
-`zip-reinstall` refuse it.
+`zip-archive-show`, `zip-archive-installed-show`, `zip-archive-select-plan`,
+`zip-archive-select`, `zip-reinstall-plan` and `zip-reinstall` refuse it.
 
 The CLI refuses both lock contention and lock I/O failures. The window app
 deliberately fails open on lock I/O failures (for example, an unopenable lock
@@ -70,7 +70,9 @@ before using the CLI against the same data directory.
 | `zip-install-plan` | `--archive PATH --parent PATH` (optional `--expected-sha256 HEX`) | Inventory and proposed fresh installation location |
 | `zip-install` | `--archive PATH --parent PATH --install-id ID --confirm-plan HEX` | Confirmed fresh ordinary ZIP installation |
 | `zip-show` | `--installation PATH` | Reopened ordinary ZIP receipt and current selection |
-| `zip-archive-installed-show` | `--installation PATH` | Read-only literal full-reinstall folder inventory and eligible EXE paths |
+| `zip-archive-installed-show` | `--installation PATH` | Current verified full-reinstall inventory and archive choice |
+| `zip-archive-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one eligible full-reinstall EXE |
+| `zip-archive-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Create and verify one isolated archive choice |
 | `zip-select-plan` | `--installation PATH --candidate PATH` | Read-only review of one exact initial EXE choice |
 | `zip-select` | `--installation PATH --candidate PATH --confirm-plan HEX` | Confirmed initial choice and verified selection |
 | `adopt` | `--game CODE --from PATH --name NAME` | Adopted folder Mod |
@@ -318,12 +320,13 @@ The output contains `assessment: "archiveInstallationVerified"`,
 `recordedSourcePath`, `archiveSha256`, `manifestVersion`, `scope`, and declared
 save disposition. `candidates` lists exact EXE paths relative to `content`
 outside any declared save subtree. `excludedSaveCandidates` lists the EXEs
-inside that subtree. These are eligible paths for a future deliberate choice;
-there is no automatic selection even for a sole candidate. The old archive
-receipt's preselection is checked for consistency but is never returned as
-selection. `selected` is null, `selectionState` is `unavailable`, and
-`actionable`, `selectionSupported`, `playSupported` and `removalAuthority`
-are false. The ordinary `zip-show`, `zip-select-plan`, `zip-select` and Play
+inside that subtree. These are eligible paths for an explicit archive choice.
+There is no automatic selection even for a sole candidate. The old archive
+receipt's preselection is checked for consistency and never used as a choice.
+Before an explicit choice, `selected` is null and `selectionState` is `unset`.
+After a verified choice, the view reports its path, `selectionState: "recorded"`
+and `selectionSupported: false`. `actionable`, `playSupported` and
+`removalAuthority` remain false. The ordinary `zip-show`, `zip-select-plan`, `zip-select` and Play
 keep their existing refusal for archive receipts.
 
 This is a current consistency observation of the held bytes and recorded
@@ -334,10 +337,41 @@ original. The attempt is denial-only and does not attest completion or grant
 permission. The result reports `historicalIdentityVerified: false`,
 `completionEvidence`, `originalSourceState` and `sessionState` as
 `notAssessed`, and compatibility and current save state as `unknown`. The
-caller cannot treat the inventory or an EXE path as authorization to run,
-select, overwrite, restore or remove anything. External saves are untouched.
+caller must separately review and confirm an exact eligible path to record
+a choice. The inventory and choice grant no launch, replay or removal authority. External saves are untouched.
 The command accepts no profile, archive, candidate, confirmation or mutation
 options; it writes no files. An error (exit 2) contains no view result.
+
+## Record an explicit full-archive EXE choice (Windows)
+
+```powershell
+gmm-cli zip-archive-select-plan --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe"
+gmm-cli zip-archive-select --installation "C:\Test\zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV" --candidate "wrapper/game.exe" --confirm-plan <confirmationSha256>
+```
+
+Use the exact eligible path from the archive-installed view and pass the
+preview's `confirmationSha256` after reviewing it. The preview writes nothing.
+The confirmed command freshly holds and verifies the receipt, retained attempt,
+archive copy, literal payload, directory identities and candidate. It binds
+the confirmation to those current identities and bytes and creates only
+`zip-archive-selection-v1.json`. A verified result reports
+`assessment: "archiveSelectionVerified"`, `selectionState: "recorded"` and
+`selected`. The separate record contains no ordinary selection or Play
+authority. The immutable installation receipt, archive, payload and denial
+attempt are preserved. No save subtree EXE is eligible, even when the old
+receipt recorded it as the sole candidate.
+
+A stale confirmation is `zipPlanChanged`. A verified existing choice is
+`zipSelectionOccupied`. Malformed, substituted, incomplete or unexpected
+evidence refuses inspection and selection. After attempted publication, a
+failed readback or late collision reports `zipSelectionUncertain`. Preserve
+the files and inspect with `zip-archive-installed-show`; the command makes no
+automatic retry or replacement and supports no change of choice. The same
+current exact-byte and identity checks apply on later inspection, so added
+or modified save, setting or log files can make the view refuse. This is a
+choice record for an as-restored folder, with no author, historical identity,
+session ownership, app registration or launch proof. Both commands refuse
+profiles, automatic selection, external and save-only restore routes.
 
 ## Ordinary local ZIP installation (Windows)
 
