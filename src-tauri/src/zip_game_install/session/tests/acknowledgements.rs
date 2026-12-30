@@ -147,7 +147,7 @@ fn managed_play_preflight_refusals_preserve_selection_and_allow_later_explicit_a
     let old = select(&fixture.view, "bin/chosen.exe").unwrap();
     // A freshly reopened view can inspect the same bytes at a different
     // identity, but an already displayed choice must refuse the replacement.
-    let name = super::super::receipt::SELECTION;
+    let name = crate::zip_game_install::receipt::SELECTION;
     let path = fixture.root().join(name);
     let bytes = fs::read(&path).unwrap();
     fs::rename(&path, fixture.root().join("old-selection.json")).unwrap();

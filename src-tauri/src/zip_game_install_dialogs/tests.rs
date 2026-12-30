@@ -1036,7 +1036,7 @@ fn play_preflight_busy_closed_and_changed_window_leave_no_witness() {
                 Ok(43)
             }
         }
-        fn ask(&mut self, _: Ticket, _: Prompt) -> Reply {
+        fn ask(&mut self, _: Ticket, _: Prompt) -> CommandResult<Reply> {
             panic!("Play must not open a picker")
         }
     }
