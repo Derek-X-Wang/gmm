@@ -459,8 +459,7 @@ fn paired_reinstall_confirmation_keeps_original_v1_digest_serialization() {
         ),
         (&fixture.parent, parent.dir.identity),
         &fixture.destination,
-        stage,
-        attempt,
+        (stage, attempt),
         "saves",
         (
             &["saves".to_owned()][..],
