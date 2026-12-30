@@ -116,10 +116,19 @@ pub fn acquire(data_dir: &Path) -> Result<InstanceLock, InstanceLockError> {
         source,
     })?;
 
-    let path = data_dir.join(LOCK_FILE_NAME);
+    acquire_lock(data_dir, true)
+}
 
+/// Hold the same instance fence without creating a directory or lock file.
+/// This is for read-only catalog queries against an initialized profile.
+pub fn acquire_existing(data_dir: &Path) -> Result<InstanceLock, InstanceLockError> {
+    acquire_lock(data_dir, false)
+}
+
+fn acquire_lock(data_dir: &Path, create: bool) -> Result<InstanceLock, InstanceLockError> {
+    let path = data_dir.join(LOCK_FILE_NAME);
     for attempt in 1..=ACQUIRE_ATTEMPTS {
-        match open_exclusive(&path) {
+        match open_exclusive(&path, create) {
             Ok(file) => return Ok(InstanceLock { _file: file, path }),
             // Only contention is worth retrying. A genuine I/O failure
             // (bad path, no permission, read-only volume) will not fix
@@ -135,13 +144,13 @@ pub fn acquire(data_dir: &Path) -> Result<InstanceLock, InstanceLockError> {
 }
 
 #[cfg(unix)]
-fn open_exclusive(path: &Path) -> Result<File, InstanceLockError> {
+fn open_exclusive(path: &Path, create: bool) -> Result<File, InstanceLockError> {
     use std::os::unix::io::AsRawFd;
 
     let file = OpenOptions::new()
-        .create(true)
+        .create(create)
         .read(true)
-        .write(true)
+        .write(create)
         .truncate(false)
         .open(path)
         .map_err(|source| InstanceLockError::Io {
@@ -172,7 +181,7 @@ fn open_exclusive(path: &Path) -> Result<File, InstanceLockError> {
 }
 
 #[cfg(windows)]
-fn open_exclusive(path: &Path) -> Result<File, InstanceLockError> {
+fn open_exclusive(path: &Path, create: bool) -> Result<File, InstanceLockError> {
     use std::os::windows::fs::OpenOptionsExt;
 
     // `share_mode(0)` asks the kernel for exclusive access: while this
@@ -180,9 +189,9 @@ fn open_exclusive(path: &Path) -> Result<File, InstanceLockError> {
     // That is the lock. No `LockFileEx` call is needed, and the kernel
     // closes the handle — releasing the lock — however the process dies.
     let result = OpenOptions::new()
-        .create(true)
+        .create(create)
         .read(true)
-        .write(true)
+        .write(create)
         .truncate(false)
         .share_mode(0)
         .open(path);
