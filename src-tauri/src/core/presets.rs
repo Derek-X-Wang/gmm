@@ -37,6 +37,33 @@ pub struct PresetRenameResult {
     pub changed: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetCaptureMod {
+    pub mod_id: String,
+    pub enabled: bool,
+    pub active_variant_id: Option<String>,
+    pub variant_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetCapturePlan {
+    pub database: PathBuf,
+    pub game: GameCode,
+    pub name: String,
+    pub recorded_state_only: bool,
+    pub mods: Vec<PresetCaptureMod>,
+    pub confirmation_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetCaptureResult {
+    pub preset: Preset,
+    pub entries: BTreeMap<String, Option<String>>,
+}
+
 impl PresetRenamePlan {
     fn require_confirmation(&self, confirmation: &str) -> Result<()> {
         if !self.confirmation_sha256.eq_ignore_ascii_case(confirmation) {
@@ -126,17 +153,7 @@ impl Core {
         name: &str,
         confirmation: &str,
     ) -> Result<PresetRenameResult> {
-        let inspected = Self::existing_inspection_pool(db_path).await?;
-        let options = inspected.connect_options();
-        inspected.close().await;
-
-        let options = options
-            .as_ref()
-            .clone()
-            .read_only(false)
-            .create_if_missing(false)
-            .pragma("query_only", "OFF");
-        let pool = SqlitePool::connect_with(options).await?;
+        let pool = Self::existing_preset_write_pool(db_path).await?;
         let result = async {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             Self::require_current_schema(&mut *tx).await?;
@@ -156,6 +173,29 @@ impl Core {
         .await;
         pool.close().await;
         result
+    }
+
+    async fn existing_preset_write_pool(db_path: &Path) -> Result<SqlitePool> {
+        let inspected = Self::existing_inspection_pool(db_path).await?;
+        let options = inspected.connect_options();
+        inspected.close().await;
+        let options = options
+            .as_ref()
+            .clone()
+            .read_only(false)
+            .create_if_missing(false)
+            .pragma("query_only", "OFF");
+        Ok(SqlitePool::connect_with(options).await?)
+    }
+
+    fn preset_database_identity(db_path: &Path) -> Result<(PathBuf, String)> {
+        let io_error = |source| Error::Io {
+            path: db_path.to_path_buf(),
+            source,
+        };
+        let database = std::fs::canonicalize(db_path).map_err(io_error)?;
+        let identity = super::library_identity::database_identity(&database).map_err(io_error)?;
+        Ok((database, identity))
     }
 
     async fn preset_rename_plan_with(
@@ -179,12 +219,7 @@ impl Core {
             return Err(Error::PresetNameTaken { name: new_name });
         }
         let entries = Self::preset_entries_with(preset_id, connection).await?;
-        let io_error = |source| Error::Io {
-            path: db_path.to_path_buf(),
-            source,
-        };
-        let database = std::fs::canonicalize(db_path).map_err(io_error)?;
-        let identity = super::library_identity::database_identity(&database).map_err(io_error)?;
+        let (database, identity) = Self::preset_database_identity(db_path)?;
         // Bind the exact database and record, including same-count recaptures,
         // and the normalized name used by desktop rename. No stored plan.
         let reviewed = serde_json::to_vec(&(
@@ -262,18 +297,135 @@ impl Core {
     }
 
     pub async fn save_preset(&self, game: GameCode, name: &str) -> Result<Preset> {
-        self.ensure_no_pending_enabled_transition().await?;
-        self.ensure_no_unknown_enabled_state().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::ensure_no_pending_enabled_transition_with(&mut tx).await?;
+        Self::ensure_no_unknown_enabled_state_with(&mut tx).await?;
         let name = normalize_preset_name(name)?;
+        let preset = Self::save_preset_with(game, &name, &mut tx).await?;
+        tx.commit().await?;
+        Ok(preset)
+    }
+
+    /// Review the recorded state using the same capture guards as the window.
+    /// The CLI opens this Core through for_existing_inspection.
+    pub async fn plan_preset_capture(
+        &self,
+        game: GameCode,
+        name: &str,
+    ) -> Result<PresetCapturePlan> {
+        let options = self.pool.connect_options();
         let mut tx = self.pool.begin().await?;
+        let plan =
+            Self::preset_capture_plan_with(options.get_filename(), game, name, &mut tx).await?;
+        tx.commit().await?;
+        Ok(plan)
+    }
+
+    /// The caller must hold the existing profile's instance lock.
+    pub async fn confirm_existing_preset_capture(
+        db_path: &Path,
+        game: GameCode,
+        name: &str,
+        confirmation: &str,
+    ) -> Result<PresetCaptureResult> {
+        let pool = Self::existing_preset_write_pool(db_path).await?;
+        let result = async {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            Self::require_current_schema(&mut *tx).await?;
+            let plan = Self::preset_capture_plan_with(db_path, game, name, &mut tx).await?;
+            if !plan.confirmation_sha256.eq_ignore_ascii_case(confirmation) {
+                return Err(Error::Diagnostics(
+                    "Preset capture plan is no longer current. Review a new preset-capture-plan."
+                        .into(),
+                ));
+            }
+            let preset = Self::save_preset_with(game, &plan.name, &mut tx).await?;
+            let entries = Self::preset_entries_with(&preset.id, &mut tx).await?;
+            tx.commit().await?;
+            Ok(PresetCaptureResult { preset, entries })
+        }
+        .await;
+        pool.close().await;
+        result
+    }
+
+    async fn preset_capture_plan_with(
+        db_path: &Path,
+        game: GameCode,
+        name: &str,
+        connection: &mut SqliteConnection,
+    ) -> Result<PresetCapturePlan> {
+        Self::ensure_no_pending_enabled_transition_with(connection).await?;
+        Self::ensure_no_unknown_enabled_state_with(connection).await?;
+        let name = normalize_preset_name(name)?;
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM presets WHERE game_code = ? AND name = ?)",
+        )
+        .bind(game.as_str())
+        .bind(&name)
+        .fetch_one(&mut *connection)
+        .await?;
+        if occupied {
+            return Err(Error::PresetNameTaken { name });
+        }
+        // Review every Mod, including the disabled ones. Use the same enabled
+        // predicate and recorded selection as the desktop's INSERT ... SELECT.
+        let rows = sqlx::query(
+            "SELECT id, enabled = 1 AS enabled, active_variant_id FROM mods
+             WHERE game_code = ? ORDER BY id",
+        )
+        .bind(game.as_str())
+        .fetch_all(&mut *connection)
+        .await?;
+        let mut mods = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mod_id: String = row.try_get("id")?;
+            let mut variant_ids: Vec<_> = Self::list_variants_with(&mod_id, &mut *connection)
+                .await?
+                .into_iter()
+                .map(|variant| variant.id)
+                .collect();
+            variant_ids.sort();
+            mods.push(PresetCaptureMod {
+                mod_id,
+                enabled: row.try_get("enabled")?,
+                active_variant_id: row.try_get("active_variant_id")?,
+                variant_ids,
+            });
+        }
+        let (database, identity) = Self::preset_database_identity(db_path)?;
+        let reviewed = serde_json::to_vec(&(
+            "gmm-preset-capture-v1",
+            &database,
+            &identity,
+            game,
+            &name,
+            &mods,
+        ))
+        .map_err(|error| Error::Diagnostics(error.to_string()))?;
+        Ok(PresetCapturePlan {
+            database,
+            game,
+            name,
+            recorded_state_only: true,
+            mods,
+            confirmation_sha256: hex::encode(Sha256::digest(reviewed)),
+        })
+    }
+
+    async fn save_preset_with(
+        game: GameCode,
+        name: &str,
+        connection: &mut SqliteConnection,
+    ) -> Result<Preset> {
         let id = Ulid::new().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
         sqlx::query("INSERT INTO presets (id, game_code, name, created_at) VALUES (?, ?, ?, ?)")
             .bind(&id)
             .bind(game.as_str())
-            .bind(&name)
+            .bind(name)
             .bind(&created_at)
-            .execute(&mut *tx)
+            .execute(&mut *connection)
             .await
             .map_err(|error| {
                 if error
@@ -293,10 +445,9 @@ impl Core {
         )
         .bind(&id)
         .bind(game.as_str())
-        .execute(&mut *tx)
+        .execute(&mut *connection)
         .await?;
         let mod_count = captured.rows_affected() as i64;
-        tx.commit().await?;
         Ok(Preset {
             id,
             game,
