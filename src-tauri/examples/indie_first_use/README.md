@@ -63,10 +63,14 @@ $tool = "target\debug\examples\indie_first_use.exe"
 
 `State::start` runs a program only if its caller vouches for the exact set of
 imported files, by path and SHA-256. The tool has no such set, so `launch`
-always refuses. Only the test supplies one, for the inert `indie_cli` fixture.
-It is then created suspended in a kill-on-close job with an empty environment
-and three inherited handles, and resumed only if its running image is the held
-file. While it runs, every other command on that state directory is refused.
+always refuses. Only the test supplies one, for the inert `indie_cli` fixture
+and a separate test harness compiled for its own generated data directory.
+That harness binds the directory path and NTFS identity at compilation and
+accepts no runtime destination. Neither example exposes a marker-writing mode.
+Each trusted fixture is created suspended in a kill-on-close job with an empty
+environment and three inherited handles, and resumed only if its running image
+is the held file. While it runs, every other command on that state directory is
+refused.
 
 This does not make unknown programs safe: a started program has all the rights
 of the user. Before launch can be enabled, someone must decide which programs
