@@ -4,6 +4,8 @@
 #[path = "../../src/zip_game_install/archive.rs"]
 mod archive;
 #[cfg(windows)]
+mod changed_save_review;
+#[cfg(windows)]
 mod flow;
 #[cfg(windows)]
 #[path = "../../src/zip_game_install/private.rs"]
@@ -55,6 +57,10 @@ fn run() -> flow::Result<()> {
     }
 
     match args[..] {
+        ["generated-changed-save-review", ref request @ ..] => {
+            println!("{}", changed_save_review::run(request)?);
+            Ok(())
+        }
         ["inspect", zip] => flow::inspect(Path::new(zip)),
         ["zip-install", zip, sha256, parent] => {
             let child = install_play::install(Path::new(zip), sha256, Path::new(parent))?;
