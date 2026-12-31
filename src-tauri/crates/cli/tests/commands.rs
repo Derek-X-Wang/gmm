@@ -960,9 +960,241 @@ fn capture_binary(env: &Fixture, args: &[&str], exit_code: i32) -> Value {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+    assert_eq!(output.stdout.split(|byte| *byte == b'\n').count(), 2);
     let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(outcome["ok"], exit_code == 0);
     outcome
+}
+
+// Every executable invocation preserves the entire generated fixture, including
+// the existing lock, database, directory inventory and inert Library bytes.
+fn preset_review_binary(env: &Fixture, args: &[&str], exit_code: i32) -> Value {
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    let outcome = capture_binary(env, args, exit_code);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true), "{args:?}");
+    if exit_code == 0 {
+        assert!(outcome.get("error").is_none());
+        assert!(outcome["result"].is_object());
+    } else {
+        assert!(outcome.get("result").is_none());
+        assert!(outcome["error"]["kind"].is_string());
+        assert!(outcome["error"]["message"].is_string());
+    }
+    outcome
+}
+
+#[tokio::test]
+async fn preset_apply_review_binary_returns_exact_steps_and_rereads_pin() {
+    let env = Fixture::new();
+    let (captured, _) = seed_preset_preview(&env).await;
+    std::fs::write(env.data.join("library/keep.txt"), b"generated only").unwrap();
+    let args = [
+        "preset-apply-review",
+        "--game",
+        "gimi",
+        "--preset-id",
+        &captured,
+    ];
+    let review = preset_review_binary(&env, &args, 0)["result"].clone();
+    assert_eq!(review["previewOnly"], true);
+    assert_eq!(review["recordedStateOnly"], true);
+    assert_eq!(review["deploymentChecked"], false);
+    assert_eq!(review["preset"]["id"], captured);
+    assert_eq!(review["installPath"], "fixture-unavailable");
+    assert_eq!(
+        review["database"],
+        serde_json::json!(std::fs::canonicalize(env.data.join("gmm.db")).unwrap())
+    );
+    let pin = review["reviewSha256"].as_str().unwrap();
+    assert_eq!(pin.len(), 64);
+    assert!(pin.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(preset_review_binary(&env, &args, 0)["result"], review);
+    let pinned = [&args[..], &["--expected-review-sha256", pin]].concat();
+    assert_eq!(preset_review_binary(&env, &pinned, 0)["result"], review);
+
+    let preview = preset_review_binary(
+        &env,
+        &["preset-plan", "--game", "gimi", "--preset-id", &captured],
+        0,
+    )["result"]
+        .clone();
+    let expected_states = serde_json::json!([
+        {"modId": PREVIEW_A, "before": {"enabled": false, "activeVariantId": PREVIEW_RED}, "after": {"enabled": true, "activeVariantId": PREVIEW_BLUE}},
+        {"modId": PREVIEW_B, "before": {"enabled": true, "activeVariantId": PREVIEW_OTHER}, "after": {"enabled": true, "activeVariantId": null}},
+        {"modId": PREVIEW_C, "before": {"enabled": true, "activeVariantId": null}, "after": {"enabled": false, "activeVariantId": null}}
+    ]);
+    assert_eq!(
+        preview,
+        serde_json::json!({
+            "game": "gimi", "presetId": captured, "previewOnly": true,
+            "recordedStateOnly": true, "deploymentChecked": false, "mods": expected_states
+        })
+    );
+    let mods = review["mods"].as_array().unwrap();
+    assert_eq!(mods.len(), 3);
+    for (item, state) in mods.iter().zip(expected_states.as_array().unwrap()) {
+        for key in ["modId", "before", "after"] {
+            assert_eq!(item[key], state[key]);
+        }
+    }
+    let change = |variant: Value| {
+        serde_json::json!([
+            {"step": "setEnabled", "enabled": false},
+            {"step": "setActiveVariant", "activeVariantId": variant},
+            {"step": "setEnabled", "enabled": true}
+        ])
+    };
+    assert_eq!(mods[0]["steps"], change(serde_json::json!(PREVIEW_BLUE)));
+    assert_eq!(mods[1]["steps"], change(Value::Null));
+    assert_eq!(
+        mods[2]["steps"],
+        serde_json::json!([{"step": "setEnabled", "enabled": false}])
+    );
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query("UPDATE mods SET enabled = 1, active_variant_id = ? WHERE id = ?")
+        .bind(PREVIEW_BLUE)
+        .bind(PREVIEW_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET active_variant_id = NULL WHERE id = ?")
+        .bind(PREVIEW_B)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mods SET enabled = 0 WHERE id = ?")
+        .bind(PREVIEW_C)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let stale = preset_review_binary(&env, &pinned, 2);
+    assert!(stale["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer current"));
+    let updated = preset_review_binary(&env, &args, 0)["result"].clone();
+    assert_ne!(updated["reviewSha256"], pin);
+    assert_eq!(updated["mods"][0]["steps"], serde_json::json!([]));
+    assert_eq!(updated["mods"][1]["steps"], serde_json::json!([]));
+    assert_eq!(updated["mods"][2]["steps"], mods[2]["steps"]);
+
+    // Replace the store with the same bytes and retain the original identity.
+    let db = env.data.join("gmm.db");
+    let old = env.data.join("old.db");
+    std::fs::rename(&db, &old).unwrap();
+    std::fs::copy(&old, &db).unwrap();
+    assert_eq!(std::fs::read(&db).unwrap(), std::fs::read(&old).unwrap());
+    let updated_pin = updated["reviewSha256"].as_str().unwrap();
+    let pinned = [&args[..], &["--expected-review-sha256", updated_pin]].concat();
+    let stale = preset_review_binary(&env, &pinned, 2);
+    assert!(stale["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer current"));
+}
+
+#[tokio::test]
+async fn preset_apply_review_binary_refuses_usage_missing_store_and_recovery() {
+    let env = Fixture::new();
+    let args = [
+        "preset-apply-review",
+        "--game",
+        "gimi",
+        "--preset-id",
+        "missing",
+    ];
+    for invalid in [
+        &args[..1],
+        &args[..3],
+        &[
+            "preset-apply-review",
+            "--game",
+            "bad",
+            "--preset-id",
+            "missing",
+        ],
+        &["preset-apply-review", "--game", "gimi", "--preset-id", " "],
+        &[
+            "preset-apply-review",
+            "--game",
+            "gimi",
+            "--preset-id",
+            "missing",
+            "--expected-review-sha256",
+        ],
+        &[
+            "preset-apply-review",
+            "--game",
+            "gimi",
+            "--preset-id",
+            "missing",
+            "--expected-review-sha256",
+            "bad",
+        ],
+    ] {
+        assert_eq!(
+            preset_review_binary(&env, invalid, 1)["error"]["kind"],
+            "other"
+        );
+    }
+    for extra in [
+        &["--confirm"][..],
+        &["--dry-run"],
+        &["--allow-attention"],
+        &["--confirm-plan", &"a".repeat(64)],
+        &["--expected-review-sha256", &"g".repeat(64)],
+        &["--preset-id", "duplicate"],
+    ] {
+        preset_review_binary(&env, &[&args[..], extra].concat(), 1);
+    }
+    preset_review_binary(&env, &args, 2);
+    drop(gmm_lib::core::instance_lock::acquire(&env.data).unwrap());
+    preset_review_binary(&env, &args, 2);
+    let (captured, _) = seed_preset_preview(&env).await;
+    preset_review_binary(&env, &args, 2);
+    let args = [
+        "preset-apply-review",
+        "--game",
+        "gimi",
+        "--preset-id",
+        &captured,
+    ];
+    let review = preset_review_binary(&env, &args, 0);
+    let pin = review["result"]["reviewSha256"].as_str().unwrap();
+    let pinned = [&args[..], &["--expected-review-sha256", pin]].concat();
+    let lock = gmm_lib::core::instance_lock::acquire_existing(&env.data).unwrap();
+    let locked = preset_review_binary(&env, &pinned, 2);
+    assert!(locked["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another GMM instance"));
+    drop(lock);
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('library.relocationJournal', '{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let blocked = preset_review_binary(&env, &pinned, 2);
+    assert!(blocked["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Library move is awaiting recovery"));
+    preset_review_binary(
+        &env,
+        &[
+            "preset-plan",
+            "--game",
+            "gimi",
+            "--preset-id",
+            &captured,
+            "--expected-review-sha256",
+            pin,
+        ],
+        1,
+    );
 }
 
 #[tokio::test]

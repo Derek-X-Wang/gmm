@@ -97,7 +97,7 @@ impl Args {
         let command = command.ok_or("a command is required; see docs/cli.md")?;
         let required: &[&str] = match command.as_str() {
             "games" | "mods" | "status" | "catalog" => &[],
-            "preset-plan" => &["--game", "--preset-id"],
+            "preset-plan" | "preset-apply-review" => &["--game", "--preset-id"],
             "preset-rename-plan" => &["--game", "--preset-id", "--name"],
             "preset-rename" => &["--game", "--preset-id", "--name", "--confirm-plan"],
             "preset-capture-plan" => &["--game", "--name"],
@@ -139,6 +139,7 @@ impl Args {
             if key != "--data-dir"
                 && !required.contains(&key.as_str())
                 && !(matches!(command.as_str(), "mods" | "catalog") && key == "--game")
+                && !(command == "preset-apply-review" && key == "--expected-review-sha256")
                 && !(command == "zip-install-plan" && key == "--expected-sha256")
                 && !(command == "zip-reinstall"
                     && matches!(key.as_str(), "--game-archive" | "--save-destination"))
@@ -164,6 +165,7 @@ impl Args {
         for key in [
             "--expected-sha256",
             "--expected-game-sha256",
+            "--expected-review-sha256",
             "--confirm-plan",
         ] {
             if values.get(key).is_some_and(|digest| {
@@ -352,6 +354,23 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             1,
         );
     };
+    // The dedicated Core review owns its existing-only instance lock and
+    // read-only snapshot for the entire review, including a pinned reread.
+    if args.command == "preset-apply-review" {
+        return match Core::review_existing_preset_apply(
+            &data_dir,
+            args.game(),
+            args.value("--preset-id"),
+            args.values
+                .get("--expected-review-sha256")
+                .map(String::as_str),
+        )
+        .await
+        {
+            Ok(result) => Outcome::success(json!(result)),
+            Err(error) => Outcome::failure(error.into(), 2),
+        };
+    }
     let lock = if args.requires_existing_profile() {
         instance_lock::acquire_existing(&data_dir)
     } else {

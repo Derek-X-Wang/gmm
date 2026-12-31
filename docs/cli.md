@@ -40,7 +40,7 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
-The `catalog`, `preset-plan`, `preset-rename-plan` and `preset-capture-plan` commands require the
+The `catalog`, `preset-plan`, `preset-apply-review`, `preset-rename-plan` and `preset-capture-plan` commands require the
 existing database and instance lock, open both read-only, and refuse missing,
 stale, or WAL-mode stores without creating a profile, running migrations, or
 detecting game paths. Confirmed Preset rename and capture use the same prerequisites.
@@ -63,6 +63,7 @@ before using the CLI against the same data directory.
 | `games` | None | Supported Games, detected paths, configured install paths |
 | `catalog` | Optional `--game CODE` | Known Game codes, configured-path flags, saved Preset IDs and recorded enabled Mod/Variant IDs |
 | `preset-plan` | `--game CODE --preset-id ID` | Preview recorded enabled and Variant states before and after a saved Preset |
+| `preset-apply-review` | `--game CODE --preset-id ID` (optional `--expected-review-sha256 HEX`) | Read-only review of recorded Preset apply steps and a reread pin |
 | `preset-rename-plan` | `--game CODE --preset-id ID --name NAME` | Read-only review of a saved Preset's new name |
 | `preset-rename` | `--game CODE --preset-id ID --name NAME --confirm-plan HEX` | Confirmed rename of the reviewed saved Preset |
 | `preset-capture-plan` | `--game CODE --name NAME` | Read-only review of the current recorded Mod and Variant state for a new Preset |
@@ -153,6 +154,40 @@ Library files, or deployed Junctions are consistent. No detection, conflict
 scan, process inspection, deployment or mutation takes place. The output
 does not authorize or guarantee a future apply; applying remains a separate
 desktop operation with its own validation and recovery checks.
+
+## Review recorded Preset apply steps
+
+```powershell
+gmm-cli preset-apply-review --game gimi --preset-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
+gmm-cli preset-apply-review --game gimi --preset-id 01ARZ3NDEKTSV4RRFFQ69G5FAV --expected-review-sha256 REVIEWED_SHA256
+```
+
+The review uses the existing profile's lock and one read-only database
+snapshot. It returns the resolved `database`, saved `preset`, recorded
+`installPath`, and `mods` sorted by Mod ID. Each Mod includes the same
+`before` and `after` state as `preset-plan`, its recorded name, Library
+path, Junction name, Variants, and ordered `steps` within that Mod.
+An unchanged enabled member has no steps. A changed member has
+`setEnabled` false, `setActiveVariant` (including a captured null to clear
+the Variant), and `setEnabled` true. An absent member has a `setEnabled`
+false step even if it is already recorded disabled. The Mod-ID order is
+for review only.
+
+The result has `previewOnly: true`, `recordedStateOnly: true` and
+`deploymentChecked: false`. It includes a `reviewSha256` digest binding
+the resolved database path and identity, the saved Preset, recorded
+install path, and reviewed Mod data and steps. Supply this digest as
+`--expected-review-sha256` (64 hexadecimal digits) to reread the same
+recorded evidence. A matching reread returns the review again. A changed
+review or unavailable evidence refuses with exit 2 and no result. The
+same recorded recovery and session refusals as `preset-plan` apply.
+Malformed options return exit 1 before opening the profile.
+
+The pin carries no authorization to apply. Both invocations are read-only
+previews and perform no deployment checks, recovery, path detection or
+Mod changes. `--confirm`, `--confirm-plan`, `--dry-run` and
+`--allow-attention` are invalid on this command. `preset-plan` retains its
+existing output and behavior.
 
 ## Rename a saved Preset
 
