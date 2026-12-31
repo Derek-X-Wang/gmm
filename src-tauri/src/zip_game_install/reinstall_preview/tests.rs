@@ -1,7 +1,7 @@
 //! Generated reinstall publication boundary faults, no game execution.
 
 use super::*;
-use crate::zip_game_install::reinstall_archive::{Entry, Manifest};
+use crate::zip_game_install::test_archive_fixture::generated_archive;
 use std::fs;
 use std::io::{Cursor, Write as _};
 use tempfile::TempDir;
@@ -44,47 +44,14 @@ impl Fixture {
         fs::write(parent.join("unrelated.txt"), b"keep").unwrap();
         fs::write(&external, b"keep external save").unwrap();
         let destination = parent.join("zip-install-01ARZ3NDEKTSV4RRFFQ69G5FAV");
-        let payload = b"generated inert payload";
         let paired = mode == Mode::SaveOnly;
-        let archive_root = if paired { "save" } else { "game" };
-        let archive_file = if paired {
-            "save/slot.dat".to_owned()
-        } else {
-            format!("game/{name}")
-        };
-        let manifest = Manifest {
-            version: 1,
-            mode,
-            game_root: (!paired).then(|| "game".into()),
-            save_root: paired.then(|| "save".into()),
-            entries: vec![
-                Entry {
-                    path: archive_root.into(),
-                    bytes: None,
-                    sha256: None,
-                },
-                Entry {
-                    path: archive_file.clone(),
-                    bytes: Some(payload.len() as u64),
-                    sha256: Some(sha256_hex(payload)),
-                },
-            ],
-        };
-        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        zip.start_file("manifest.json", options).unwrap();
-        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
-            .unwrap();
-        zip.add_directory(format!("{archive_root}/"), options)
-            .unwrap();
-        zip.start_file(archive_file, options).unwrap();
-        zip.write_all(payload).unwrap();
-        let bytes = zip.finish().unwrap().into_inner();
+        let bytes = generated_archive(mode, name);
         fs::write(&source, &bytes).unwrap();
         let original = paired.then(|| {
             let path = root.join("original.zip");
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
             zip.start_file("game.exe", options).unwrap();
             zip.write_all(b"generated original game").unwrap();
             fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();

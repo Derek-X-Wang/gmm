@@ -11,6 +11,9 @@ use super::reinstall_archive::{
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
 
+#[cfg(test)]
+mod held_read_tests;
+
 /// Verified portable payload and the requirements implied by its manifest.
 /// Neither the digest nor the manifest establishes a completed local operation.
 #[derive(Debug, Serialize)]
