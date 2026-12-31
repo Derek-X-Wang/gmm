@@ -170,6 +170,12 @@ fn install_failure(error: CommandError) -> CommandError {
             "Something already exists where the new folder would go. GMM left it unchanged and \
              installed nothing. Start again to choose another location."
         }
+        ZipSpaceUnavailable => {
+            "The drive you chose does not have enough free space, or GMM could not check its free \
+             space. The game was not installed. Free up space or choose a location on another \
+             drive, then start again. An unfinished folder whose name starts with \
+             stage-zip-install- may remain in the location you chose."
+        }
         ZipInstallUncertain => {
             "The installation did not finish, so GMM does not treat it as installed. Files that \
              were already there were not replaced. A new folder whose name starts with \
@@ -253,6 +259,7 @@ mod tests {
                 ZipSourceChanged,
                 ZipParentRejected,
                 ZipDestinationOccupied,
+                ZipSpaceUnavailable,
                 ZipInstallUncertain,
                 ZipReceiptStale,
                 ZipInstallationMissing,
