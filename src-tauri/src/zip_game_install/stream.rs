@@ -27,6 +27,14 @@ pub const BUFFER: usize = 64 * 1024;
 /// No DEFLATE stream expands further: 258 bytes from two bits.
 const DEFLATE_MAX_RATIO: u64 = 1032;
 
+/// A fresh installation may expand at most this many times once it unpacks to
+/// more than [`RATIO_EXEMPT`] bytes. This is a policy against ZIP bombs, not a
+/// format limit: game data, much of it already compressed, stays far below it.
+const MAX_RATIO: u64 = 200;
+
+/// Sparse or padded files of up to this size may compress as well as they can.
+const RATIO_EXEMPT: u64 = 64 * 1024 * 1024;
+
 /// Most JSON bytes the receipt may spend on EXE candidates. The receipt has to
 /// stay below the 64 MiB that a receipt reader accepts.
 const MAX_CANDIDATE_BYTES: u64 = 60 * 1024 * 1024;
@@ -112,8 +120,7 @@ impl Plan {
                 .iter()
                 .map(|entry| (entry.path.as_str(), entry.is_dir)),
         )?;
-        // Judged by size against the actual destination, not by ratio: ordinary
-        // data can compress very well. Only an impossible claim is refused.
+        // No reader can produce this much, whatever its size.
         if let Some(entry) = entries.iter().find(|entry| {
             entry.deflated && entry.unpacked > entry.packed.saturating_mul(DEFLATE_MAX_RATIO)
         }) {
@@ -128,10 +135,19 @@ impl Plan {
             size: entry.unpacked,
         }))?;
         let (directories, files) = inventory(names, Budget::new(INSTALL_LIMITS))?;
-        let (mut unpacked, mut candidate_bytes) = (0u64, 0u64);
+        // Only files that will be extracted count, stored ones at their size.
+        // Headers, directories and skipped entries cannot dilute the ratio.
+        let (mut packed, mut unpacked, mut candidate_bytes) = (0u64, 0u64, 0u64);
         for (path, index) in &files {
+            let entry = &entries[*index];
+            if expands_too_far(entry.packed, entry.unpacked) {
+                return Err(format!("{path:?} expands more than {MAX_RATIO} times").into());
+            }
+            packed = packed
+                .checked_add(entry.packed)
+                .ok_or("the declared sizes overflow")?;
             unpacked = unpacked
-                .checked_add(entries[*index].unpacked)
+                .checked_add(entry.unpacked)
                 .ok_or("the declared sizes overflow")?;
             if is_exe(path) {
                 // Fixed fields and digest, then one identity for each parent.
@@ -139,6 +155,9 @@ impl Plan {
                 debug_assert!(parents < MAX_DEPTH);
                 candidate_bytes += (256 + path.len() + 64 * parents) as u64;
             }
+        }
+        if expands_too_far(packed, unpacked) {
+            return Err(format!("the archive expands more than {MAX_RATIO} times").into());
         }
         if candidate_bytes > MAX_CANDIDATE_BYTES {
             return Err("the archive has too many EXE files to record".into());
@@ -239,6 +258,13 @@ impl Plan {
             .checked_add(cluster.checked_add(RECORD)?.checked_mul(5)?)?;
         files.checked_add(directories)?.checked_add(own)
     }
+}
+
+/// Judges declared sizes, to which extraction then holds the actual output. If
+/// nothing is packed, only the exemption is left. A saturated product is at
+/// least as large as any declared size.
+fn expands_too_far(packed: u64, unpacked: u64) -> bool {
+    unpacked > RATIO_EXEMPT && unpacked > packed.saturating_mul(MAX_RATIO)
 }
 
 fn is_exe(path: &str) -> bool {

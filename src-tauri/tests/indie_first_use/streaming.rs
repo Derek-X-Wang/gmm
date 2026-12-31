@@ -365,6 +365,51 @@ fn compression_is_judged_by_size_unless_the_claim_is_impossible() {
     assert!(refusal.to_string().contains("more data than it can"));
 }
 
+/// Declared sizes only; nothing here is unpacked.
+#[test]
+fn large_expansion_is_limited_for_each_file_and_for_all_together() {
+    const MIB: u64 = 1 << 20;
+    let entry = |path: &str, packed: u64, unpacked: u64| archive::Entry {
+        path: path.trim_end_matches('/').into(),
+        is_dir: path.ends_with('/'),
+        deflated: packed != unpacked,
+        crc32: 0,
+        packed,
+        unpacked,
+        data: 0,
+    };
+    let refused = |entries: &[archive::Entry]| {
+        let error = Plan::of(entries.to_vec()).err()?.to_string();
+        assert!(error.contains("expands more than 200 times"), "{error}");
+        Some(error)
+    };
+    let accepted = |entries: &[archive::Entry]| refused(entries).is_none();
+
+    // The exemption is inclusive, and so is the ratio beyond it.
+    assert!(accepted(&[entry("a", 64 * MIB / 1000, 64 * MIB)]));
+    assert!(!accepted(&[entry("a", 64 * MIB / 1000, 64 * MIB + 1)]));
+    assert!(accepted(&[entry("a", MIB, 200 * MIB)]));
+    assert!(!accepted(&[entry("a", MIB, 200 * MIB + 1)]));
+    // Ordinary large games, one of them beyond 32 bits, and stored data.
+    assert!(accepted(&[entry("a", 3 * GIB, 9 * GIB), entry("b", 0, 0)]));
+    assert!(accepted(&[entry("a", 5 * GIB, 5 * GIB)]));
+    // A product that leaves 64 bits is larger than any size.
+    assert!(accepted(&[entry("a", u64::MAX / 100, u64::MAX)]));
+
+    // Each file is exempt, but together they are not.
+    let small = ["a", "b"].map(|path| entry(path, 40 * MIB / 1000, 40 * MIB));
+    assert!(accepted(&small[..1]));
+    assert!(!accepted(&small));
+    let with = |more| [&small[..], &[more][..]].concat();
+    // Real stored content counts. Skipped entries and directories do not.
+    assert!(accepted(&with(entry("stored", MIB, MIB))));
+    assert!(!accepted(&with(entry("__MACOSX/stored", MIB, MIB))));
+    assert!(!accepted(&with(entry("folder/", MIB, 0))));
+    // Stored content cannot hide a single file that expands too far.
+    let hidden = [entry("a", MIB / 2, 101 * MIB), entry("b", GIB, GIB)];
+    assert!(refused(&hidden).unwrap().starts_with("\"a\""));
+}
+
 #[test]
 fn extraction_replaces_nothing_and_verifies_content() {
     let bytes = generated_zip(&[
