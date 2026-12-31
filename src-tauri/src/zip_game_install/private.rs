@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::windows_files::{
     create_dir, directory_identity, normalized_handle_path, ntstatus_to_io, read_open_regular,
-    regular_identity, require_simple_name, AnchoredDir, Fingerprint, ALL_SHARE,
+    regular_identity, require_simple_name, AnchoredDir, FileIdentity, Fingerprint, ALL_SHARE,
     FILE_NON_DIRECTORY_FILE, FILE_READ_DATA,
 };
 
@@ -295,6 +295,31 @@ pub fn write_file_with(
     bytes: &[u8],
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<Fingerprint> {
+    let mut file = create_and_write(parent, name, write)?;
+    file.rewind()?;
+    let (fingerprint, readback) = read_open_regular(&file)?;
+    if readback != bytes {
+        return Err(io::Error::other("write readback mismatch"));
+    }
+    Ok(fingerprint)
+}
+
+/// The same create-only private writer for a file of any size. The caller
+/// must reopen the closed file and verify its identity and contents.
+#[allow(dead_code)] // Only crates with the fresh installer use it.
+pub fn write_new(
+    parent: &AnchoredDir,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<FileIdentity, Box<dyn std::error::Error>> {
+    Ok(regular_identity(&create_and_write(parent, name, write)?)?)
+}
+
+fn create_and_write<E: From<io::Error>>(
+    parent: &AnchoredDir,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<(), E>,
+) -> Result<File, E> {
     let user = current_user()?;
     let security = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"))?;
     require_simple_name(name)?;
@@ -312,12 +337,7 @@ pub fn write_file_with(
     verify_handle(&file, false, true)?;
     write(&mut file)?;
     file.sync_all()?;
-    file.rewind()?;
-    let (fingerprint, readback) = read_open_regular(&file)?;
-    if readback != bytes {
-        return Err(io::Error::other("write readback mismatch"));
-    }
-    Ok(fingerprint)
+    Ok(file)
 }
 
 /// Create a private, exact, non-inherited, zero-share file in a held root.

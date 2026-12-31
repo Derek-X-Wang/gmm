@@ -710,13 +710,26 @@ fingerprints and receipt were read back. A sole candidate is preselected;
 otherwise `selected` is null. This verifies the installed bytes at that time
 and does not assess the safety of executing any file.
 
+There is no fixed size limit. The archive copy and the extracted content exist
+together, so their combined size, in whole clusters plus a small allowance for
+each file and directory, must fit on the chosen parent's volume and leave at
+least 10% of the space available to the user free. This is measured when
+planning, before the attempt record is written, before staging and again before
+extraction. A measurement reserves nothing: another program can still use up the
+space. Insufficient space, a failed measurement and a full volume are all
+`zipSpaceUnavailable`, and nothing was published in any of these cases. The
+message says whether nothing was written, or whether an attempt record and
+unfinished stage were kept. Each entry must produce exactly the size that its
+headers declare; excess data is refused before it is written.
+
 Use the JSON error `kind` and exit code 2 for operation failures:
 
 | Kind | Caller action |
 | --- | --- |
 | `unsupportedPlatform` | Use Windows with local NTFS paths. |
 | `zipSourceUnavailable` | Supply the existing exact full path of a regular ZIP; close any writer. |
-| `zipArchiveRejected` | Choose a supported ordinary ZIP (unambiguous headers, safe names, stored or deflate entries, limits of 256 entries and 64 MiB compressed/uncompressed). GMM package envelopes are excluded. |
+| `zipArchiveRejected` | Choose a supported ordinary ZIP (unambiguous headers, safe names, stored or deflate entries, at most 200,000 entries including directories). ZIP64 is supported; Deflate64, split and encrypted archives are not. GMM package envelopes are excluded. |
+| `zipSpaceUnavailable` | Free space on the chosen parent's volume, or choose another parent. See the space rules above. |
 | `zipSourceChanged` | Inspect again and review the newly reported digest before planning. |
 | `zipParentRejected` | Choose an existing exact full directory outside prior installations and stages. |
 | `zipDestinationOccupied` | Preserve existing entries. During install this may be a completed or interrupted attempt; inspect the exact reviewed paths before reviewing a different attempt. |

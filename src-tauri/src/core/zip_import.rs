@@ -155,6 +155,35 @@ pub fn entry_names(zip_path: &Path, opts: ImportZipOptions) -> Result<Vec<EntryN
         .collect())
 }
 
+/// One entry of an archive whose directory the caller has already read.
+#[derive(Debug, Clone)]
+pub struct ListedEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+}
+
+/// The same result as [`entry_names`] for entries listed by the caller, in
+/// their order. A file also has the index of its entry in that list; a
+/// directory has none. The caller applies its own size and entry limits.
+pub fn listed_names(
+    entries: impl ExactSizeIterator<Item = ListedEntry>,
+) -> Result<Vec<(PathBuf, Option<usize>)>> {
+    Ok(plan_listed(entries.map(Ok), UNLIMITED)?
+        .into_iter()
+        .map(|entry| match entry.kind {
+            EntryKind::Dir => (entry.relative_path, None),
+            EntryKind::File { index } => (entry.relative_path, Some(index)),
+        })
+        .collect())
+}
+
+const UNLIMITED: ImportZipOptions = ImportZipOptions {
+    max_uncompressed_bytes: 0,
+    max_entries: 0,
+};
+
 /// Result of walking the archive header without touching disk. We can
 /// reject zip-slip, oversize, and entry-count violations before any
 /// extraction starts.
@@ -181,24 +210,42 @@ fn plan_extraction<R: io::Read + io::Seek>(
             actual: total,
         });
     }
+    plan_listed(
+        (0..total).map(|index| {
+            let zfile = archive.by_index(index).map_err(Error::from_zip)?;
+            Ok(ListedEntry {
+                name: zfile.name().to_string(),
+                // Safe: this is archive metadata already read from the ZIP, not a filesystem probe.
+                is_dir: zfile.is_dir(),
+                is_symlink: is_symlink(&zfile),
+                size: zfile.size(),
+            })
+        }),
+        opts,
+    )
+}
 
+fn plan_listed(
+    listed: impl ExactSizeIterator<Item = Result<ListedEntry>>,
+    opts: ImportZipOptions,
+) -> Result<Vec<PlannedEntry>> {
     // First pass: collect entries (skipping junk) and reject zip-slip.
-    let mut entries: Vec<PlannedEntry> = Vec::with_capacity(total);
+    let mut entries: Vec<PlannedEntry> = Vec::with_capacity(listed.len());
     let mut top_level_dirs: HashSet<String> = HashSet::new();
     let mut top_level_files: HashSet<String> = HashSet::new();
     let mut declared_bytes: u64 = 0;
 
     let mut seen_lowercase: HashSet<String> = HashSet::new();
 
-    for i in 0..total {
-        let zfile = archive.by_index(i).map_err(Error::from_zip)?;
-        let raw_name = zfile.name().to_string();
+    for (index, entry) in listed.enumerate() {
+        let entry = entry?;
+        let raw_name = entry.name;
 
         // A zip carrying Unix mode bits can declare an entry a symlink,
         // in which case its "contents" are the target path. Extracting
         // that as an ordinary file produces a Mod that lies about what
         // it holds; honouring it would let an archive point anywhere.
-        if is_symlink(&zfile) {
+        if entry.is_symlink {
             return Err(Error::ZipUnsafeEntry {
                 name: raw_name,
                 reason: "the entry is a symlink, which the Library never stores",
@@ -237,13 +284,12 @@ fn plan_extraction<R: io::Read + io::Seek>(
             });
         }
 
-        // Safe: this is archive metadata already read from the ZIP, not a filesystem probe.
-        let is_dir = zfile.is_dir() || raw_name.ends_with('/');
+        let is_dir = entry.is_dir || raw_name.ends_with('/');
         let kind = if is_dir {
             EntryKind::Dir
         } else {
-            declared_bytes = declared_bytes.saturating_add(zfile.size());
-            EntryKind::File { index: i }
+            declared_bytes = declared_bytes.saturating_add(entry.size);
+            EntryKind::File { index }
         };
 
         if let Some(Component::Normal(first)) = relative.components().next() {

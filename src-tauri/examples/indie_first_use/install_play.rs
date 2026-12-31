@@ -6,6 +6,8 @@ use super::*;
 #[path = "../../src/zip_game_install/receipt.rs"]
 mod receipt;
 use receipt::*;
+#[path = "../../src/zip_game_install/fresh.rs"]
+mod fresh;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -21,18 +23,15 @@ pub mod prepare_archive;
 /// selected parent. This is the reusable ZIP install entry point. No archive
 /// format or save location is inferred here.
 pub fn install(zip: &Path, expected_sha256: &str, parent: &Path) -> Result<PathBuf> {
-    let source = Source::open(zip)?;
-    let archive_sha256 = sha256_hex(&source.bytes);
-    if archive_sha256 != expected_sha256 {
+    let source = fresh::FreshSource::open(zip)?;
+    if source.sha256() != expected_sha256 {
         return Err("this is not the inspected ZIP".into());
     }
-    check_plain_zip(&source.bytes)?;
-    let planned = plan(zip)?;
     let parent = Held::open(parent)?;
     let token = Ulid::new();
     let stage_name = format!("stage-zip-install-{token}");
     let final_name = format!("zip-install-{token}");
-    let staged = stage_plain(&source, &parent, &stage_name, &planned)?;
+    let staged = fresh::stage_plain(&source, &parent, &stage_name)?;
     publish(source, parent, &stage_name, &final_name, staged, None)
 }
 
@@ -88,7 +87,7 @@ pub fn reinstall(zip: &Path, expected_sha256: &str, destination: &Path) -> Resul
 }
 
 fn publish(
-    source: Source,
+    source: impl HeldArchive,
     parent: Held,
     stage_name: &str,
     final_name: &str,

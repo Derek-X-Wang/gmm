@@ -26,7 +26,7 @@ use crate::windows_files::{
     FILE_READ_DATA, READ_LIMIT,
 };
 use crate::windows_process::{Fixture, Job};
-use crate::{archive, private, reinstall_archive, windows_files};
+use crate::{archive, private, reinstall_archive, stream, windows_files};
 
 #[path = "../../src/zip_game_install/common.rs"]
 mod common;

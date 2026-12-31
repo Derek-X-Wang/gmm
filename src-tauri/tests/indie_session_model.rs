@@ -23,6 +23,9 @@ mod private;
 #[allow(dead_code)]
 mod reinstall_archive;
 #[cfg(windows)]
+#[path = "../src/zip_game_install/stream.rs"]
+mod stream;
+#[cfg(windows)]
 #[path = "../examples/indie_first_use/uninstall_archive.rs"]
 #[allow(dead_code)]
 mod uninstall_archive;

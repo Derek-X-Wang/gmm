@@ -20,6 +20,7 @@ pub use archive_installed::{
 mod verified_export;
 pub use archive_inspection::{inspect_archive, ArchiveInspection};
 mod common;
+mod fresh;
 pub(crate) mod picker_locations;
 mod private;
 mod receipt;
@@ -32,9 +33,12 @@ pub use reinstall_preview::{
 };
 mod session;
 mod session_records;
+mod stream;
 pub use session::{historical_session_end, PlayReservation, PlaySessions};
 pub(crate) use session::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};
 pub use session_records::HistoricalSessionEnd;
+#[cfg(test)]
+mod fresh_tests;
 #[cfg(test)]
 mod tests;
 mod windows_files;
@@ -46,10 +50,11 @@ use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::error::SurfaceFailureKind;
-use common::{check_plain_zip, plan, refuse_nested, Held, ReadLimitExceeded, Source};
+use common::{check_plain_zip, refuse_nested, Held, HeldArchive as _, Source};
+use fresh::{stage_plain, FreshSource};
 use receipt::{
-    components, is_exe, publish, receipt_failure, receipt_io, stage_plain, write_archive_file,
-    HeldSelection, Installed, Pinned, PublishPhase,
+    components, is_exe, publish, receipt_failure, receipt_io, write_archive_file, HeldSelection,
+    Installed, Pinned, PublishPhase,
 };
 use windows_files::{sha256_hex, FileIdentity, Fingerprint, READ_LIMIT};
 
@@ -94,23 +99,24 @@ impl Inspection {
         &self.candidates
     }
 
-    fn read(source: &Source, path: &Path) -> Result<Self> {
-        check_plain_zip(&source.bytes)?;
-        let (directories, files) = plan(path)?;
-        let candidates = files.iter().filter(|file| is_exe(file)).cloned().collect();
-        Ok(Self {
-            source_path: path.to_owned(),
-            archive_sha256: sha256_hex(&source.bytes),
-            directories,
-            files,
-            candidates,
-            source: source.identity,
-        })
+    fn of(source: &FreshSource) -> Self {
+        Self {
+            source_path: source.path().into(),
+            archive_sha256: source.sha256(),
+            directories: source.directories().to_vec(),
+            files: source.files().cloned().collect(),
+            candidates: source
+                .files()
+                .filter(|file| is_exe(file))
+                .cloned()
+                .collect(),
+            source: source.identity(),
+        }
     }
 
-    fn recheck(&self) -> Result<Source> {
-        let source = Source::open(&self.source_path)?;
-        if Self::read(&source, &self.source_path)? != *self {
+    fn recheck(&self) -> Result<FreshSource> {
+        let source = FreshSource::open(&self.source_path)?;
+        if Self::of(&source) != *self {
             return Err("the inspected ZIP changed; inspect it again".into());
         }
         Ok(source)
@@ -118,18 +124,7 @@ impl Inspection {
 }
 
 pub fn inspect(zip: &Path) -> CommandResult<Inspection> {
-    let source = Source::open(zip).map_err(|error| CommandError {
-        kind: if error.is::<ReadLimitExceeded>() {
-            SurfaceFailureKind::ZipArchiveTooLarge
-        } else {
-            SurfaceFailureKind::ZipSourceUnavailable
-        },
-        message: error.to_string(),
-    })?;
-    Inspection::read(&source, zip).map_err(|error| CommandError {
-        kind: SurfaceFailureKind::ZipArchiveRejected,
-        message: error.to_string(),
-    })
+    FreshSource::open(zip).map(|source| Inspection::of(&source))
 }
 
 /// The exact fresh child under the selected existing parent. This value is
@@ -226,11 +221,22 @@ pub fn plan_install(inspection: &Inspection, parent_path: &Path) -> CommandResul
     plan_install_with_id(inspection, parent_path, Ulid::new(), false)
 }
 
-fn recheck_source(inspection: &Inspection) -> CommandResult<Source> {
+fn recheck_source(inspection: &Inspection) -> CommandResult<FreshSource> {
     inspection.recheck().map_err(|error| CommandError {
         kind: SurfaceFailureKind::ZipSourceChanged,
         message: error.to_string(),
     })
+}
+
+/// Refuse before the first write. The volume is measured again while staging:
+/// this observation reserves nothing.
+fn require_space(source: &FreshSource, parent: &Held) -> CommandResult<()> {
+    source
+        .require_space(&parent.dir)
+        .map_err(|error| CommandError {
+            kind: SurfaceFailureKind::ZipSpaceUnavailable,
+            message: format!("Nothing was written: {error}."),
+        })
 }
 
 fn open_parent(parent_path: &Path) -> CommandResult<Held> {
@@ -246,7 +252,7 @@ fn plan_install_with_id(
     token: Ulid,
     standalone: bool,
 ) -> CommandResult<InstallPlan> {
-    let _source = recheck_source(inspection)?;
+    let source = recheck_source(inspection)?;
     let parent = open_parent(parent_path)?;
     let final_name = format!("zip-install-{token}");
     let plan = InstallPlan {
@@ -259,6 +265,7 @@ fn plan_install_with_id(
         install_id: token,
     };
     plan.check_parent(&parent, standalone)?;
+    require_space(&source, &parent)?;
     Ok(plan)
 }
 
@@ -353,6 +360,7 @@ fn install_plan(
     let source = recheck_source(&accepted.inspection)?;
     let parent = open_parent(&accepted.parent_path)?;
     accepted.check_parent(&parent, confirmation.is_some())?;
+    require_space(&source, &parent)?;
     let result = (|| -> Result<InstallationView> {
         // This is a denial-only attempt record, not a receipt or permission.
         // FILE_CREATE arbitrates concurrent replays in the same held parent.
@@ -363,8 +371,7 @@ fn install_plan(
                 write_archive_file(&parent.dir, &accepted.attempt_name(), bytes.as_bytes())
             })
             .transpose()?;
-        let planned = (accepted.inspection.directories, accepted.inspection.files);
-        let staged = stage_plain(&source, &parent, &accepted.stage_name, &planned)?;
+        let staged = stage_plain(&source, &parent, &accepted.stage_name)?;
         let installed = publish(
             source,
             parent,
@@ -376,9 +383,22 @@ fn install_plan(
         )?;
         InstallationView::read(&installed)
     })();
-    result.map_err(|error| CommandError {
-        kind: SurfaceFailureKind::ZipInstallUncertain,
-        message: error.to_string(),
+    result.map_err(|error| {
+        // Every write precedes the publishing rename, so a full volume means
+        // that nothing was published.
+        if stream::out_of_space(error.as_ref()) {
+            return CommandError {
+                kind: SurfaceFailureKind::ZipSpaceUnavailable,
+                message: format!(
+                    "The installation stopped before publication: {error}. Any attempt record \
+                     and unfinished staging folder were kept."
+                ),
+            };
+        }
+        CommandError {
+            kind: SurfaceFailureKind::ZipInstallUncertain,
+            message: error.to_string(),
+        }
     })
 }
 
@@ -426,7 +446,7 @@ impl InstallationView {
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
-        if candidates.len() > archive::MAX_ENTRIES
+        if candidates.len() > archive::INSTALL_LIMITS.entries
             || candidates.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(receipt_failure(
@@ -434,7 +454,7 @@ impl InstallationView {
                 "invalid installation candidate inventory",
             ));
         }
-        let mut budget = archive::Budget::default();
+        let mut budget = archive::Budget::new(archive::INSTALL_LIMITS);
         for candidate in &candidates {
             budget
                 .charge(candidate)

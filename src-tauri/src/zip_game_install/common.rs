@@ -1,5 +1,5 @@
 //! Shared read-only ZIP planning and held filesystem inventory.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _};
 use std::path::Path;
@@ -12,14 +12,16 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE};
 
-use super::{archive, windows_files, Result};
+use super::{archive, stream, windows_files, Result};
 use windows_files::{
-    normalized_handle_path, ntstatus_to_io, regular_identity, sha256_hex, AnchoredDir,
-    FileIdentity, Fingerprint, FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, READ_LIMIT,
+    fingerprint_open_regular, normalized_handle_path, ntstatus_to_io, read_open_regular,
+    regular_identity, sha256_hex, AnchoredDir, FileIdentity, Fingerprint, FILE_NON_DIRECTORY_FILE,
+    FILE_READ_DATA, READ_LIMIT,
 };
 
 pub(super) const INSTALL_RECEIPT: &str = "zip-install-v1.json";
 
+#[allow(dead_code)] // Used by the separate first-use state flow.
 pub(super) const ZIP_OPTIONS: ImportZipOptions = ImportZipOptions {
     max_uncompressed_bytes: READ_LIMIT,
     max_entries: archive::MAX_ENTRIES as u32,
@@ -84,6 +86,61 @@ pub(super) fn split(path: &Path) -> Result<(&Path, &str)> {
 
 /// A caller's file, open for reading. Nobody can write, rename or delete it
 /// while this lives, and a file that is already open for writing is refused.
+pub(super) struct HeldFile {
+    pub(super) held: Held,
+    pub(super) file: File,
+    pub(super) identity: FileIdentity,
+    pub(super) path: String,
+    pub(super) name: String,
+}
+
+pub(super) fn open_source(path: &Path) -> Result<HeldFile> {
+    let (parent, name) = split(path)?;
+    let held = Held::open(parent)?;
+    windows_files::require_simple_name(name)?;
+    let file = held
+        .dir
+        .nt_open_relative(
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            OPEN_FILE,
+        )
+        .map_err(|status| {
+            let error = ntstatus_to_io(status);
+            match error.raw_os_error() {
+                Some(code) if code == ERROR_SHARING_VIOLATION as i32 => {
+                    format!("{name:?} is in use; close the program that has it open")
+                }
+                _ => format!("cannot open {name:?}: {error}"),
+            }
+        })?;
+    let identity = regular_identity(&file)?;
+    let canonical = normalized_handle_path(&file)?;
+    if Path::new(&canonical) != held.dir.path.join(name) {
+        return Err(format!("refusing {name:?}: use the file's exact name").into());
+    }
+    Ok(HeldFile {
+        path: path.to_str().ok_or("the path is not valid Unicode")?.into(),
+        name: name.into(),
+        held,
+        file,
+        identity,
+    })
+}
+
+/// The held ZIP that an installation is published from.
+pub(super) trait HeldArchive {
+    fn path(&self) -> &str;
+    fn identity(&self) -> FileIdentity;
+    fn sha256(&self) -> String;
+    /// Read the still open file again and compare.
+    fn check_unchanged(&mut self) -> Result<()>;
+    /// Compare a freshly opened copy.
+    fn matches_copy(&self, copy: &File) -> Result<bool>;
+}
+
+/// A held file of at most `READ_LIMIT` bytes, together with its contents.
 pub(super) struct Source {
     #[allow(dead_code)] // Keeps the source ancestors held; the state flow also inspects them.
     pub(super) held: Held,
@@ -97,38 +154,14 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let (parent, name) = split(path)?;
-        let held = Held::open(parent)?;
-        windows_files::require_simple_name(name)?;
-        let file = held
-            .dir
-            .nt_open_relative(
-                name,
-                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ,
-                OPEN_FILE,
-            )
-            .map_err(|status| {
-                let error = ntstatus_to_io(status);
-                match error.raw_os_error() {
-                    Some(code) if code == ERROR_SHARING_VIOLATION as i32 => {
-                        format!("{name:?} is in use; close the program that has it open")
-                    }
-                    _ => format!("cannot open {name:?}: {error}"),
-                }
-            })?;
-        let identity = regular_identity(&file)?;
-        let canonical = normalized_handle_path(&file)?;
-        if Path::new(&canonical) != held.dir.path.join(name) {
-            return Err(format!("refusing {name:?}: use the file's exact name").into());
-        }
-        let bytes = read_all(&file, READ_LIMIT)?;
+        let source = open_source(path)?;
+        let bytes = read_all(&source.file, READ_LIMIT)?;
         Ok(Self {
-            path: path.to_str().ok_or("the path is not valid Unicode")?.into(),
-            name: name.into(),
-            held,
-            file,
-            identity,
+            held: source.held,
+            file: source.file,
+            identity: source.identity,
+            path: source.path,
+            name: source.name,
             bytes,
         })
     }
@@ -142,6 +175,28 @@ impl Source {
             return Err("the source file changed while it was used".into());
         }
         Ok(())
+    }
+}
+
+impl HeldArchive for Source {
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
+    fn sha256(&self) -> String {
+        sha256_hex(&self.bytes)
+    }
+
+    fn check_unchanged(&mut self) -> Result<()> {
+        Source::check_unchanged(self)
+    }
+
+    fn matches_copy(&self, copy: &File) -> Result<bool> {
+        Ok(read_open_regular(copy)?.1 == self.bytes)
     }
 }
 
@@ -159,15 +214,48 @@ fn read_all(mut file: &File, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Every file and directory below a content directory, all held open: no
-/// listed file can be written, and nothing listed can be renamed or deleted.
-/// What is on disk is held to the limits of an archive: its paths and depth by
-/// `budget`, and the bytes of all files together by `READ_LIMIT`.
-#[derive(Default)]
+/// How a tree is read, and read again to compare it.
+#[derive(Clone, Copy)]
+pub(super) struct TreeScope {
+    limits: archive::Limits,
+    /// Bytes of all files together.
+    bytes: u64,
+    /// Keep every file and directory open.
+    hold: bool,
+}
+
+impl TreeScope {
+    const HELD: Self = Self {
+        limits: archive::BACKUP_LIMITS,
+        bytes: READ_LIMIT,
+        hold: true,
+    };
+
+    /// A fresh ordinary installation of exactly `bytes`. It can have many
+    /// thousands of files, so each is open only while it is read. Publication
+    /// reads the whole tree again under its final name, by identity and digest.
+    #[allow(dead_code)] // Used by crates with the fresh installer.
+    pub(super) fn installed(bytes: u64) -> Self {
+        Self {
+            limits: archive::INSTALL_LIMITS,
+            bytes,
+            hold: false,
+        }
+    }
+}
+
+/// Every file and directory below a content directory. `hold` keeps them all
+/// open: no listed file can be written, and nothing listed can be renamed or
+/// deleted. What is on disk is held to the limits of its scope. File contents
+/// are digested in a fixed buffer, never collected.
 pub(super) struct Tree {
+    pub(super) scope: TreeScope,
     pub(super) directories: Vec<String>,
     pub(super) files: Vec<GameFile>,
+    /// Identity of every directory, by its relative path.
+    pub(super) identities: BTreeMap<String, FileIdentity>,
     held_files: Vec<File>,
+    #[allow(dead_code)] // Some including crates only hold them.
     pub(super) held_directories: Vec<AnchoredDir>,
     budget: archive::Budget,
     bytes: u64,
@@ -175,7 +263,20 @@ pub(super) struct Tree {
 
 impl Tree {
     pub(super) fn hold(content: &AnchoredDir) -> Result<Self> {
-        let mut tree = Self::default();
+        Self::read(content, TreeScope::HELD)
+    }
+
+    pub(super) fn read(content: &AnchoredDir, scope: TreeScope) -> Result<Self> {
+        let mut tree = Self {
+            scope,
+            directories: Vec::new(),
+            files: Vec::new(),
+            identities: BTreeMap::new(),
+            held_files: Vec::new(),
+            held_directories: Vec::new(),
+            budget: archive::Budget::new(scope.limits),
+            bytes: 0,
+        };
         tree.add(content, "")?;
         tree.directories.sort();
         tree.files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -192,8 +293,11 @@ impl Tree {
             if entry.file_type()?.is_dir() {
                 let child = dir.open_child_dir(name)?;
                 self.add(&child, &format!("{path}/"))?;
+                self.identities.insert(path.clone(), child.identity);
                 self.directories.push(path);
-                self.held_directories.push(child);
+                if self.scope.hold {
+                    self.held_directories.push(child);
+                }
             } else {
                 let file = dir
                     .nt_open_relative(
@@ -203,19 +307,15 @@ impl Tree {
                         OPEN_FILE,
                     )
                     .map_err(ntstatus_to_io)?;
-                let identity = regular_identity(&file)?;
                 // The rest of the total, which each read stays within.
-                let bytes = read_all(&file, READ_LIMIT - self.bytes)?;
-                self.bytes += bytes.len() as u64;
-                let file_record = Fingerprint {
-                    identity,
-                    sha256: sha256_hex(&bytes),
-                };
-                self.files.push(GameFile {
-                    path,
-                    file: file_record,
-                });
-                self.held_files.push(file);
+                let (bytes, record) =
+                    fingerprint_open_regular(&file, self.scope.bytes - self.bytes)?
+                        .ok_or(ReadLimitExceeded)?;
+                self.bytes += bytes;
+                self.files.push(GameFile { path, file: record });
+                if self.scope.hold {
+                    self.held_files.push(file);
+                }
             }
         }
         Ok(())
@@ -227,46 +327,24 @@ impl Tree {
 pub(super) fn check_plain_zip(bytes: &[u8]) -> Result<()> {
     archive::check(bytes)?;
     let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-    let has_manifest = zip.file_names().any(|name| name == "manifest.json");
-    let has_root = zip
-        .file_names()
-        .any(|name| name == "game/" || name == "save/");
-    if has_manifest && has_root {
-        return Err("GMM package envelope requires archive-inspect and archive-reinstall".into());
-    }
-    Ok(())
+    stream::refuse_gmm_package(zip.file_names().map(|name| match name.strip_suffix('/') {
+        Some(path) => (path, true),
+        None => (name, false),
+    }))
 }
 
 /// What an archive will create: directories, then files, sorted. Its caller has
 /// run `archive::check`, so the entries read here are few and short.
+#[allow(dead_code)] // Used by the separate first-use state flow.
 pub(super) fn plan(zip: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut directories, mut files) = (BTreeSet::new(), Vec::new());
-    let mut budget = archive::Budget::default();
-    for entry in zip_import::entry_names(zip, ZIP_OPTIONS)? {
-        let parts: Vec<&str> = entry
-            .path
-            .components()
-            .map(|part| part.as_os_str().to_str().ok_or("a name is not Unicode"))
-            .collect::<std::result::Result<_, _>>()?;
-        let parents = parts.len() - usize::from(!entry.is_dir);
-        for end in 1..=parents {
-            let directory = parts[..end].join("/");
-            if !directories.contains(&directory) {
-                budget.charge(&directory)?;
-                directories.insert(directory);
-            }
-        }
-        if !entry.is_dir {
-            let file = parts.join("/");
-            budget.charge(&file)?;
-            files.push(file);
-        }
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err("the archive has no files to import".into());
-    }
-    Ok((directories.into_iter().collect(), files))
+    let entries = zip_import::entry_names(zip, ZIP_OPTIONS)?
+        .into_iter()
+        .map(|entry| (entry.path, (!entry.is_dir).then_some(())));
+    let (directories, files) = stream::inventory(entries, archive::Budget::default())?;
+    Ok((
+        directories,
+        files.into_iter().map(|(path, ())| path).collect(),
+    ))
 }
 
 pub(super) fn refuse_nested(parent: &Held) -> Result<()> {

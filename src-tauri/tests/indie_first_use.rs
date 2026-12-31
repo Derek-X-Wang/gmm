@@ -16,6 +16,10 @@ mod private;
 #[path = "../src/zip_game_install/reinstall_archive.rs"]
 #[allow(dead_code)] // The save-only reader is covered by its own tests.
 mod reinstall_archive;
+#[path = "../src/zip_game_install/stream.rs"]
+mod stream;
+#[path = "indie_first_use/streaming.rs"]
+mod streaming;
 #[cfg(windows)]
 #[path = "../examples/indie_first_use/uninstall_archive.rs"]
 #[allow(dead_code)] // The standalone writer has additional negative cases.
