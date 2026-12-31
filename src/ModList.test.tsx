@@ -444,13 +444,15 @@ it("keeps a complete Game heading and peer count unqualified", async () => {
   expect(screen.getByRole("heading", { level: 2 })).toBeVisible();
   expect(screen.getByRole("button", { name: "1 conflict" })).toBeVisible();
   expect(screen.queryByText(/full result is unverified/)).not.toBeInTheDocument();
-  expect(screen.getByText(/Shared resource hashes may cause Mods/)).toBeVisible();
+  expect(screen.getByText(/INI conflict: “March Outfit” and “peer” override the same 3dmigoto INI resource\./)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Show March Outfit in list" })).toBeVisible();
   const disclosure = screen.getByText("Conflict evidence");
   expect(disclosure.closest("details")).not.toHaveAttribute("open");
   // jsdom has no browser keyboard activation for native details. Verify
   // disclosure semantics and exercise the click; Windows UI remains separate.
   await userEvent.click(disclosure);
   expect(disclosure.closest("details")).toHaveAttribute("open");
+  expect(screen.getByText(/Shared resource hashes may cause Mods/)).toBeVisible();
   expect(screen.getByText(/Hash 42:/)).toBeVisible();
 });
 

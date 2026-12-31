@@ -17,7 +17,6 @@ import {
   setModEnabled,
   setModUpdateCheckEnabled,
   type Conflict,
-  type ConflictReport,
   type GameCode as ApiGameCode,
   type Mod,
 } from "./api";
@@ -33,10 +32,14 @@ import { CommandErrorNotice } from "./CommandErrorNotice";
 import { commandFailureMessage } from "./commandError";
 import { ModDetailPanel } from "./ModDetailPanel";
 import { evidenceDetail, evidenceValue, readEvidence, type Evidence } from "./queryEvidence";
+import {
+  cancelConflictQueries,
+  explainIniConflicts,
+  hasOnlyInFlightOmissions,
+  type IniConflictAction,
+} from "./conflictExplanation";
 
-export function hasOnlyInFlightOmissions(omitted: ConflictReport["omitted"]): boolean {
-  return omitted.length > 0 && omitted.every((entry) => entry.cause === "inFlight");
-}
+export { hasOnlyInFlightOmissions };
 
 /**
  * Per-mod badge that surfaces an available upstream version + Apply
@@ -72,6 +75,7 @@ function ModUpdateBadge({
       qc.invalidateQueries({ queryKey: ["mods", game] });
       qc.invalidateQueries({ queryKey: ["modUpdates", game] });
       qc.invalidateQueries({ queryKey: ["variants", modId] });
+      cancelConflictQueries(qc, game);
       qc.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -204,6 +208,35 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
 
   const renderedMods = establishedMods ?? [];
   const rowRefs = useRef(new Map<string, HTMLLIElement>());
+  const [highlightedModId, setHighlightedModId] = useState<string | null>(null);
+  const [conflictActionNotice, setConflictActionNotice] = useState("");
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setHighlightedModId(null);
+    setConflictActionNotice("");
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [game]);
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+  }, []);
+  const focusModRow = (modId: string) => {
+    const row = rowRefs.current.get(modId);
+    const name = renderedMods.find((mod) => mod.id === modId)?.name ?? modId;
+    if (row) {
+      row.scrollIntoView?.({ block: "nearest" });
+      row.focus();
+    }
+    setHighlightedModId(modId);
+    setConflictActionNotice(`Focused ${name} in the Mod list. No Mod settings were changed.`);
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedModId(null);
+      highlightTimerRef.current = null;
+    }, 1800);
+  };
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [focusInspector, setFocusInspector] = useState(false);
   const inspectorCloseRef = useRef<HTMLButtonElement>(null);
@@ -258,6 +291,19 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
   const conflictEvidence = readEvidence(conflicts);
   const conflictReport = evidenceValue(conflictEvidence);
   const conflictUnverified = conflictEvidence.kind === "stale" || conflictEvidence.kind === "unavailable";
+  // Read fetchStatus directly from the query observer results (not the query
+  // cache) so the optimistic "fetching" state on a Game-tab switch or remount
+  // withholds the affirmative no-conflicts summary on the very first render.
+  const conflictExplanation = explainIniConflicts(conflictEvidence, modsEvidence, {
+    readsSettled: mods.fetchStatus === "idle" && conflicts.fetchStatus === "idle",
+  });
+  const handleConflictAction = (action: IniConflictAction) => {
+    if (action.kind === "retry") {
+      void conflicts.refetch();
+      return;
+    }
+    focusModRow(action.modId);
+  };
   const check = useSessionCheck();
   const { session } = check;
   const sessionBlocked = !session.isSuccess || !!session.data;
@@ -267,6 +313,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       setModEnabled(id, enabled, game),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -300,6 +347,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -315,6 +363,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       `Could not retire the transition producer: ${commandFailureMessage(error)}`, true),
     onSettled: (_, __, { game }) => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -329,6 +378,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       `Could not release the interrupted enable or disable: ${commandFailureMessage(error)}`, true),
     onSettled: (_, __, { game }) => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -394,31 +444,54 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
         detail="Conflict information is unavailable; this is not a “no conflicts” result."
       />
 
-      {conflictEvidence.kind === "stale" && <p className="small">Previous Conflict reading. Current impact unknown; retry the Conflict check. {evidenceDetail(conflictEvidence)}</p>}
-      {conflictReport && (conflictReport.conflicts.length > 0 || conflictReport.omitted.length > 0) && (
-        <div className="conflict-summary">
-          <p className="small">
-            {conflictReport.conflicts.length > 0
-              ? "Shared resource hashes may cause Mods to override each other. Review the affected Mods and disable one if needed."
-              : "Conflict impact unknown. Review the unscanned Mods and resolve their recovery warnings before play."}
-            {(conflictReport.omitted.length > 0 || conflictUnverified)
-              && " The full Conflict reading is unverified."}
-          </p>
-          <details>
+      {conflictExplanation ? (
+        <div
+          className={`conflict-summary conflict-summary--${conflictExplanation.tone}`}
+          data-conflict-outcome={conflictExplanation.kind}
+        >
+          <p className="conflict-summary__headline">{conflictExplanation.headline}</p>
+          {conflictExplanation.action ? (
+            <div className="conflict-summary__actions">
+              <button
+                type="button"
+                onClick={() => handleConflictAction(conflictExplanation.action!)}
+              >
+                {conflictExplanation.action.label}
+              </button>
+            </div>
+          ) : null}
+          {conflictActionNotice ? (
+            <p className="small muted" role="status" aria-live="polite">
+              {conflictActionNotice}
+            </p>
+          ) : null}
+          <details className="conflict-summary__details">
             <summary>Conflict evidence</summary>
-            <ul>{conflictReport.conflicts.map((conflict) => <li key={conflict.hash}>
-              Hash {conflict.hash}: {conflict.mod_ids.map((id) => renderedMods.find((mod) => mod.id === id)?.name ?? id).join(", ")}
-            </li>)}</ul>
-            {conflictReport.omitted.length > 0 && <ul>{conflictReport.omitted.map((entry) => <li key={entry.mod_id}>
-              {renderedMods.find((mod) => mod.id === entry.mod_id)?.name ?? entry.mod_id}: {entry.cause === "inFlight" ? "enable/disable transition in flight" : "deployment unestablished"}
-            </li>)}</ul>}
+            {conflictExplanation.statusDetail ? <p>{conflictExplanation.statusDetail}</p> : null}
+            <p>{conflictExplanation.scopeNote}</p>
+            {conflictExplanation.entries.length > 0 ? (
+              <ul>
+                {conflictExplanation.entries.map((entry) => (
+                  <li key={entry.hash}>
+                    Hash {entry.hash}
+                    {entry.sections.length > 0 ? ` (${entry.sections.join(", ")})` : ""}:{" "}
+                    {entry.modNames.join(", ")}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {conflictExplanation.omissions.length > 0 ? (
+              <ul>
+                {conflictExplanation.omissions.map((entry) => (
+                  <li key={entry.modId}>
+                    {entry.modName}: {entry.reasonText}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </details>
         </div>
-      )}
-      {conflictEvidence.kind === "unavailable" && (
-        <p className="small">Conflict impact unknown. Retry the Conflict check before deciding whether to play. {evidenceDetail(conflictEvidence)}</p>
-      )}
-      {conflictUnverified && <button type="button" onClick={() => void conflicts.refetch()}>Retry Conflict check</button>}
+      ) : null}
       <SessionCheckNotice check={check} />
       <div className="mod-workspace">
       <div className="mod-workspace__list">
@@ -447,7 +520,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
               }
             }}
             onKeyDown={(event) => navigateRows(event, m.id)}
-            className={`mods__row${selectedId === m.id ? " mods__row--selected" : ""}${m.reinstallRecovery || m.enabledTransitionRecovery ? " mods__row--quarantined" : ""}`}
+            className={`mods__row${selectedId === m.id ? " mods__row--selected" : ""}${m.reinstallRecovery || m.enabledTransitionRecovery ? " mods__row--quarantined" : ""}${highlightedModId === m.id ? " mods__row--conflict-focus" : ""}`}
           >
             <div className="mods__main">
               <strong>{m.name}</strong>
@@ -763,6 +836,7 @@ function VariantSelector({
     mutationFn: (variantId: string) => setActiveVariant(modId, variantId, game),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["variants", modId] });
+      cancelConflictQueries(qc, game);
       qc.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });

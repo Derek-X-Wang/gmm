@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { CommandErrorNotice } from "./CommandErrorNotice";
+import { cancelConflictQueries } from "./conflictExplanation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -78,6 +79,7 @@ export function LibraryAuditWarning({ game }: { game: GameCode }) {
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["libraryAudit"] });
     void qc.invalidateQueries({ queryKey: ["mods"] });
+    cancelConflictQueries(qc);
     void qc.invalidateQueries({ queryKey: ["conflicts"] });
     void qc.invalidateQueries({ queryKey: ["modUpdates"] });
     void qc.invalidateQueries({ queryKey: ["libraryPaths"] });

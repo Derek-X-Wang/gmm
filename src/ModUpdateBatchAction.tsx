@@ -6,6 +6,7 @@ import {
 } from "./api";
 import { SessionCheckNotice, useSessionCheck } from "./SessionCheckNotice";
 import { commandFailureMessage } from "./commandError";
+import { cancelConflictQueries } from "./conflictExplanation";
 
 type BatchView = {
   mods: BatchMod[];
@@ -76,6 +77,7 @@ export function useModUpdateBatches(viewedGame: GameCode) {
     },
     onSettled: (_report, _error, { selected }) => {
       // A rejected command can still leave recovery state. Refresh on either outcome.
+      cancelConflictQueries(qc, selected);
       for (const key of ["mods", "modUpdates", "conflicts"]) {
         void qc.invalidateQueries({ queryKey: [key, selected] });
       }
