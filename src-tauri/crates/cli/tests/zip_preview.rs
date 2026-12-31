@@ -972,6 +972,7 @@ fn binary_confirms_exact_review_and_refuses_repeat_even_after_child_moves() {
     expected_view["readOnly"] = json!(true);
     expected_view["payloadVerified"] = json!(false);
     expected_view["selectionState"] = json!("preselected");
+    expected_view["historicalSessionEnd"] = json!({"assessment": "unknown"});
     assert_eq!(fixture.show(&installed, 0), expected_view);
     assert_eq!(fs::read(installed.join("archive.zip")).unwrap(), archive);
     assert_eq!(
@@ -1299,6 +1300,7 @@ fn show_reopens_exact_multi_candidate_receipt_and_current_selection_without_writ
         "assessment": "receiptReopened",
         "readOnly": true,
         "payloadVerified": false,
+        "historicalSessionEnd": {"assessment": "unknown"},
     });
     assert_eq!(result["selected"], Value::Null);
     assert_eq!(fixture.show(&child, 0), expected);

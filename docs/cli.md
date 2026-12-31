@@ -681,7 +681,8 @@ gmm-cli zip-show --installation "C:\Test\Games\zip-install-01ARZ3NDEKTSV4RRFFQ69
 
 Supply the full, exact local NTFS path of one published child. This command
 works without the original source ZIP, a GMM profile or a running window.
-It does not inspect other children, the Library, attempt claims or stages.
+It does not inspect other children, the Library, or installation attempt
+claims or stages.
 It neither selects nor executes a candidate, and it creates no files, lock,
 settings or database. The same applies to refusals.
 
@@ -692,6 +693,19 @@ child ULID), `sourcePath` and `archiveSha256` (recorded source information),
 for a sole candidate, `recorded` for a persisted multi-candidate choice,
 `unset` otherwise). It also contains `assessment: "receiptReopened"`,
 `readOnly: true` and `payloadVerified: false`.
+
+`historicalSessionEnd` is an additive, read-only assessment of independently
+reopened v1 Play records for this exact installation and selection:
+
+| `assessment` | Historical evidence |
+| --- | --- |
+| `unknown` | No independently verifiable terminal evidence, including missing, partial, changed, unrecognized or contradictory records |
+| `recordedNeverStarted` | Matching pending and NeverStarted terminal records with no start evidence |
+| `recordedCompleted` | Matching pending and Completed terminal records. `independentStartRecorded` is true if a matching separate start record was also verified, and false for an intact terminal without one |
+
+Both record stages must be proven absent. A present but unverifiable start
+record produces `unknown`. The historical assessment carries no process
+identity, current session state, success claim, or operation authority.
 
 Reopening checks the private receipt, root/parent/content identities, the
 recorded candidate inventory and, when selected, that candidate's identity,

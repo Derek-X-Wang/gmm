@@ -446,7 +446,7 @@ fn paired_view_json(
 
 #[cfg(windows)]
 fn installed(path: &std::path::Path) -> CommandResult<Value> {
-    use gmm_lib::zip_game_install::reopen;
+    use gmm_lib::zip_game_install::{historical_session_end, reopen};
     use serde_json::json;
     use SurfaceFailureKind::*;
 
@@ -472,6 +472,8 @@ fn installed(path: &std::path::Path) -> CommandResult<Value> {
     result["selectionState"] = json!(selection_state);
     result["readOnly"] = json!(true);
     result["payloadVerified"] = json!(false);
+    result["historicalSessionEnd"] = serde_json::to_value(historical_session_end(&view))
+        .map_err(|_| receipt_error(ZipReceiptUnreadable))?;
     Ok(result)
 }
 
