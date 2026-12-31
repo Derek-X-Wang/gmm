@@ -39,9 +39,11 @@ jobs:
           fetch-depth: 0
 
       # Decides whether the installer and updater jobs run. Only a pull request
-      # whose every changed path is plain app source, tests or docs skips them;
-      # an unknown path or an empty change list runs them. Pushes to main skip
-      # them (the nightly covers main); every other event runs them.
+      # whose every changed path is plain app source, tests or docs skips them.
+      # Installed startup, window, CLI and updater inputs are never plain. An
+      # unknown path, an empty change list, or a checkout that is not the merge
+      # of the event's base and head runs them. Pushes to main skip them (the
+      # nightly covers main); every other event runs them.
       - name: Classify installer inputs
         id: inputs
         env:
@@ -52,15 +54,21 @@ jobs:
         run: |
           set -euo pipefail
           installer=true
+          installed='^(src-tauri/src/(lib|main|runtime/window|core/recommended_importers|core/diagnostics)\.rs$|src/(updater\.ts|main\.tsx)$|src-tauri/tests/updater_signature\.rs$|src-tauri/crates/cli/src/)'
           plain='^(docs/|manifest/|\.claude/|\.out-of-scope/|\.vscode/|[^/]+\.md$|src/|src-tauri/(src|tests|examples)/|src-tauri/crates/(cli|loader|manifest-validator|noop_dll|probe|victim|xtask)/(src|tests)/)'
           if [ "$FULL" != true ] && [ "$EVENT" = push ]; then
             installer=false
           elif [ "$FULL" != true ] && [ "$EVENT" = pull_request ]; then
-            changed="$(git diff --name-only --no-renames "$BASE...$HEAD")"
-            # diagnostics.rs holds the marker the installer scripts wait for.
-            if [ -n "$changed" ] && ! grep -qx 'src-tauri/src/core/diagnostics.rs' <<<"$changed"; then
-              other="$(grep -vE "$plain" <<<"$changed" || [ $? -eq 1 ])"
-              if [ -z "$other" ]; then installer=false; fi
+            # The checkout is GitHub's evaluated merge commit. Compare its tree
+            # with its first parent, once both parents match the event.
+            read -r -a parents <<<"$(git log -1 --format=%P HEAD)"
+            if [ "${#parents[@]}" -eq 2 ] && [ "${parents[0]}" = "$BASE" ] && [ "${parents[1]}" = "$HEAD" ]; then
+              changed="$(git diff --name-only --no-renames "${parents[0]}" HEAD)"
+              if [ -n "$changed" ]; then
+                needed="$(grep -E "$installed" <<<"$changed" || [ $? -eq 1 ])"
+                other="$(grep -vE "$plain" <<<"$changed" || [ $? -eq 1 ])"
+                if [ -z "$needed$other" ]; then installer=false; fi
+              fi
             fi
           fi
           echo "installer=$installer" | tee -a "$GITHUB_OUTPUT"
@@ -257,11 +265,13 @@ jobs:
         run: cargo test --workspace
 
       # A full `cargo test` builds the examples; selecting targets does not,
-      # and two of the selected tests launch the `indie_cli` example.
-      - name: cargo build examples (Windows fast tier)
+      # and two of the selected tests launch `indie_cli`. It stays separate
+      # from `cargo build` above: building any example turns on dev-dependency
+      # features, and that step is the one compile without them.
+      - name: cargo build indie_cli example (Windows fast tier)
         if: env.FAST_WINDOWS == 'true'
         working-directory: src-tauri
-        run: cargo build --workspace --examples
+        run: cargo build --workspace --example indie_cli
 
       # Fast tier: the Ubuntu entry already runs every platform-neutral test.
       # This adds the Windows-only targets, the save, data, migration and
@@ -289,6 +299,11 @@ jobs:
           --test indie_win_save_restore_proof
           --test indie_uninstall_archive
           --test indie_uninstall_guard
+          --test indie_first_use
+          --test library_audit
+          --test game_path_status
+          --test game_path
+          --test detect_epic
           --test migrations
           --test import_atomic
           --test zip_import
@@ -345,8 +360,9 @@ jobs:
   installer:
     name: installer smoke (windows)
     needs: script-lint
-    # Skips only on an explicit 'false'; a missing classification still runs.
-    if: ${{ !cancelled() && needs.script-lint.outputs.installer != 'false' }}
+    # Not started when lint or classification failed (`check` is red then).
+    # After a successful lint, only an explicit 'false' skips.
+    if: ${{ needs.script-lint.result == 'success' && needs.script-lint.outputs.installer != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -413,8 +429,9 @@ jobs:
   updater:
     name: installer lifecycle + updater e2e (windows)
     needs: script-lint
-    # Skips only on an explicit 'false'; a missing classification still runs.
-    if: ${{ !cancelled() && needs.script-lint.outputs.installer != 'false' }}
+    # Not started when lint or classification failed (`check` is red then).
+    # After a successful lint, only an explicit 'false' skips.
+    if: ${{ needs.script-lint.result == 'success' && needs.script-lint.outputs.installer != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
