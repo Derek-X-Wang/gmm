@@ -146,6 +146,12 @@ pub fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
 
 pub fn regular_identity(file: &File) -> io::Result<FileIdentity> {
     let info = handle_info(file)?;
+    regular_identity_from_info(&info)
+}
+
+pub(super) fn regular_identity_from_info(
+    info: &BY_HANDLE_FILE_INFORMATION,
+) -> io::Result<FileIdentity> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
         || info.nNumberOfLinks != 1
@@ -154,7 +160,7 @@ pub fn regular_identity(file: &File) -> io::Result<FileIdentity> {
             "expected one regular, non-reparse, single-link file",
         ));
     }
-    Ok(identity_from_info(&info))
+    Ok(identity_from_info(info))
 }
 
 pub fn directory_identity(file: &File) -> io::Result<FileIdentity> {

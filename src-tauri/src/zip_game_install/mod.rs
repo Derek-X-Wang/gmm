@@ -35,6 +35,8 @@ pub use session::{historical_session_end, PlayReservation, PlaySessions};
 pub(crate) use session::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};
 pub use session_records::HistoricalSessionEnd;
 #[cfg(test)]
+mod test_archive_fixture;
+#[cfg(test)]
 mod tests;
 mod windows_files;
 
