@@ -264,14 +264,16 @@ jobs:
         working-directory: src-tauri
         run: cargo test --workspace
 
-      # A full `cargo test` builds the examples; selecting targets does not,
-      # and two of the selected tests launch `indie_cli`. It stays separate
-      # from `cargo build` above: building any example turns on dev-dependency
-      # features, and that step is the one compile without them.
-      - name: cargo build indie_cli example (Windows fast tier)
+      # A full `cargo test` builds the examples; selecting targets does not.
+      # Selected tests launch these two: indie_first_use both of them,
+      # owned_fixture_launch_windows and indie_win_save_restore_proof
+      # `indie_cli`. This stays separate from `cargo build` above: building any
+      # example turns on dev-dependency features, and that step is the one
+      # compile without them.
+      - name: cargo build fixture examples (Windows fast tier)
         if: env.FAST_WINDOWS == 'true'
         working-directory: src-tauri
-        run: cargo build --workspace --example indie_cli
+        run: cargo build --workspace --example indie_cli --example indie_first_use
 
       # Fast tier: the Ubuntu entry already runs every platform-neutral test.
       # This adds the Windows-only targets, the save, data, migration and
