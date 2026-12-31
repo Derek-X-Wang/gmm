@@ -95,25 +95,7 @@ impl QualifiedPlayAdapter {
     }
 }
 
-/// Only the private owner adapter can supply a fresh observation. The
-/// identity is historical evidence if persisted; it cannot reopen a process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StartedProcess {
-    pub(super) pid: u32,
-    pub(super) created: u64,
-    pub(super) image: FileIdentity,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StartEvidence {
-    version: u32,
-    identity: FileIdentity,
-    pub(super) pending: Fingerprint,
-    pub(super) token: String,
-    pub(super) process: StartedProcess,
-}
+pub(super) use super::super::session_records::{StartEvidence, StartedProcess};
 
 impl PlaySessions {
     /// One explicit Rust-owned request. Hold the existing selection and
@@ -292,18 +274,8 @@ pub(super) fn reopen_started(expected: &InstallationView) -> Result<StartEvidenc
     }
     let file = private::open_file(root, RECORD)?;
     let (fingerprint, bytes) = read_exact(root, RECORD, &file)?;
-    let record: StartEvidence = serde_json::from_slice(&bytes)?;
-    if record.version != 1
-        || record.identity != fingerprint.identity
-        || record.pending != pending
-        || record.token != claim.token
-        || record.process.pid == 0
-        || record.process.created == 0
-        || record.process.image != play.pinned.candidate.file.identity
-        || serde_json::to_vec(&record)? != bytes
-    {
-        return Err("Play acknowledgement evidence changed".into());
-    }
+    let record = session_records::decode_start(&fingerprint, &bytes, &pending, &claim)
+        .ok_or("Play acknowledgement evidence changed")?;
     if !root.is_proven_absent(terminal::RECORD)?
         && terminal::reopen_terminal(expected)?.outcome != terminal::Outcome::Completed
     {

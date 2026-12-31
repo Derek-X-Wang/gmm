@@ -11,21 +11,7 @@ pub(super) const STAGE: &str = "zip-play-terminal-stage-v1.json";
 pub(super) const RECORD: &str = "zip-play-terminal-v1.json";
 pub(super) const LIMIT: u64 = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Outcome {
-    NeverStarted,
-    Completed,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TerminalEvidence {
-    version: u32,
-    identity: FileIdentity,
-    pub(super) pending: Fingerprint,
-    pub(super) token: String,
-    pub(super) outcome: Outcome,
-}
+pub(super) use super::super::session_records::{Outcome, TerminalEvidence};
 
 pub(super) fn read_exact(
     root: &AnchoredDir,
@@ -142,15 +128,8 @@ pub(super) fn reopen_terminal(expected: &super::InstallationView) -> Result<Term
     }
     let final_file = private::open_file(root, RECORD)?;
     let (final_fingerprint, bytes) = read_exact(root, RECORD, &final_file)?;
-    let record: TerminalEvidence = serde_json::from_slice(&bytes)?;
-    if record.version != 1
-        || record.identity != final_fingerprint.identity
-        || record.pending != pending
-        || record.token != claim.token
-        || serde_json::to_vec(&record)? != bytes
-    {
-        return Err("Play terminal evidence changed".into());
-    }
+    let record = session_records::decode_terminal(&final_fingerprint, &bytes, &pending, &claim)
+        .ok_or("Play terminal evidence changed")?;
     play.recheck()?;
     if !root.is_proven_absent(STAGE)? {
         return Err("Play terminal stage remains uncertain".into());
@@ -164,12 +143,7 @@ pub(super) fn reopen_pending(play: &HeldPlay) -> Result<(File, Fingerprint, Clai
     let root = &play.installed.root.dir;
     let file = private::open_file(root, CLAIM)?;
     let (pending, bytes) = read_exact(root, CLAIM, &file)?;
-    let claim: ClaimEvidence = serde_json::from_slice(&bytes)?;
-    if claim.token.parse::<Ulid>()?.to_string() != claim.token
-        || claim != ClaimEvidence::new(play, &claim.token)
-        || serde_json::to_vec(&claim)? != bytes
-    {
-        return Err("Play pending evidence changed".into());
-    }
+    let claim = session_records::decode_claim(&bytes, &ClaimEvidence::new(play, ""))
+        .ok_or("Play pending evidence changed")?;
     Ok((file, pending, claim))
 }

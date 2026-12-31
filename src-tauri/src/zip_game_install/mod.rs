@@ -30,8 +30,10 @@ pub use reinstall_preview::{
     ReinstalledArchive, SaveChoice,
 };
 mod session;
+mod session_records;
+pub use session::{historical_session_end, PlayReservation, PlaySessions};
 pub(crate) use session::{PlayAcknowledgement, PlayPreflightFailure, QualifiedPlayAdapter};
-pub use session::{PlayReservation, PlaySessions};
+pub use session_records::HistoricalSessionEnd;
 #[cfg(test)]
 mod tests;
 mod windows_files;

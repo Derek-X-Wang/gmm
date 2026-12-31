@@ -44,6 +44,10 @@ fn managed_play_terminal_never_started_is_historical_only() {
     publish(&sessions, &reservation).unwrap();
     assert!(other.reserve_play(&fixture.view).is_err());
     assert!(reopen_terminal(&fixture.view).is_err());
+    assert_eq!(
+        historical_session_end(&fixture.view),
+        HistoricalSessionEnd::Unknown
+    );
     absent(&fixture, STAGE);
     let bytes = fs::read(fixture.root().join(RECORD)).unwrap();
     assert!(publish(&sessions, &reservation).is_err());
@@ -51,6 +55,10 @@ fn managed_play_terminal_never_started_is_historical_only() {
     drop(sessions);
     let historical = reopen_terminal(&fixture.view).unwrap();
     assert_eq!(historical.outcome, Outcome::NeverStarted);
+    assert_eq!(
+        historical_session_end(&fixture.view),
+        HistoricalSessionEnd::RecordedNeverStarted
+    );
     assert_eq!(historical.token, reservation.token);
     assert_eq!(historical.pending, pending);
     let (actual, _) = read_open_regular(&File::open(fixture.claim()).unwrap()).unwrap();
@@ -60,6 +68,135 @@ fn managed_play_terminal_never_started_is_historical_only() {
     let mut after = inventory(fixture.root());
     assert!(after.remove(Path::new(RECORD)).is_some());
     assert_eq!(after, before);
+}
+
+#[test]
+fn historical_end_requires_both_native_stage_checks() {
+    for name in [STAGE, acknowledgement::STAGE] {
+        let fixture = Fixture::sole();
+        let (sessions, reservation) = never_started(&fixture);
+        publish(&sessions, &reservation).unwrap();
+        drop(sessions);
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::RecordedNeverStarted
+        );
+        write_private(&fixture, name, b"{");
+        let before = inventory(fixture.root());
+        let pending = fs::read(fixture.claim()).unwrap();
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::Unknown
+        );
+        assert_eq!(fs::read(fixture.claim()).unwrap(), pending);
+        assert_eq!(inventory(fixture.root()), before);
+    }
+}
+
+#[test]
+fn ordinary_zip_show_reads_generated_completed_history_without_writes() {
+    for independent_start_recorded in [false, true] {
+        let fixture = Fixture::sole();
+        let play = HeldPlay::open(&fixture.view).unwrap();
+        let root = &play.installed.root.dir;
+        let token = Ulid::new().to_string();
+        // Generate stored history using the actual v1 record serializers and
+        // file identities. No Play owner, process, or handoff is created.
+        let claim = ClaimEvidence::new(&play, &token);
+        private::write_file(root, CLAIM, &serde_json::to_vec(&claim).unwrap()).unwrap();
+        let (held_pending, pending, claim) = terminal::reopen_pending(&play).unwrap();
+        if independent_start_recorded {
+            let mut file = private::create_exclusive(root, acknowledgement::RECORD).unwrap();
+            let start = acknowledgement::StartEvidence {
+                version: 1,
+                identity: windows_files::regular_identity(&file).unwrap(),
+                pending: pending.clone(),
+                token: token.clone(),
+                // Synthetic historical values; no real process is observed.
+                process: acknowledgement::StartedProcess {
+                    pid: 1,
+                    created: 1,
+                    image: claim.candidate.file.identity,
+                },
+            };
+            file.write_all(&serde_json::to_vec(&start).unwrap())
+                .unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut file = private::create_exclusive(root, RECORD).unwrap();
+        let end = terminal::TerminalEvidence {
+            version: 1,
+            identity: windows_files::regular_identity(&file).unwrap(),
+            pending,
+            token,
+            outcome: Outcome::Completed,
+        };
+        file.write_all(&serde_json::to_vec(&end).unwrap()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        drop(held_pending);
+        drop(play);
+
+        let directory = fixture.source.parent().unwrap();
+        let before = inventory(directory);
+        let expected = HistoricalSessionEnd::RecordedCompleted {
+            independent_start_recorded,
+        };
+        assert_eq!(historical_session_end(&fixture.view), expected);
+
+        // The normal workspace build supplies the real CLI binary. The only
+        // executable invoked is the read-only inspection command itself.
+        let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gmm-cli.exe");
+        let profile = directory.join("unused-cli-profile");
+        let output = std::process::Command::new(exe)
+            .current_dir(directory)
+            .env("HOME", &profile)
+            .env("XDG_DATA_HOME", &profile)
+            .env("APPDATA", &profile)
+            .env("LOCALAPPDATA", &profile)
+            .args(["zip-show", "--installation"])
+            .arg(fixture.root())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let reply: serde_json::Value = serde_json::from_str(stdout).unwrap();
+        let install_id = fixture
+            .root()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("zip-install-")
+            .unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({
+                "ok": true,
+                "result": {
+                    "installation": fixture.root(),
+                    "sourcePath": fixture.source,
+                    "archiveSha256": windows_files::sha256_hex(&fs::read(&fixture.source).unwrap()),
+                    "installId": install_id,
+                    "candidates": ["app.exe"],
+                    "selected": "app.exe",
+                    "selectionState": "preselected",
+                    "assessment": "receiptReopened",
+                    "readOnly": true,
+                    "payloadVerified": false,
+                    "historicalSessionEnd": {
+                        "assessment": "recordedCompleted",
+                        "independentStartRecorded": independent_start_recorded,
+                    },
+                },
+            })
+        );
+        assert!(PlaySessions::default().reserve_play(&fixture.view).is_err());
+        assert!(!profile.try_exists().unwrap());
+        assert_eq!(inventory(directory), before);
+    }
 }
 
 #[test]

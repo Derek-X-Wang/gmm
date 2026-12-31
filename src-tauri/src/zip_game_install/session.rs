@@ -11,13 +11,15 @@ use std::fs::File;
 use std::io::{Seek as _, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::command_error::{CommandError, CommandResult};
 
-use super::receipt::{Candidate, HeldSelection, Installed, Pinned};
-use super::windows_files::{read_open_regular, FileIdentity, Fingerprint};
+use super::receipt::{HeldSelection, Installed, Pinned};
+use super::session_records::{self, ClaimEvidence, HistoricalSessionEnd};
+#[cfg(test)]
+use super::windows_files::FileIdentity;
+use super::windows_files::{read_open_regular, AnchoredDir, Fingerprint};
 use super::{private, reopen_error, InstallationView, Result};
 
 const CLAIM: &str = "zip-play-pending-v1.json";
@@ -83,19 +85,6 @@ impl HeldPlay {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct ClaimEvidence {
-    version: u32,
-    token: String,
-    parent: FileIdentity,
-    root: FileIdentity,
-    content: FileIdentity,
-    receipt: Fingerprint,
-    selection: Option<Fingerprint>,
-    candidate: Candidate,
-}
-
 impl ClaimEvidence {
     fn new(play: &HeldPlay, token: &str) -> Self {
         let record = &play.installed.record;
@@ -110,6 +99,57 @@ impl ClaimEvidence {
             candidate: play.pinned.candidate.clone(),
         }
     }
+}
+
+/// Inspect historical records for exactly this ordinary installation view.
+/// Missing, conflicting or unverifiable evidence yields the same sanitized
+/// unknown assessment. The registry and operation authority are untouched.
+pub fn historical_session_end(expected: &InstallationView) -> HistoricalSessionEnd {
+    read_history(expected).unwrap_or(HistoricalSessionEnd::Unknown)
+}
+
+struct HeldHistoryRecord {
+    _file: File,
+    read: session_records::RecordRead,
+}
+
+impl HeldHistoryRecord {
+    fn open(root: &AnchoredDir, name: &str) -> Result<Option<Self>> {
+        if root.is_proven_absent(name)? {
+            return Ok(None);
+        }
+        let file = private::open_file(root, name)?;
+        let read = terminal::read_exact(root, name, &file)?;
+        Ok(Some(Self { _file: file, read }))
+    }
+}
+
+fn read_history(expected: &InstallationView) -> Result<HistoricalSessionEnd> {
+    let play = HeldPlay::open(expected)?;
+    let root = &play.installed.root.dir;
+    let stages_clear = || -> Result<bool> {
+        Ok(root.is_proven_absent(terminal::STAGE)?
+            && root.is_proven_absent(acknowledgement::STAGE)?)
+    };
+    if !stages_clear()? {
+        return Ok(HistoricalSessionEnd::Unknown);
+    }
+    let pending = HeldHistoryRecord::open(root, CLAIM)?;
+    let terminal = HeldHistoryRecord::open(root, terminal::RECORD)?;
+    let start = HeldHistoryRecord::open(root, acknowledgement::RECORD)?;
+    // Retain every present file's private no-write/no-delete hold together
+    // with the pinned installation and selection through the final checks.
+    play.recheck()?;
+    if start.is_none() && !root.is_proven_absent(acknowledgement::RECORD)? {
+        return Ok(HistoricalSessionEnd::Unknown);
+    }
+    Ok(session_records::interpret_history(
+        &ClaimEvidence::new(&play, ""),
+        pending.as_ref().map(|record| &record.read),
+        terminal.as_ref().map(|record| &record.read),
+        start.as_ref().map(|record| &record.read),
+        stages_clear()?,
+    ))
 }
 
 struct HeldClaim {
