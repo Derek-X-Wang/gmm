@@ -256,6 +256,13 @@ jobs:
         working-directory: src-tauri
         run: cargo test --workspace
 
+      # A full `cargo test` builds the examples; selecting targets does not,
+      # and two of the selected tests launch the `indie_cli` example.
+      - name: cargo build examples (Windows fast tier)
+        if: env.FAST_WINDOWS == 'true'
+        working-directory: src-tauri
+        run: cargo build --workspace --examples
+
       # Fast tier: the Ubuntu entry already runs every platform-neutral test.
       # This adds the Windows-only targets, the save, data, migration and
       # session suites whose filesystem behaviour differs on Windows, and the
