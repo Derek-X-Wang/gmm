@@ -40,10 +40,10 @@ Errors reuse GMM's command-error classification, including
 `--data-dir PATH` defaults to the same resolved OS data directory plus `GMM`
 as the app. Profile commands attempt to take that directory's instance lock;
 close the GMM window first. Usage errors are returned before state is opened.
-The `catalog`, `preset-plan` and `preset-rename-plan` commands require the
+The `catalog`, `preset-plan`, `preset-rename-plan` and `preset-capture-plan` commands require the
 existing database and instance lock, open both read-only, and refuse missing,
 stale, or WAL-mode stores without creating a profile, running migrations, or
-detecting game paths. The confirmed Preset rename uses the same prerequisites.
+detecting game paths. Confirmed Preset rename and capture use the same prerequisites.
 The ordinary ZIP commands use explicit local paths and do not resolve or lock
 a profile. The two previews accept `--data-dir` for compatibility and ignore
 it; `zip-install`, `zip-show`, `zip-select-plan`, `zip-select`,
@@ -65,6 +65,8 @@ before using the CLI against the same data directory.
 | `preset-plan` | `--game CODE --preset-id ID` | Preview recorded enabled and Variant states before and after a saved Preset |
 | `preset-rename-plan` | `--game CODE --preset-id ID --name NAME` | Read-only review of a saved Preset's new name |
 | `preset-rename` | `--game CODE --preset-id ID --name NAME --confirm-plan HEX` | Confirmed rename of the reviewed saved Preset |
+| `preset-capture-plan` | `--game CODE --name NAME` | Read-only review of the current recorded Mod and Variant state for a new Preset |
+| `preset-capture` | `--game CODE --name NAME --confirm-plan HEX` | Confirmed creation of a new saved Preset and its captured entries |
 | `mods` | Optional `--game CODE` | Mods with enabled state, Variants, active selection |
 | `importer` | `--game CODE` | Installed version, installed Origin, Importer Pin |
 | `status` | None | All attention reports and `safeToProceed` |
@@ -174,6 +176,31 @@ the Preset name, preserving all captured entries and other metadata. It
 never applies a Preset, checks deployment, cleans recovery records, creates
 a profile, or runs migrations. The confirmation describes current state and
 has no persisted history or one-time receipt.
+
+## Capture a new saved Preset
+
+```powershell
+gmm-cli preset-capture-plan --game gimi --name "Current setup"
+gmm-cli preset-capture --game gimi --name "Current setup" --confirm-plan REVIEWED_SHA256
+```
+
+Review the resolved database, Game, normalized name and recorded `mods` list.
+Each Mod has its ID, enabled flag, active Variant ID (possibly null), and
+recorded Variant IDs. The new Preset captures exactly the enabled Mods with
+their recorded active Variant IDs, including null selections and empty setups.
+The same name normalization and case-sensitive per-Game uniqueness as desktop
+capture apply. Pending Library relocation, enabled transitions and unknown
+enabled states cause refusal, as in desktop capture.
+
+Pass the plan's `confirmationSha256` with the same Game, profile and name.
+Confirmation rechecks the database path and filesystem identity, recorded Mod
+and Variant state and name availability inside a SQLite writer transaction,
+then uses the desktop capture operation. It returns the new `preset` (with
+its persistent ID) and `entries` (a map of captured Mod IDs to Variant IDs or
+null). An occupied name, including a repeat of a successful capture, is
+refused. Capture reads recorded state only and creates only the new saved
+description. It neither checks deployment nor changes a Mod, applies a Preset,
+runs recovery or migrates the profile.
 
 ## Inspect a GMM backup archive (Windows)
 

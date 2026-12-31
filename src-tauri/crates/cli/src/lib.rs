@@ -100,6 +100,8 @@ impl Args {
             "preset-plan" => &["--game", "--preset-id"],
             "preset-rename-plan" => &["--game", "--preset-id", "--name"],
             "preset-rename" => &["--game", "--preset-id", "--name", "--confirm-plan"],
+            "preset-capture-plan" => &["--game", "--name"],
+            "preset-capture" => &["--game", "--name", "--confirm-plan"],
             "importer" | "conflicts" | "launch" => &["--game"],
             "variants" | "enable" | "disable" => &["--mod-id"],
             "set-variant" => &["--mod-id", "--variant-id"],
@@ -292,7 +294,12 @@ impl Args {
     fn requires_existing_profile(&self) -> bool {
         matches!(
             self.command.as_str(),
-            "catalog" | "preset-plan" | "preset-rename-plan" | "preset-rename"
+            "catalog"
+                | "preset-plan"
+                | "preset-rename-plan"
+                | "preset-rename"
+                | "preset-capture-plan"
+                | "preset-capture"
         )
     }
     fn value(&self, key: &str) -> &str {
@@ -359,6 +366,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             let operation = match args.command.as_str() {
                 "catalog" => "Catalog",
                 "preset-plan" => "Preset preview",
+                "preset-capture-plan" | "preset-capture" => "Preset capture",
                 _ => "Preset rename",
             };
             return Outcome::failure(
@@ -378,6 +386,19 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             &data_dir.join("gmm.db"),
             args.game(),
             args.value("--preset-id"),
+            args.value("--name"),
+            args.value("--confirm-plan"),
+        )
+        .await
+        {
+            Ok(result) => Outcome::success(json!(result)),
+            Err(error) => Outcome::failure(error.into(), 2),
+        };
+    }
+    if args.command == "preset-capture" {
+        return match Core::confirm_existing_preset_capture(
+            &data_dir.join("gmm.db"),
+            args.game(),
             args.value("--name"),
             args.value("--confirm-plan"),
         )
@@ -456,6 +477,10 @@ async fn execute(core: &Core, args: &Args) -> CommandResult<Value> {
         return dry_run(core, args).await;
     }
     match args.command.as_str() {
+        "preset-capture-plan" => Ok(json!(
+            core.plan_preset_capture(args.game(), args.value("--name"))
+                .await?
+        )),
         "preset-rename-plan" => Ok(json!(
             core.plan_preset_rename(args.game(), args.value("--preset-id"), args.value("--name"))
                 .await?

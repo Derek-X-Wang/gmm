@@ -931,6 +931,408 @@ async fn preset_rename_does_not_overwrite_a_competing_database_writer() {
     assert_eq!(current["preset"]["name"], "Competing rename");
 }
 
+async fn capture_plan(env: &Fixture, name: &str) -> Value {
+    result(
+        env.invoke(&["preset-capture-plan", "--game", "gimi", "--name", name])
+            .await,
+    )
+}
+
+async fn capture_confirm(env: &Fixture, name: &str, digest: &str) -> Outcome {
+    env.invoke(&[
+        "preset-capture",
+        "--game",
+        "gimi",
+        "--name",
+        name,
+        "--confirm-plan",
+        digest,
+    ])
+    .await
+}
+
+fn capture_binary(env: &Fixture, args: &[&str], exit_code: i32) -> Value {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gmm-cli"))
+        .arg("--data-dir")
+        .arg(&env.data)
+        .args(args)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["ok"], exit_code == 0);
+    outcome
+}
+
+#[tokio::test]
+async fn preset_capture_binary_creates_only_desktop_snapshot_rows() {
+    let env = Fixture::new();
+    seed_preset_preview(&env).await;
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    // Desktop capture permits a recorded session and needs no install path.
+    for query in [
+        "UPDATE games SET install_path = NULL WHERE code = 'gimi'",
+        "INSERT INTO active_session (id, game_code, pid, started_at) VALUES (1, 'srmi', 42, '2026-01-01')",
+        "INSERT INTO presets (id, game_code, name, created_at) VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAY', 'srmi', 'Screen shot', '2026-01-01')",
+        "INSERT INTO settings (key, value) VALUES ('fixture.preference', 'unchanged')",
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    std::fs::write(env.data.join("library/payload"), b"generated payload").unwrap();
+    let mut expected = preset_rename_rows(&env).await;
+    let mut before = snapshot_with_lock(env.tmp.path(), true);
+    let name = "\u{200b}\u{a0}Screen  \u{2003}shot\u{2060} ";
+    let plan = capture_binary(
+        &env,
+        &["preset-capture-plan", "--game", "gimi", "--name", name],
+        0,
+    )["result"]
+        .clone();
+    assert_eq!(plan["game"], "gimi");
+    assert_eq!(plan["name"], "Screen shot");
+    assert_eq!(plan["recordedStateOnly"], true);
+    assert_eq!(
+        plan["mods"],
+        serde_json::json!([
+            {"modId": PREVIEW_A, "enabled": false, "activeVariantId": PREVIEW_RED, "variantIds": [PREVIEW_BLUE, PREVIEW_RED]},
+            {"modId": PREVIEW_B, "enabled": true, "activeVariantId": PREVIEW_OTHER, "variantIds": [PREVIEW_OTHER]},
+            {"modId": PREVIEW_C, "enabled": true, "activeVariantId": null, "variantIds": []},
+        ])
+    );
+    assert_eq!(plan, capture_plan(&env, "Screen shot").await);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let args = [
+        "preset-capture",
+        "--game",
+        "gimi",
+        "--name",
+        name,
+        "--confirm-plan",
+        digest,
+    ];
+    let saved = capture_binary(&env, &args, 0)["result"].clone();
+    let preset = &saved["preset"];
+    let id = preset["id"].as_str().unwrap();
+    assert!(id.parse::<ulid::Ulid>().is_ok());
+    assert_eq!(preset["game"], "gimi");
+    assert_eq!(preset["name"], "Screen shot");
+    assert_eq!(preset["modCount"], 2);
+    assert_eq!(
+        saved["entries"],
+        serde_json::json!({(PREVIEW_B): PREVIEW_OTHER, (PREVIEW_C): null})
+    );
+    let rows = expected.get_mut("presets").unwrap();
+    rows.push(vec![
+        format!("'{id}'"),
+        "'gimi'".into(),
+        "'Screen shot'".into(),
+        format!("'{}'", preset["createdAt"].as_str().unwrap()),
+    ]);
+    rows.sort();
+    let rows = expected.get_mut("preset_entries").unwrap();
+    rows.extend([
+        vec![
+            format!("'{id}'"),
+            format!("'{PREVIEW_B}'"),
+            format!("'{PREVIEW_OTHER}'"),
+        ],
+        vec![format!("'{id}'"), format!("'{PREVIEW_C}'"), "NULL".into()],
+    ]);
+    rows.sort();
+    assert_eq!(preset_rename_rows(&env).await, expected);
+    let catalog = capture_binary(&env, &["catalog", "--game", "gimi"], 0);
+    assert!(catalog["result"]["games"][0]["presets"]
+        .as_array()
+        .unwrap()
+        .contains(preset));
+    let mut after = snapshot_with_lock(env.tmp.path(), true);
+    before.remove(Path::new("data/gmm.db"));
+    after.remove(Path::new("data/gmm.db"));
+    assert_eq!(before, after);
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert!(capture_binary(&env, &args, 2)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("already taken"));
+    assert_eq!(
+        env.invoke(&["preset-capture-plan", "--game", "gimi", "--name", name])
+            .await
+            .exit_code,
+        2
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    println!("generated capture plan: {plan}");
+    println!("generated capture result: {saved}");
+
+    // Case-sensitive names and empty snapshots retain desktop behavior, and
+    // the other Game is independently scoped.
+    let case = capture_plan(&env, "screen shot").await;
+    assert_eq!(
+        result(
+            capture_confirm(
+                &env,
+                "screen shot",
+                case["confirmationSha256"].as_str().unwrap()
+            )
+            .await
+        )["preset"]["name"],
+        "screen shot"
+    );
+    let empty = result(
+        env.invoke(&["preset-capture-plan", "--game", "zzmi", "--name", "Empty"])
+            .await,
+    );
+    assert_eq!(empty["mods"], serde_json::json!([]));
+    let empty_saved = result(
+        env.invoke(&[
+            "preset-capture",
+            "--game",
+            "zzmi",
+            "--name",
+            "Empty",
+            "--confirm-plan",
+            empty["confirmationSha256"].as_str().unwrap(),
+        ])
+        .await,
+    );
+    assert_eq!(empty_saved["preset"]["modCount"], 0);
+    assert_eq!(empty_saved["entries"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn preset_capture_refuses_stale_or_different_reviewed_state() {
+    let env = Fixture::new();
+    seed_preset_preview(&env).await;
+    let plan = capture_plan(&env, "New").await;
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert_eq!(
+        capture_confirm(&env, "Different", digest).await.exit_code,
+        2
+    );
+    assert_eq!(
+        env.invoke(&[
+            "preset-capture",
+            "--game",
+            "srmi",
+            "--name",
+            "New",
+            "--confirm-plan",
+            digest
+        ])
+        .await
+        .exit_code,
+        2
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+
+    let copy = Fixture::new();
+    drop(gmm_lib::core::instance_lock::acquire(&copy.data).unwrap());
+    std::fs::copy(env.data.join("gmm.db"), copy.data.join("gmm.db")).unwrap();
+    let before = snapshot_with_lock(copy.tmp.path(), true);
+    assert_eq!(capture_confirm(&copy, "New", digest).await.exit_code, 2);
+    assert_eq!(before, snapshot_with_lock(copy.tmp.path(), true));
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    // Change the disabled Mod's selection, then the enabled membership
+    // without changing the number of enabled Mods, then the Variant inventory.
+    for (query, expected_message) in [
+        (format!("UPDATE mods SET active_variant_id = '{PREVIEW_BLUE}' WHERE id = '{PREVIEW_A}'"), "no longer current"),
+        (format!("UPDATE mods SET enabled = CASE id WHEN '{PREVIEW_A}' THEN 1 ELSE 0 END WHERE id IN ('{PREVIEW_A}', '{PREVIEW_B}')"), "no longer current"),
+        (format!("DELETE FROM mod_variants WHERE id = '{PREVIEW_RED}'"), "no longer current"),
+        ("INSERT INTO presets (id, game_code, name, created_at) VALUES ('fixture-occupied', 'gimi', 'New', '2026-01-01')".into(), "already taken"),
+    ] {
+        let plan = capture_plan(&env, "New").await;
+        sqlx::query(&query).execute(&pool).await.unwrap();
+        let before = snapshot_with_lock(env.tmp.path(), true);
+        let refused = capture_confirm(&env, "New", plan["confirmationSha256"].as_str().unwrap()).await;
+        assert_eq!(refused.exit_code, 2);
+        assert!(refused.error.unwrap().message.contains(expected_message));
+        assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    }
+    pool.close().await;
+
+    let plan = capture_plan(&env, "Another").await;
+    let old_db = env.data.join("prior-generated.db");
+    std::fs::rename(env.data.join("gmm.db"), &old_db).unwrap();
+    std::fs::copy(&old_db, env.data.join("gmm.db")).unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert_eq!(
+        capture_confirm(
+            &env,
+            "Another",
+            plan["confirmationSha256"].as_str().unwrap()
+        )
+        .await
+        .exit_code,
+        2
+    );
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_capture_requires_existing_store_and_desktop_guards() {
+    let env = Fixture::new();
+    let digest = "0".repeat(64);
+    let args = ["preset-capture-plan", "--game", "gimi", "--name", "New"];
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert_eq!(
+        env.invoke(&["preset-capture", "--game", "gimi", "--name", "New"])
+            .await
+            .exit_code,
+        1
+    );
+    assert_eq!(env.invoke(&args).await.exit_code, 2);
+    assert_eq!(capture_confirm(&env, "New", &digest).await.exit_code, 2);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    drop(gmm_lib::core::instance_lock::acquire(&env.data).unwrap());
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    assert_eq!(env.invoke(&args).await.exit_code, 2);
+    assert_eq!(capture_confirm(&env, "New", &digest).await.exit_code, 2);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    seed_preset_preview(&env).await;
+    let plan = capture_plan(&env, "New").await;
+    let digest = plan["confirmationSha256"].as_str().unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    for invalid in ["\u{200b}", "control\nname"] {
+        assert_eq!(
+            env.invoke(&["preset-capture-plan", "--game", "gimi", "--name", invalid])
+                .await
+                .exit_code,
+            2
+        );
+        assert_eq!(capture_confirm(&env, invalid, digest).await.exit_code, 2);
+    }
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let lock = gmm_lib::core::instance_lock::acquire_existing(&env.data).unwrap();
+    assert_eq!(env.invoke(&args).await.exit_code, 2);
+    assert_eq!(capture_confirm(&env, "New", digest).await.exit_code, 2);
+    drop(lock);
+
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    for (query, error) in [
+        (
+            "INSERT INTO settings (key, value) VALUES ('library.relocationJournal', '{}')",
+            "Library move is awaiting recovery",
+        ),
+        (
+            "INSERT INTO enabled_transitions
+          (mod_id, game_code, intended_enabled, junction_path, junction_target,
+           junction_parent_identity, junction_identity, owner_pid, owner_started_at,
+           owner_active, created_at, junction_target_identity, library_identity)
+          SELECT id, 'gimi', 0, 'fixture-link', 'fixture-target',
+           '0000000000000001:0000000000000002', '0000000000000001:0000000000000003',
+           42, 1, 1, '2026-01-01T00:00:00Z',
+           '0000000000000001:0000000000000004', '0000000000000001:0000000000000005'
+          FROM mods WHERE name = 'A'",
+            "interrupted enable/disable transition",
+        ),
+        (
+            "UPDATE enabled_transitions SET released_at = '2026-01-02T00:00:00Z', owner_active = 0",
+            "does not know whether Mod",
+        ),
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+        let before = snapshot_with_lock(env.tmp.path(), true);
+        for refused in [
+            env.invoke(&args).await,
+            capture_confirm(&env, "New", digest).await,
+        ] {
+            assert_eq!(refused.exit_code, 2);
+            assert!(refused.error.unwrap().message.contains(error));
+        }
+        assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+        sqlx::query("DELETE FROM settings WHERE key = 'library.relocationJournal'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM enabled_transitions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    for refused in [
+        env.invoke(&args).await,
+        capture_confirm(&env, "New", digest).await,
+    ] {
+        assert_eq!(refused.exit_code, 2);
+        assert!(refused.error.unwrap().message.contains("schema"));
+    }
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+    let mut connection = sqlx::SqliteConnection::connect(&env.url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    connection.close().await.unwrap();
+    let before = snapshot_with_lock(env.tmp.path(), true);
+    for refused in [
+        env.invoke(&args).await,
+        capture_confirm(&env, "New", digest).await,
+    ] {
+        assert_eq!(refused.exit_code, 2);
+        assert!(refused.error.unwrap().message.contains("rollback-journal"));
+    }
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
+}
+
+#[tokio::test]
+async fn preset_capture_rechecks_state_after_waiting_for_the_writer() {
+    use std::process::{Command, Stdio};
+    let env = Fixture::new();
+    seed_preset_preview(&env).await;
+    let plan = capture_plan(&env, "New").await;
+    let pool = SqlitePool::connect(&env.url).await.unwrap();
+    let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE mods SET enabled = 0 WHERE id = ?")
+        .bind(PREVIEW_B)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gmm-cli"))
+        .arg("--data-dir")
+        .arg(&env.data)
+        .args([
+            "preset-capture",
+            "--game",
+            "gimi",
+            "--name",
+            "New",
+            "--confirm-plan",
+            plan["confirmationSha256"].as_str().unwrap(),
+        ])
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    writer.commit().await.unwrap();
+    pool.close().await;
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(outcome["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer current"));
+    let rows = preset_rename_rows(&env).await;
+    assert_eq!(rows["presets"].len(), 2);
+    assert_eq!(capture_plan(&env, "New").await["mods"][1]["enabled"], false);
+}
+
 #[tokio::test]
 async fn preset_plan_previews_complete_recorded_states_without_deployment() {
     let env = Fixture::new();
