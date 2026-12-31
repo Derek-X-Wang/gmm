@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::instance_lock::InstanceLockError;
+
 /// Stable classification for failures shown after an operation has already
 /// failed closed. Surfaces use this to choose an honest repair path without
 /// parsing user-facing error text.
@@ -88,6 +90,9 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+
+    #[error(transparent)]
+    InstanceLock(#[from] InstanceLockError),
 
     #[error("Enter a name for the preset.")]
     InvalidPresetName,
@@ -587,6 +592,9 @@ impl Error {
     pub fn surface_failure_kind(&self) -> SurfaceFailureKind {
         match self {
             Self::InvalidActiveVariant { .. } => SurfaceFailureKind::InvalidActiveVariant,
+            Self::InstanceLock(InstanceLockError::AlreadyRunning { .. }) => {
+                SurfaceFailureKind::AlreadyRunning
+            }
             _ => SurfaceFailureKind::Other,
         }
     }

@@ -317,8 +317,7 @@ impl Core {
         preset_id: &str,
         expected_review_sha256: Option<&str>,
     ) -> Result<PresetApplyReview> {
-        let _lock = instance_lock::acquire_existing(data_dir)
-            .map_err(|error| Error::PresetPreviewRefused(error.to_string()))?;
+        let _lock = instance_lock::acquire_existing(data_dir)?;
         let db_path = data_dir.join("gmm.db");
         let (database, identity) = Self::preset_database_identity(&db_path)?;
         let pool = Self::existing_inspection_pool(&database).await?;

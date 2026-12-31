@@ -1164,13 +1164,17 @@ async fn preset_apply_review_binary_refuses_usage_missing_store_and_recovery() {
     let review = preset_review_binary(&env, &args, 0);
     let pin = review["result"]["reviewSha256"].as_str().unwrap();
     let pinned = [&args[..], &["--expected-review-sha256", pin]].concat();
+    let before = snapshot_with_lock(env.tmp.path(), true);
     let lock = gmm_lib::core::instance_lock::acquire_existing(&env.data).unwrap();
-    let locked = preset_review_binary(&env, &pinned, 2);
+    let locked = capture_binary(&env, &pinned, 2);
+    assert!(locked.get("result").is_none());
+    assert_eq!(locked["error"]["kind"], "alreadyRunning");
     assert!(locked["error"]["message"]
         .as_str()
         .unwrap()
         .contains("another GMM instance"));
     drop(lock);
+    assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
     let pool = SqlitePool::connect(&env.url).await.unwrap();
     sqlx::query("INSERT INTO settings (key, value) VALUES ('library.relocationJournal', '{}')")
         .execute(&pool)
@@ -1772,6 +1776,12 @@ async fn preset_apply_review_requires_existing_store_and_preserves_recorded_refu
         .await
         .unwrap_err();
     drop(lock);
+    assert!(matches!(
+        &locked,
+        gmm_lib::core::Error::InstanceLock(
+            gmm_lib::core::instance_lock::InstanceLockError::AlreadyRunning { .. }
+        )
+    ));
     assert!(locked.to_string().contains("another GMM instance"));
     assert_eq!(before, snapshot_with_lock(env.tmp.path(), true));
 
