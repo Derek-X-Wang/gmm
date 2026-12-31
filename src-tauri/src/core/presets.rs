@@ -188,7 +188,7 @@ impl Core {
         Ok(SqlitePool::connect_with(options).await?)
     }
 
-    fn preset_database_identity(db_path: &Path) -> Result<(PathBuf, String)> {
+    pub(super) fn preset_database_identity(db_path: &Path) -> Result<(PathBuf, String)> {
         let io_error = |source| Error::Io {
             path: db_path.to_path_buf(),
             source,

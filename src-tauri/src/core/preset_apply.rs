@@ -1,8 +1,13 @@
 //! Apply complete per-Game snapshots through the existing per-Mod actions.
 use serde::Serialize;
-use sqlx::{Executor, Sqlite, SqliteConnection};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, Row, Sqlite, SqliteConnection};
+use std::path::{Path, PathBuf};
 
-use super::{conflicts::ConflictReport, Core, Error, GameCode, Mod, Result};
+use super::{
+    conflicts::ConflictReport, instance_lock, presets::Preset, variants::Variant, Core, Error,
+    GameCode, Mod, Result,
+};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -80,6 +85,64 @@ pub struct PresetPreview {
     pub mods: Vec<PresetPreviewMod>,
 }
 
+/// The desktop's ordered per-Mod actions, based solely on recorded state.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "step",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PresetApplyStep {
+    SetEnabled { enabled: bool },
+    SetActiveVariant { active_variant_id: Option<String> },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetApplyReviewMod {
+    #[serde(flatten)]
+    pub state: PresetPreviewMod,
+    pub name: String,
+    pub library_path: PathBuf,
+    pub junction_dir_name: String,
+    pub variants: Vec<Variant>,
+    pub steps: Vec<PresetApplyStep>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetApplyReview {
+    pub database: PathBuf,
+    pub preset: Preset,
+    pub install_path: PathBuf,
+    pub preview_only: bool,
+    pub recorded_state_only: bool,
+    pub deployment_checked: bool,
+    pub mods: Vec<PresetApplyReviewMod>,
+    pub review_sha256: String,
+}
+
+// Outer Option is membership; inner Option is the captured selection. Preserve
+// the desktop's disable call for absent members, even when recorded disabled.
+fn preset_apply_steps(
+    enabled: bool,
+    current: Option<&str>,
+    selection: Option<Option<&str>>,
+) -> Vec<PresetApplyStep> {
+    use PresetApplyStep::{SetActiveVariant, SetEnabled};
+    match selection {
+        Some(desired) if enabled && current == desired => Vec::new(),
+        Some(desired) => vec![
+            SetEnabled { enabled: false },
+            SetActiveVariant {
+                active_variant_id: desired.map(str::to_owned),
+            },
+            SetEnabled { enabled: true },
+        ],
+        None => vec![SetEnabled { enabled: false }],
+    }
+}
+
 impl Core {
     // Shared recorded target decisions for desktop application and preview.
     async fn preset_plan(
@@ -137,39 +200,45 @@ impl Core {
     /// No process or filesystem observation, deployment check, or apply authority.
     pub async fn preview_preset(&self, game: GameCode, preset_id: &str) -> Result<PresetPreview> {
         let mut transaction = self.pool.begin().await?;
-        let preset = Self::require_preset(game, preset_id, &mut *transaction).await?;
+        let (_, _, preview) = Self::preview_preset_with(game, preset_id, &mut transaction).await?;
+        transaction.commit().await?;
+        Ok(preview)
+    }
+
+    async fn preview_preset_with(
+        game: GameCode,
+        preset_id: &str,
+        connection: &mut SqliteConnection,
+    ) -> Result<(Preset, PathBuf, PresetPreview)> {
+        let preset = Self::require_preset(game, preset_id, &mut *connection).await?;
         // The desktop's session preflight prunes claims and checks processes.
         // Preview must preserve every claim and refuse recorded uncertainty.
         let recorded_session: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM active_session)
                  OR EXISTS(SELECT 1 FROM session_launch_claims)",
         )
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut *connection)
         .await?;
         if recorded_session {
             return Err(Error::PresetPreviewRefused(
                 "A Game Session or launch is recorded. End the session or resolve the interrupted launch in GMM before previewing a preset.".into(),
             ));
         }
-        Self::ensure_no_pending_enabled_transition_with(&mut transaction).await?;
-        Self::ensure_no_unknown_enabled_state_with(&mut transaction).await?;
+        Self::ensure_no_pending_enabled_transition_with(connection).await?;
+        Self::ensure_no_unknown_enabled_state_with(connection).await?;
         // Loading reinstall witnesses can canonicalize their recorded paths.
         // Refuse any such row in the same read snapshot before the shared
         // Library listing encounters it.
-        if super::library_mutation::has_recorded_reinstall(&mut transaction).await? {
+        if super::library_mutation::has_recorded_reinstall(connection).await? {
             return Err(Error::PresetPreviewRefused(
                 "A Library reinstall needs attention. Resolve it in GMM before previewing a preset.".into(),
             ));
         }
-        super::install_path_change::ensure_no_pending_change_for_game(&mut transaction, game)
-            .await?;
-        if Self::game_install_path_with(game, &mut *transaction)
+        super::install_path_change::ensure_no_pending_change_for_game(connection, game).await?;
+        let install_path = Self::game_install_path_with(game, &mut *connection)
             .await?
-            .is_none()
-        {
-            return Err(Error::PresetGamePathMissing);
-        }
-        let plan = Self::preset_plan(game, preset_id, &mut transaction).await?;
+            .ok_or(Error::PresetGamePathMissing)?;
+        let plan = Self::preset_plan(game, preset_id, connection).await?;
         let mut mods = Vec::with_capacity(plan.len());
         for PresetPlanEntry {
             item,
@@ -189,9 +258,9 @@ impl Core {
                     item.mod_id
                 )));
             }
-            let current = Self::active_variant_id_with(&item.mod_id, &mut *transaction).await?;
+            let current = Self::active_variant_id_with(&item.mod_id, &mut *connection).await?;
             if let Some(id) = current.as_deref() {
-                if !Self::preset_variant_exists(&item.mod_id, id, &mut *transaction).await? {
+                if !Self::preset_variant_exists(&item.mod_id, id, &mut *connection).await? {
                     return Err(Error::InvalidActiveVariant {
                         mod_id: item.mod_id,
                         mod_name: item.name,
@@ -204,7 +273,7 @@ impl Core {
             let desired = selection.unwrap_or_else(|| current.clone());
             if let Some(id) = desired.as_deref() {
                 if current.as_deref() != Some(id)
-                    && !Self::preset_variant_exists(&item.mod_id, id, &mut *transaction).await?
+                    && !Self::preset_variant_exists(&item.mod_id, id, &mut *connection).await?
                 {
                     return Err(Error::PresetPreviewRefused(format!(
                         "Mod {} has a missing or incompatible captured Variant. Save a new preset with a valid Variant.",
@@ -225,15 +294,102 @@ impl Core {
             });
         }
         mods.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
-        transaction.commit().await?;
-        Ok(PresetPreview {
+        let preview = PresetPreview {
             game,
-            preset_id: preset.id,
+            preset_id: preset.id.clone(),
             preview_only: true,
             recorded_state_only: true,
             deployment_checked: false,
             mods,
-        })
+        };
+        Ok((preset, install_path, preview))
+    }
+
+    /// Review an existing saved Preset under the existing instance fence and a
+    /// single read-only SQLite snapshot. Mods are sorted by ID for review; steps
+    /// describe the desktop's actions within each Mod. An expected review pin
+    /// only checks that the recorded inputs are still the same during this read.
+    /// Windows directory identities/Junctions and a writer-fenced recheck are
+    /// required before apply.
+    pub async fn review_existing_preset_apply(
+        data_dir: &Path,
+        game: GameCode,
+        preset_id: &str,
+        expected_review_sha256: Option<&str>,
+    ) -> Result<PresetApplyReview> {
+        let _lock = instance_lock::acquire_existing(data_dir)
+            .map_err(|error| Error::PresetPreviewRefused(error.to_string()))?;
+        let db_path = data_dir.join("gmm.db");
+        let (database, identity) = Self::preset_database_identity(&db_path)?;
+        let pool = Self::existing_inspection_pool(&database).await?;
+        let result = async {
+            let mut transaction = pool.begin().await?;
+            let (preset, install_path, preview) =
+                Self::preview_preset_with(game, preset_id, &mut transaction).await?;
+            let mut mods = Vec::with_capacity(preview.mods.len());
+            for state in preview.mods {
+                let row = sqlx::query(
+                    "SELECT name, library_path, junction_dir_name FROM mods WHERE id = ?",
+                )
+                .bind(&state.mod_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+                let mut variants =
+                    Self::list_variants_with(&state.mod_id, &mut *transaction).await?;
+                variants.sort_by(|a, b| a.id.cmp(&b.id));
+                let steps = preset_apply_steps(
+                    state.before.enabled,
+                    state.before.active_variant_id.as_deref(),
+                    state
+                        .after
+                        .enabled
+                        .then_some(state.after.active_variant_id.as_deref()),
+                );
+                mods.push(PresetApplyReviewMod {
+                    state,
+                    name: row.try_get("name")?,
+                    library_path: PathBuf::from(row.try_get::<String, _>("library_path")?),
+                    junction_dir_name: row.try_get("junction_dir_name")?,
+                    variants,
+                    steps,
+                });
+            }
+            // Validated membership and captured selections are represented by
+            // every Mod's after state, including captured NULL and absent Mods.
+            let reviewed = serde_json::to_vec(&(
+                "gmm-preset-apply-review-v1",
+                &database,
+                &identity,
+                &preset,
+                &install_path,
+                &mods,
+            ))
+            .map_err(|error| Error::Diagnostics(error.to_string()))?;
+            let review_sha256 = hex::encode(Sha256::digest(reviewed));
+            if Self::preset_database_identity(&db_path)? != (database.clone(), identity)
+                || expected_review_sha256
+                    .is_some_and(|expected| !review_sha256.eq_ignore_ascii_case(expected))
+            {
+                return Err(Error::PresetPreviewRefused(
+                    "Preset apply review is no longer current. Review the saved Preset again."
+                        .into(),
+                ));
+            }
+            transaction.commit().await?;
+            Ok(PresetApplyReview {
+                database,
+                preset,
+                install_path,
+                preview_only: true,
+                recorded_state_only: true,
+                deployment_checked: false,
+                mods,
+                review_sha256,
+            })
+        }
+        .await;
+        pool.close().await;
+        result
     }
 
     pub async fn apply_preset(
@@ -310,37 +466,52 @@ impl Core {
         selection: Option<Option<String>>,
         mods_dir: &std::path::Path,
     ) -> PresetApplyOutcome {
-        let desired = match selection.as_ref() {
-            Some(variant) => {
-                if let Some(id) = variant {
-                    match Self::preset_variant_exists(&item.mod_id, id, &self.pool).await {
-                        Ok(false) => {
-                            return PresetApplyOutcome::Failed { reason: format!("{} could not be applied because its recorded Variant is gone. Save a new preset with a valid Variant.", item.name) };
-                        }
-                        Err(_) => return PresetApplyOutcome::Failed { reason: format!("{} could not be read. Its preset change was not started. Try again.", item.name) },
-                        _ => {}
+        if let Some(Some(id)) = selection.as_ref() {
+            match Self::preset_variant_exists(&item.mod_id, id, &self.pool).await {
+                Ok(false) => {
+                    return PresetApplyOutcome::Failed { reason: format!("{} could not be applied because its recorded Variant is gone. Save a new preset with a valid Variant.", item.name) };
+                }
+                Err(_) => {
+                    return PresetApplyOutcome::Failed {
+                        reason: format!(
+                            "{} could not be read. Its preset change was not started. Try again.",
+                            item.name
+                        ),
                     }
                 }
-                variant.as_deref()
+                _ => {}
             }
-            None => None,
-        };
+        }
         let change = async {
-            if selection.is_some() {
-                // Trust the recorded state; filesystem drift belongs to audit_library.
-                if enabled && self.active_variant_id(&item.mod_id).await?.as_deref() == desired {
-                    return Ok(true);
-                }
-                // Select while disabled, so an interrupted selection cannot leave
-                // an enabled Mod between its stored and deployed appearances.
-                self.set_enabled(&item.mod_id, false, mods_dir).await?;
-                self.set_active_variant(&item.mod_id, desired, mods_dir)
-                    .await?;
-                self.set_enabled(&item.mod_id, true, mods_dir).await?;
+            // Preserve the desktop's existing recorded-state decision and defer
+            // filesystem checks to the guarded per-Mod actions.
+            let current = if enabled && selection.is_some() {
+                self.active_variant_id(&item.mod_id).await?
             } else {
-                self.set_enabled(&item.mod_id, false, mods_dir).await?;
+                None
+            };
+            let steps = preset_apply_steps(
+                enabled,
+                current.as_deref(),
+                selection.as_ref().map(|variant| variant.as_deref()),
+            );
+            let already_matched = steps.is_empty();
+            for step in steps {
+                match step {
+                    PresetApplyStep::SetEnabled { enabled } => {
+                        self.set_enabled(&item.mod_id, enabled, mods_dir).await?;
+                    }
+                    PresetApplyStep::SetActiveVariant { active_variant_id } => {
+                        self.set_active_variant(
+                            &item.mod_id,
+                            active_variant_id.as_deref(),
+                            mods_dir,
+                        )
+                        .await?;
+                    }
+                }
             }
-            Ok(false)
+            Ok(already_matched)
         }
         .await;
         match change {
