@@ -2,7 +2,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ConflictReport } from "./api";
+import type { ConflictReport, GameCode, GameSummary } from "./api";
 import { makeQueryClient, renderWithQuery } from "./test/harness";
 
 const { invoke, openDialog } = vi.hoisted(() => ({ invoke: vi.fn(), openDialog: vi.fn() }));
@@ -10,8 +10,23 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openDialog }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
+vi.mock("./diagnostics", () => ({ diagnosticsLogDir: vi.fn().mockResolvedValue("C:/GMM/logs"), exportDiagnosticsBundle: vi.fn() }));
+vi.mock("./updater", () => {
+  const idle = { kind: "idle" };
+  return {
+    updater: {
+      getSnapshot: () => idle,
+      subscribe: () => () => {},
+      checkForUpdates: vi.fn(),
+      install: vi.fn(),
+      decline: vi.fn(),
+    },
+  };
+});
+vi.mock("./LoaderVersionNote", () => ({ LoaderVersionNote: () => null }));
 
 const { ModList } = await import("./ModList");
+const { default: App } = await import("./App");
 
 const makeRawMod = (id: string, name: string, enabled = true, extra: Record<string, unknown> = {}) => ({
   id,
@@ -476,4 +491,153 @@ it("cancelling one Game's Conflict scan on enable does not disrupt another Game'
   await act(async () => otherGameScan.resolve(otherReport));
   await expect(otherGamePromise).resolves.toEqual(otherReport);
   expect(client.getQueryData(["conflicts", "gimi"])).toEqual(otherReport);
+});
+
+it("withholds no-conflicts immediately when returning to a previously read Game whose Conflicts are rescanning", async () => {
+  const games: GameSummary[] = [
+    { code: "gimi", displayName: "Genshin Impact" },
+    { code: "srmi", displayName: "Honkai: Star Rail" },
+  ];
+  const gimiMods = [
+    { ...makeRawMod("gimi-a", "Amber Cloak", true), game: "gimi", library_path: "C:/Library/gimi/gimi-a" },
+    { ...makeRawMod("gimi-b", "Amber Hat", true), game: "gimi", library_path: "C:/Library/gimi/gimi-b" },
+  ];
+  const srmiMods = [makeRawMod("srmi-a", "March Coat", false)];
+  let gimiConflictCalls = 0;
+  let gimiRescan = deferred<ConflictReport>();
+
+  invoke.mockReset().mockImplementation(async (command: string, args?: { game?: GameCode }) => {
+    switch (command) {
+      case "is_onboarding_complete":
+        return { complete: true, skipped: false };
+      case "list_supported_games":
+        return games;
+      case "get_game_install_path":
+        return args?.game === "gimi" ? "C:/Genshin" : "C:/StarRail";
+      case "get_game_path_status":
+        return {
+          game: args?.game ?? "gimi",
+          savedPath: args?.game === "gimi" ? "C:/Genshin" : "C:/StarRail",
+          gamePath: { status: "readable" },
+          modelImporter: { status: "noImporterEntriesFound", paths: ["d3dx.ini"] },
+        };
+      case "attention_status":
+        return {
+          safeToProceed: true,
+          reinstalls: [],
+          enabledTransitions: [],
+          importerEvacuations: [],
+          stagedLibraryOperations: [],
+          sessionLaunches: [],
+          activeSession: null,
+          libraryAudits: [],
+          libraryRootOverlaps: [],
+          modPathOverlaps: [],
+        };
+      case "get_startup_reconcile_status":
+        return { finished: true, phase: "completed", failures: [], conflicts: [], skippedForGame: null, error: null };
+      case "check_importer_update":
+        return { available: false, installedVersion: null, pinned: false };
+      case "get_proxy_config":
+        return { url: null, username: null, passwordSet: false };
+      case "get_library_paths":
+        return {
+          defaultRoot: "C:/GMM/library",
+          effectiveRoot: "C:/GMM/library",
+          rootOverride: null,
+          perGameOverrides: {},
+          perGameEffective: {},
+        };
+      case "mod_updates_globally_enabled":
+        return true;
+      case "interrupted_session_launches":
+      case "list_presets":
+      case "list_mod_updates":
+        return [];
+      case "list_variants":
+        return { variants: [], activeVariantId: null };
+      case "current_session":
+      case "get_importer_evacuation_recovery":
+        return null;
+      case "list_mods":
+        return args?.game === "gimi" ? gimiMods : srmiMods;
+      case "detect_conflicts":
+        if (args?.game === "gimi") {
+          gimiConflictCalls += 1;
+          if (gimiConflictCalls === 1) {
+            return { conflicts: [], omitted: [], per_mod_count: {} } satisfies ConflictReport;
+          }
+          return gimiRescan.promise;
+        }
+        return { conflicts: [], omitted: [], per_mod_count: {} } satisfies ConflictReport;
+      default:
+        return null;
+    }
+  });
+
+  const client = makeQueryClient();
+  client.setDefaultOptions({ queries: { retry: false, staleTime: 30_000 }, mutations: { retry: false } });
+  const { container } = renderWithQuery(<App />, { client });
+
+  // 1. Game A (Genshin Impact) settles with a genuine clean scan across 2 enabled Mods.
+  await waitFor(() =>
+    expect(container.querySelector('[data-conflict-outcome="no-conflicts"]')).not.toBeNull(),
+  );
+  expect(gimiConflictCalls).toBe(1);
+
+  // 2. Switch to Game B (Honkai: Star Rail) via the normal App tab control.
+  await userEvent.click(screen.getByRole("tab", { name: "Honkai: Star Rail" }));
+  await screen.findByRole("listitem", { name: "March Coat" });
+
+  // 3. Invalidate Game A's Conflicts while Game A is inactive (leaving Game A's Mods fresh).
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["conflicts", "gimi"] });
+  });
+  expect(gimiConflictCalls).toBe(1);
+
+  // 4. Return to Game A via the normal App tab while Game A's rescan stays open.
+  await userEvent.click(screen.getByRole("tab", { name: "Genshin Impact" }));
+  await screen.findByRole("listitem", { name: "Amber Cloak" });
+  await waitFor(() => expect(gimiConflictCalls).toBe(2));
+
+  // Must NOT show the old green no-conflicts text while the revisit rescan is pending.
+  expect(container.querySelector('[data-conflict-outcome="no-conflicts"]')).toBeNull();
+  expect(screen.queryByText(/No INI conflicts found/i)).not.toBeInTheDocument();
+
+  // 5. Resolving the up-to-date rescan publishes the new conflicting result.
+  await act(async () => {
+    gimiRescan.resolve({
+      conflicts: [
+        {
+          hash: "faceb00c",
+          mod_ids: ["gimi-a", "gimi-b"],
+          sections: ["TextureOverrideAmberCloak"],
+        },
+      ],
+      per_mod_count: { "gimi-a": 1, "gimi-b": 1 },
+      omitted: [],
+    });
+  });
+  const conflict = await waitFor(() => {
+    const node = container.querySelector('[data-conflict-outcome="conflict"]');
+    expect(node).not.toBeNull();
+    return node as HTMLElement;
+  });
+  expect(conflict).toHaveTextContent(/“Amber Cloak” and “Amber Hat”/);
+
+  // 6. And when a later revisit rescan settles genuinely clean, no-conflicts returns honestly.
+  gimiRescan = deferred<ConflictReport>();
+  await userEvent.click(screen.getByRole("tab", { name: "Honkai: Star Rail" }));
+  await screen.findByRole("listitem", { name: "March Coat" });
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["conflicts", "gimi"] });
+  });
+  await userEvent.click(screen.getByRole("tab", { name: "Genshin Impact" }));
+  await waitFor(() => expect(gimiConflictCalls).toBe(3));
+  await act(async () => {
+    gimiRescan.resolve({ conflicts: [], omitted: [], per_mod_count: {} });
+  });
+  await waitFor(() =>
+    expect(container.querySelector('[data-conflict-outcome="no-conflicts"]')).not.toBeNull(),
+  );
 });

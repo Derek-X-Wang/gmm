@@ -291,13 +291,11 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
   const conflictEvidence = readEvidence(conflicts);
   const conflictReport = evidenceValue(conflictEvidence);
   const conflictUnverified = conflictEvidence.kind === "stale" || conflictEvidence.kind === "unavailable";
-  // Like VariantSelector below, reading cached fetchStatus tracks the in-flight
-  // request state without changing readEvidence; readEvidence already subscribes
-  // to fetchStatus on both observers so ModList re-renders as each read settles.
-  const modsSettled = queryClient.getQueryState(["mods", game])?.fetchStatus === "idle";
-  const conflictsSettled = queryClient.getQueryState(["conflicts", game])?.fetchStatus === "idle";
+  // Read fetchStatus directly from the query observer results (not the query
+  // cache) so the optimistic "fetching" state on a Game-tab switch or remount
+  // withholds the affirmative no-conflicts summary on the very first render.
   const conflictExplanation = explainIniConflicts(conflictEvidence, modsEvidence, {
-    readsSettled: modsSettled && conflictsSettled,
+    readsSettled: mods.fetchStatus === "idle" && conflicts.fetchStatus === "idle",
   });
   const handleConflictAction = (action: IniConflictAction) => {
     if (action.kind === "retry") {
