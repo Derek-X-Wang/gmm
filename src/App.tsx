@@ -49,6 +49,7 @@ import {
 } from "./api";
 import { InterruptedSessionLaunchWarning } from "./InterruptedSessionLaunchWarning";
 import { OnboardingWizard } from "./OnboardingWizard";
+import { useZipGameInstall } from "./ZipGameInstall";
 import { CommandErrorNotice } from "./CommandErrorNotice";
 import { commandFailureMessage, type CommandFailure } from "./commandError";
 import { evidenceDetail, evidenceValue, readEvidence, type Evidence } from "./queryEvidence";
@@ -244,6 +245,7 @@ function MainApp({
   // reading is the gate as well as the content, so a state with nothing to
   // read cannot leave an empty band pinned to the window.
   const updateReading = useUpdateReading();
+  const zipGame = useZipGameInstall();
   // Snapshot the main screen on entry and only on entry. Every in-page
   // control is inert while the dialog is open, so each could only ever open
   // the first visit; the menu can fire during one, and a second snapshot
@@ -318,6 +320,12 @@ function MainApp({
   useLayoutEffect(() => {
     onMenuAction.current = (action) => {
       switch (action) {
+        case "install-zip-game":
+          // Its result is a notice on the main screen, which an open Settings
+          // dialog would cover and make inert.
+          closeSettings();
+          zipGame.startInstall();
+          return;
         // Check for updates and Diagnostics are routes to the panels that
         // already live on the Settings GMM page, not second copies of them.
         case "settings":
@@ -398,6 +406,7 @@ function MainApp({
                 <button onClick={onResumeWizard}>Resume setup</button>
               </section>
             ) : null}
+            {zipGame.notice}
             <StartupReconcileNotice games={list} />
             {sessionSurface.notices}
             {hasActiveGame ? launchSurface.notice : null}

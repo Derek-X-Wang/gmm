@@ -8,7 +8,7 @@ a completed folder pick. Each route invokes the same existing backend mutation;
 there is no frontend path validation, trimming, or implicit reset to default.
 The diagnostics log directory stays read-only.
 
-The inventory contains **49 `useMutation` call sites in 13 files** and is now
+The inventory contains **51 `useMutation` call sites in 14 files** and is now
 enforced by `mutation-invalidation-boundary.test.ts` under `pnpm test`. The gate
 parses production TypeScript/TSX under `src/`, including new files, and requires
 exactly one row per call site and no stale rows. The original audit traced each
@@ -61,6 +61,8 @@ from the production inventory.
 | App / useLaunchGame | launch | Unchanged: already settles `session` and `interruptedSessionLaunches`. |
 | App / ModUpdatesPanel | check | Changed: settles `modUpdates/game`; a multi-Mod batch can persist earlier upstream versions before rejecting. |
 | App / ModUpdatesPanel | toggleGlobal | Unchanged: one setting write already refreshes `modUpdates/globalEnabled` on success. |
+| ZipGameInstall / useZipGameInstall | install | Creates one new folder outside every Library and Game path. No displayed query reads it, so literal `meta.noInvalidationReason` records that nothing is refreshed; the result, cancellation or error stays in the main-screen notice. |
+| ZipGameInstall / useZipGameInstall | choose | Records an EXE choice beside that installation. No displayed query reads it; literal `meta.noInvalidationReason` records that, and the notice shows the returned state. |
 | GamePresets | rename | Success refreshes presets/game after the atomic database-only operation; clears only the local action, leaving all Mod queries unchanged. |
 | GamePresets | remove | Success refreshes presets/game after the atomic database-only operation; clears only the local action, leaving all Mod queries unchanged. |
 | GamePresets | recapture | Success refreshes presets/game after the atomic database-only operation; clears only the local action, leaving all Mod queries unchanged. |

@@ -96,7 +96,7 @@ The maintainer decided the layout (#351):
 
 | Menu | Items, in order |
 | --- | --- |
-| **&File** | Settings…, separator, Exit |
+| **&File** | Install ZIP game…, Settings…, separator, Exit |
 | **&Help** | Check for updates…, Run setup again, Diagnostics…, separator, About GMM |
 
 **Check for updates…** and **Diagnostics…** are routes to the panels that
@@ -106,7 +106,14 @@ performs both; About reports the running build's version from the binary's
 compiled package metadata, the same single source `get_app_version` reads
 (#339, #350). No literal version may be introduced for it.
 
-Only the four GMM items reach the application. Each is forwarded from the Rust
+**Install ZIP game…** runs Rust-owned native dialogs for the ZIP, the location
+and the confirmation, then the shared create-only installation. The frontend
+sends no path and receives only what to show: the new folder and the selected
+EXE, or that a choice is still needed. The result is a notice on the main
+screen, so the action closes an open Settings dialog first. There is no Play
+for these installations yet.
+
+Only the five GMM items reach the application. Each is forwarded from the Rust
 menu handler to the frontend as an event carrying the item's id, and the
 existing frontend handler for that action runs. Nothing about opening Settings
 or resetting setup is reimplemented in Rust (#351).
@@ -321,7 +328,7 @@ decision. Resolved items are retained here as **DECIDED**.
 | Remembered window size and position — **DECIDED** | The window remembers its size, its position and whether it was maximised, and reopens that way. Windows applications do, and a window that reopens at the factory size every time reads as a web page that happens to have a frame. The state is one `settings` row, `window.mainGeometry`, holding physical pixels — the same SQLite table every other preference lives in, not a second mechanism. **One display, one DPI, one rectangle.** The display the window would primarily occupy is resolved first by greatest overlap, the rule Windows itself uses to assign a window's DPI and to pick a maximise target, and that one display's scale factor then governs everything: the 900x600 minimum clamp (measured in *its* logical pixels, because a 1400x900 window saved at 1x is 700x450 logical on a 2x screen), the reachability thresholds, and the maximised containment. Judging each candidate display on its own terms is wrong — a high-DPI neighbour vouches for a title bar the window does not have. **Restore only when the result is reachable**: at least 120 x 20 logical pixels of the window's title-bar strip (its top 32 logical pixels) must land on that display, judged on the rect that will exist *after* the clamp, and the plan is **physical pixels applied unconverted** so the checked rect and the applied rect are the same four integers. The minimum is clamped here rather than left to the backend, which does not enforce it for a programmatic size. Geometry that fails the rule, geometry that will not parse, and a first run all take the same path — open at 1100x760 and say nothing. A maximised window maximises onto that display but restores *down* to the default, placed wholly inside it first; the pre-maximise size is deliberately not remembered. Written once the window has been still for 500 ms — a debounce every move resets, never a write on close, so close has nothing to flush and cannot be delayed by one. **No user-facing control**: nothing in Settings, no reset, no message when the fallback happens. DPI assignment, minimum-size enforcement and maximise display choice are reasoned from Microsoft's contract and tao's source, not observed; #326 collects the Windows evidence. | #369 |
 | Keyboard access and accelerators | Standard Windows shortcuts and keyboard-only paths to each surface. The existing Escape return from Settings is preserved (arrival contract below); nothing else is decided. Menu accelerators are blocked by the limitation row below, not open for decision. | #326 |
 | Per-flow evidence from the Windows playbook | #326 carries a read-only evidence playbook for a Windows session. Its results inform the two items above. | #326 |
-| Menu structure — **DECIDED** | **&File** { Settings…, separator, Exit } and **&Help** { Check for updates…, Run setup again, Diagnostics…, separator, About GMM }. **Check for updates** and Diagnostics are menu routes to their existing homes on the Settings GMM page, not new surfaces; Exit and About GMM are predefined items. See [Native menu and window identity](#native-menu-and-window-identity). | #351 |
+| Menu structure — **DECIDED** | **&File** { Install ZIP game…, Settings…, separator, Exit } and **&Help** { Check for updates…, Run setup again, Diagnostics…, separator, About GMM }. **Check for updates** and Diagnostics are menu routes to their existing homes on the Settings GMM page, not new surfaces; Exit and About GMM are predefined items. See [Native menu and window identity](#native-menu-and-window-identity). | #351 |
 | Menu keyboard accelerators and Alt mnemonics on Windows — **KNOWN LIMITATION, not an oversight** | Neither works reliably: WebView2 receives the key press before the host window does, so the menu never sees it ([tauri-apps/wry#451](https://github.com/tauri-apps/wry/issues/451), open; [tauri-apps/tauri#4085](https://github.com/tauri-apps/tauri/issues/4085)). Clicking works. The labels keep `&` mnemonics so Windows underlines a letter if a future runtime delivers the key, no accelerator is declared, and no JavaScript keyboard workaround exists — a declared shortcut would label behaviour that does not happen. Do not reopen this as a bug against the menu; it is upstream. | #351 |
 | Dialog size and behavior in a small window — **DECIDED** | The dialog is bounded by the window, not given a fixed size: at most 1120px wide and as tall as the window allows, inset 2rem from every edge, which is 836x536 at the 900x600 minimum (#351) and settles at the 1120px content width from 1100x760 up. The panel scrolls inside itself, so a long Settings page never pushes it past the window edge. It is **not resizable**: a resize handle would add window-management state that #326 left undecided, and there is nothing for it to reveal — the dialog shows one page at a time and its two-column layout already reflows at 600px. | #353 |
 | Status bar presentation of long content — **DECIDED** | For missing required Game entries, the bar shows a warning sign and **Missing Game entries**, without the missing paths. The requirement to carry the list in the bar is withdrawn. No fact disappears without a route to it: the bar's Settings link opens that Game's page, where the missing paths remain visible. | #348 |

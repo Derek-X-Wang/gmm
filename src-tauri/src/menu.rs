@@ -17,10 +17,10 @@
 //! keyboard workaround is attempted here. The limitation is recorded in
 //! `docs/design/main-screen.md`.
 //!
-//! Only Settings, Check for updates, Run setup again and Diagnostics reach
-//! React, and they reach it as a forwarded event on [`MENU_ACTION_EVENT`] —
-//! the existing frontend handlers own the behaviour. Exit and About GMM are
-//! predefined items the OS handles itself.
+//! Only Install ZIP game, Settings, Check for updates, Run setup again and
+//! Diagnostics reach React, and they reach it as a forwarded event on
+//! [`MENU_ACTION_EVENT`] — the existing frontend handlers own the behaviour.
+//! Exit and About GMM are predefined items the OS handles itself.
 
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Runtime};
@@ -33,6 +33,8 @@ pub const MENU_ACTION_EVENT: &str = "menu://action";
 pub const SETTINGS_ACTION: &str = "settings";
 /// Open the Settings surface on its GMM page, where `UpdatesPanel` lives.
 pub const CHECK_UPDATES_ACTION: &str = "check-updates";
+/// Run the native ZIP game installation dialogs.
+pub const INSTALL_ZIP_GAME_ACTION: &str = "install-zip-game";
 /// Re-run the onboarding wizard.
 pub const RUN_SETUP_ACTION: &str = "run-setup";
 /// Open the Settings surface on its GMM page, where `Diagnostics` lives.
@@ -68,6 +70,10 @@ pub fn menu_spec() -> Vec<MenuSpec> {
         MenuSpec {
             label: "&File",
             entries: vec![
+                Entry::Action {
+                    id: INSTALL_ZIP_GAME_ACTION,
+                    label: "Install ZIP game…",
+                },
                 Entry::Action {
                     id: SETTINGS_ACTION,
                     label: "Settings…",
@@ -132,6 +138,7 @@ pub fn about_metadata<R: Runtime>(app: &AppHandle<R>) -> AboutMetadata<'static> 
 /// spec and fails until every action has a route.
 pub fn menu_action(id: &str) -> Option<&'static str> {
     match id {
+        INSTALL_ZIP_GAME_ACTION => Some(INSTALL_ZIP_GAME_ACTION),
         SETTINGS_ACTION => Some(SETTINGS_ACTION),
         CHECK_UPDATES_ACTION => Some(CHECK_UPDATES_ACTION),
         RUN_SETUP_ACTION => Some(RUN_SETUP_ACTION),

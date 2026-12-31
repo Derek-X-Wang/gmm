@@ -840,7 +840,8 @@ code {
 }
 .mod-import-route h3 { margin: 0 0 0.5rem; }
 .mod-import-route input { max-width: 100%; box-sizing: border-box; }
-.mod-import-route code { overflow-wrap: anywhere; }
+.mod-import-route code,
+.zip-game-path { overflow-wrap: anywhere; }
 
 /* The list keeps room for names and quick actions; the inspector yields first. */
 .mod-workspace {

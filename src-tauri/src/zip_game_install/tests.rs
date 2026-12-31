@@ -184,3 +184,33 @@ fn final_readback_rejects_changed_archive_non_candidate_payload_and_receipt() {
         assert_eq!(fs::read(&path).unwrap(), changed_bytes);
     }
 }
+
+#[test]
+fn desktop_plan_refuses_a_save_folder_that_appears_during_staging() {
+    let fixture = Fixture::new();
+    let plan = plan_install(&inspect(&fixture.source).unwrap(), &fixture.parent).unwrap();
+    let destination = plan.destination().to_owned();
+    let stage = fixture.parent.join(&plan.stage_name);
+    let save = destination.join("saves").join("slot.sav");
+    // The desktop route has no attempt record; the native create-only rename
+    // alone must keep a folder that appears after the last absence check.
+    let error = install_plan(plan, None, |phase| {
+        assert!(phase == PublishPhase::BeforeRename);
+        fs::create_dir_all(save.parent().unwrap())?;
+        fs::write(&save, b"older save")?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind, SurfaceFailureKind::ZipInstallUncertain);
+    assert_eq!(fs::read(&save).unwrap(), b"older save");
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(save.parent().unwrap()).unwrap().count(), 1);
+    // The unpublished stage is retained, never merged into the save folder.
+    assert_eq!(fs::read(stage.join("archive.zip")).unwrap(), fixture.bytes);
+    assert_eq!(fs::read(&fixture.source).unwrap(), fixture.bytes);
+    assert_eq!(
+        fs::read(fixture.parent.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(fs::read_dir(&fixture.parent).unwrap().count(), 3);
+}

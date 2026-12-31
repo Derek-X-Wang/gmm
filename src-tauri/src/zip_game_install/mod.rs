@@ -4,7 +4,8 @@
 //! App adapters keep the opaque inspection and plan in Rust and confirm that
 //! exact plan. The standalone CLI describes a fresh plan and reconstructs it
 //! from checked paths and identities before accepting explicit confirmation.
-//! This module has no IPC handler.
+//! This module has no IPC handler; `crate::zip_game_action` adapts the native
+//! dialog flow for the desktop window.
 
 mod archive;
 pub(crate) mod archive_copy;
@@ -336,11 +337,12 @@ fn changed_plan() -> CommandError {
 /// Consume a reviewed plan. Confirmation is an internal Rust caller's decision,
 /// not proof of human consent from an IPC boolean. Every input is checked again
 /// before the first write. A failure during staging retains only new content.
+/// The failure kind separates a refusal before any write from an uncertain one.
 pub fn install(accepted: InstallPlan, confirmed: bool) -> CommandResult<InstallationView> {
     if !confirmed {
         return Err(CommandError::other("installation was not confirmed"));
     }
-    install_plan(accepted, None, |_| Ok(())).map_err(|error| CommandError::other(error.message))
+    install_plan(accepted, None, |_| Ok(()))
 }
 
 fn install_plan(

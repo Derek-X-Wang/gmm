@@ -31,6 +31,7 @@ use crate::core::{
 };
 use crate::runtime::launch::{self, LaunchOptions};
 use crate::runtime::SessionRuntime;
+use crate::zip_game_action::{self, ZipGameAction, ZipGameInstalled};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
@@ -221,6 +222,25 @@ pub async fn import_zip(core: State<'_, Core>, args: ImportZipArgs) -> CommandRe
     .await
     .surface(&core)
     .await
+}
+
+/// Install a new ZIP game. Takes nothing from the frontend: the ZIP, the
+/// location and the consent all come from native dialogs owned by Rust.
+#[tauri::command]
+pub async fn install_zip_game(
+    window: tauri::WebviewWindow,
+    action: State<'_, ZipGameAction>,
+) -> CommandResult<Option<ZipGameInstalled>> {
+    zip_game_action::install(&window, &action).await
+}
+
+/// Choose an EXE for the installation Rust holds from the command above.
+#[tauri::command]
+pub async fn choose_zip_game_executable(
+    window: tauri::WebviewWindow,
+    action: State<'_, ZipGameAction>,
+) -> CommandResult<ZipGameInstalled> {
+    zip_game_action::choose_executable(&window, &action).await
 }
 
 /// Error string returned when a user tries to enable a mod before
