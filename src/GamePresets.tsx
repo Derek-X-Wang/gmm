@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { applyPreset, deletePreset, listMods, listPresets, recapturePreset, renamePreset, savePreset, type Preset, type GameCode, type PresetApplyMod, type PresetApplyProgress, type PresetApplyReport, type PresetApplyResult } from "./api";
 import { CommandErrorNotice } from "./CommandErrorNotice";
 import { commandFailureMessage } from "./commandError";
+import { cancelConflictQueries } from "./conflictExplanation";
 
 type ApplyState = {
   mods: PresetApplyMod[];
@@ -65,6 +66,7 @@ export function GamePresets({ game }: { game: GameCode }) {
       }),
     })),
     onSettled: () => {
+      cancelConflictQueries(qc, game);
       for (const key of ["mods", "conflicts", "modUpdates"]) {
         void qc.invalidateQueries({ queryKey: [key, game] });
       }

@@ -2,6 +2,7 @@ import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient 
 import { cancelLibraryMove, getLibraryPaths, retryLibraryMove, setLibraryPathForGame, setLibraryRoot, type GameCode, type GameSummary, type MoveReport, type PendingLibraryMove } from "./api";
 import { CommandErrorNotice } from "./CommandErrorNotice";
 import { LibraryRootOverlapWarning } from "./LibraryRootOverlapWarning";
+import { cancelConflictQueries } from "./conflictExplanation";
 import { PathField } from "./PathField";
 
 const moveKey = ["libraryMove"];
@@ -25,6 +26,7 @@ export function GlobalLibraryRootEditor({ games, onGamePage }: {
     qc.invalidateQueries({ queryKey: ["libraryPaths"] });
     qc.invalidateQueries({ queryKey: ["mods"] });
     qc.invalidateQueries({ queryKey: ["libraryAudit"] });
+    cancelConflictQueries(qc);
     qc.invalidateQueries({ queryKey: ["conflicts"] });
   };
   const setRoot = useMutation({
@@ -74,6 +76,7 @@ export function GameLibraryOverrideEditor({ game, displayName, onGlobalPage }: {
     qc.invalidateQueries({ queryKey: ["libraryPaths"] });
     qc.invalidateQueries({ queryKey: ["mods"] });
     qc.invalidateQueries({ queryKey: ["libraryAudit"] });
+    cancelConflictQueries(qc);
     qc.invalidateQueries({ queryKey: ["conflicts"] });
   };
   const setPerGame = useMutation({

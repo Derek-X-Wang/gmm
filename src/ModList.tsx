@@ -33,6 +33,7 @@ import { commandFailureMessage } from "./commandError";
 import { ModDetailPanel } from "./ModDetailPanel";
 import { evidenceDetail, evidenceValue, readEvidence, type Evidence } from "./queryEvidence";
 import {
+  cancelConflictQueries,
   explainIniConflicts,
   hasOnlyInFlightOmissions,
   type IniConflictAction,
@@ -74,6 +75,7 @@ function ModUpdateBadge({
       qc.invalidateQueries({ queryKey: ["mods", game] });
       qc.invalidateQueries({ queryKey: ["modUpdates", game] });
       qc.invalidateQueries({ queryKey: ["variants", modId] });
+      cancelConflictQueries(qc, game);
       qc.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -289,7 +291,14 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
   const conflictEvidence = readEvidence(conflicts);
   const conflictReport = evidenceValue(conflictEvidence);
   const conflictUnverified = conflictEvidence.kind === "stale" || conflictEvidence.kind === "unavailable";
-  const conflictExplanation = explainIniConflicts(conflictEvidence, modsEvidence);
+  // Like VariantSelector below, reading cached fetchStatus tracks the in-flight
+  // request state without changing readEvidence; readEvidence already subscribes
+  // to fetchStatus on both observers so ModList re-renders as each read settles.
+  const modsSettled = queryClient.getQueryState(["mods", game])?.fetchStatus === "idle";
+  const conflictsSettled = queryClient.getQueryState(["conflicts", game])?.fetchStatus === "idle";
+  const conflictExplanation = explainIniConflicts(conflictEvidence, modsEvidence, {
+    readsSettled: modsSettled && conflictsSettled,
+  });
   const handleConflictAction = (action: IniConflictAction) => {
     if (action.kind === "retry") {
       void conflicts.refetch();
@@ -306,6 +315,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       setModEnabled(id, enabled, game),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -339,6 +349,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -354,6 +365,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       `Could not retire the transition producer: ${commandFailureMessage(error)}`, true),
     onSettled: (_, __, { game }) => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -368,6 +380,7 @@ export function ModList({ game, displayName }: { game: ApiGameCode; displayName:
       `Could not release the interrupted enable or disable: ${commandFailureMessage(error)}`, true),
     onSettled: (_, __, { game }) => {
       queryClient.invalidateQueries({ queryKey: ["mods", game] });
+      cancelConflictQueries(queryClient, game);
       queryClient.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });
@@ -825,6 +838,7 @@ function VariantSelector({
     mutationFn: (variantId: string) => setActiveVariant(modId, variantId, game),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["variants", modId] });
+      cancelConflictQueries(qc, game);
       qc.invalidateQueries({ queryKey: ["conflicts", game] });
     },
   });

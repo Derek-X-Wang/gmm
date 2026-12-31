@@ -1,5 +1,32 @@
-import type { Conflict, ConflictReport, Mod } from "./api";
+import type { QueryClient } from "@tanstack/react-query";
+import type { Conflict, ConflictReport, GameCode, Mod } from "./api";
 import { evidenceDetail, evidenceValue, type Evidence } from "./queryEvidence";
+
+export interface ExplainIniConflictsOptions {
+  /**
+   * True only when both the `mods` and `conflicts` queries have settled
+   * (`fetchStatus === "idle"`). An affirmative "no conflicts" claim is
+   * withheld while either read is still refreshing.
+   */
+  readsSettled?: boolean;
+}
+
+/**
+ * Cancel any in-flight Conflict scan before invalidating so TanStack Query
+ * does not join a pre-change first scan whose cached data is still undefined.
+ * Active queries cancel silently without reverting `fetchStatus` to `"idle"`
+ * because `invalidateQueries` immediately starts the replacement fetch;
+ * inactive queries revert to `"idle"` so a background tab is never left stuck
+ * in a fetching state.
+ */
+export function cancelConflictQueries(
+  queryClient: QueryClient,
+  game?: GameCode,
+): void {
+  const queryKey = game ? (["conflicts", game] as const) : (["conflicts"] as const);
+  void queryClient.cancelQueries({ queryKey, type: "active" }, { revert: false, silent: true });
+  void queryClient.cancelQueries({ queryKey, type: "inactive" });
+}
 
 export type IniConflictOutcomeKind =
   | "conflict"
@@ -105,8 +132,11 @@ function uniqueConflictModIds(conflicts: Conflict[]): string[] {
 export function explainIniConflicts(
   conflictEvidence: Evidence<ConflictReport>,
   modsEvidence: Evidence<Mod[]>,
+  options: ExplainIniConflictsOptions = {},
 ): IniConflictExplanation | null {
   if (conflictEvidence.kind === "pending") return null;
+
+  const readsSettled = options.readsSettled ?? true;
 
   const establishedMods = evidenceValue(modsEvidence) ?? [];
   const modById = new Map(establishedMods.map((mod) => [mod.id, mod]));
@@ -231,8 +261,9 @@ export function explainIniConflicts(
   }
 
   // Only report "no conflicts" when both the Conflict check and the Mod Library
-  // read are fresh and at least two scannable enabled Mods were compared.
-  if (modsEvidence.kind !== "fresh") return null;
+  // read are fresh, settled (neither is refreshing), and at least two scannable
+  // enabled Mods were compared.
+  if (!readsSettled || modsEvidence.kind !== "fresh") return null;
   const scannableEnabledCount = modsEvidence.value.filter(
     (mod) => mod.enabled && mod.reinstallRecovery === null && mod.enabledTransitionRecovery === null,
   ).length;

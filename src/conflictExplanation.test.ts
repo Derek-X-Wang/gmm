@@ -228,5 +228,29 @@ describe("explainIniConflicts", () => {
         { kind: "stale", value: twoEnabled.value, reason: "refresh-paused" },
       ),
     ).toBeNull();
+
+    // Unsettled (in-flight refresh) reads must withhold the affirmative clear claim.
+    expect(
+      explainIniConflicts({ kind: "fresh", value: emptyReport }, twoEnabled, {
+        readsSettled: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("retains observed conflicts even while a background refresh is in flight", () => {
+    const twoEnabled: Evidence<Mod[]> = {
+      kind: "fresh",
+      value: [makeMod({ id: "a", name: "Alpha" }), makeMod({ id: "b", name: "Beta" })],
+    };
+    const report: ConflictReport = {
+      conflicts: [{ hash: "abcd1234", mod_ids: ["a", "b"], sections: ["TextureOverrideBody"] }],
+      per_mod_count: { a: 1, b: 1 },
+      omitted: [],
+    };
+    const result = explainIniConflicts({ kind: "fresh", value: report }, twoEnabled, {
+      readsSettled: false,
+    });
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe("conflict");
   });
 });
