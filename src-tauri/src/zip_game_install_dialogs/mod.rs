@@ -20,9 +20,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::command_error::{CommandError, CommandResult};
 use crate::core::{zip_locations::ZipPickerLocation::InstallationParent, Core};
 use crate::runtime::window::MAIN_WINDOW_LABEL;
+#[cfg(test)]
+use crate::zip_game_install::PlayReservation;
 use crate::zip_game_install::{
-    self, InstallationView, PlayAcknowledgement, PlayPreflightFailure, PlayReservation,
-    PlaySessions, QualifiedPlayAdapter,
+    self, InstallationView, PlayAcknowledgement, PlayPreflightFailure, PlaySessions,
+    QualifiedPlayAdapter,
 };
 
 // Callback-based archive-copy backend only. No native dialog or command
@@ -74,24 +76,6 @@ pub async fn choose_executable<R: Runtime>(
     })
     .await
     .map_err(|error| CommandError::other(format!("ZIP dialog task failed: {error}")))?
-}
-
-/// Reserve a separate, deliberate Play request from a Rust-held selected
-/// view. The host supplies its long-lived registry. No picker is opened and
-/// the result is only a reservation; this unregistered seam starts nothing.
-pub async fn reserve_play<R: Runtime>(
-    window: &WebviewWindow<R>,
-    installation: &InstallationView,
-    sessions: &PlaySessions,
-) -> CommandResult<PlayReservation> {
-    let window = window.clone();
-    let installation = installation.clone();
-    let sessions = sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        Flow::begin(NativeDialogs(&window), &ACTIVE)?.reserve_play(&installation, &sessions)
-    })
-    .await
-    .map_err(|error| CommandError::other(format!("ZIP Play reservation task failed: {error}")))?
 }
 
 /// Unregistered application entry for one deliberate Play request. The
@@ -204,6 +188,7 @@ impl<'a, D: Dialogs> Flow<'a, D> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn reserve_play(
         self,
         installation: &InstallationView,

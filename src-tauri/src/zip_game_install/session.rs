@@ -37,6 +37,14 @@ pub struct PlayReservation {
 
 /// One long-lived host owns this registry independently of request lifetime.
 /// Native exclusion and a durable denial witness also block other registries.
+/// The ordinary library cannot make a standalone reservation:
+///
+/// ```compile_fail
+/// use gmm_lib::zip_game_install::{InstallationView, PlaySessions};
+/// fn reserve(sessions: &PlaySessions, view: &InstallationView) {
+///     let _ = sessions.reserve_play(view);
+/// }
+/// ```
 #[derive(Clone, Default)]
 pub struct PlaySessions {
     owners: Arc<Mutex<BTreeMap<RootKey, Owner>>>,
@@ -313,11 +321,13 @@ impl Owner {
 }
 
 impl PlaySessions {
-    /// Explicit Rust-owned reservation on an already displayed, verified
-    /// selection. Install, choose, and reopen never call this. It intentionally
-    /// stops before execution. The returned reference cannot end or take over
-    /// a session, and does not carry a path or a launch callback.
-    pub fn reserve_play(&self, expected: &InstallationView) -> CommandResult<PlayReservation> {
+    /// Generated experiments may exercise the reservation independently of
+    /// execution. The application must use the qualified request boundary.
+    #[cfg(test)]
+    pub(crate) fn reserve_play(
+        &self,
+        expected: &InstallationView,
+    ) -> CommandResult<PlayReservation> {
         self.prepare_reservation(expected)
             .and_then(PreparedReservation::commit)
             .map_err(PlayPreflightFailure::into_error)

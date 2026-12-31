@@ -193,7 +193,16 @@ fn ordinary_zip_show_reads_generated_completed_history_without_writes() {
                 },
             })
         );
-        assert!(PlaySessions::default().reserve_play(&fixture.view).is_err());
+        let sessions = PlaySessions::default();
+        assert!(matches!(
+            sessions.request_play(&fixture.view, None, || panic!(
+                "history reached interaction"
+            )),
+            PlayAcknowledgement::Ambiguous { .. }
+        ));
+        assert!(sessions.owners.lock().unwrap().is_empty());
+        assert!(sessions.reserve_play(&fixture.view).is_err());
+        assert_eq!(historical_session_end(&fixture.view), expected);
         assert!(!profile.try_exists().unwrap());
         assert_eq!(inventory(directory), before);
     }

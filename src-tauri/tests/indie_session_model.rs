@@ -127,6 +127,8 @@ fn pinned_play_clean_drain_and_completion_exactly_once() {
     );
     let authority = model.authority(live.installation.root).unwrap();
     let (owner, job) = drain(authority, &live);
+    #[cfg(windows)]
+    assert_eq!(authority.idle_generation(owner), Ok(1));
     let operation = authority
         .begin_archive(owner, live.clone(), Mode::GameAndSave)
         .unwrap();

@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn ordinary_play_without_qualification_never_creates_a_reservation() {
+    let mut chosen = Fixture::multiple();
+    chosen.view = select(&chosen.view, "bin/chosen.exe").unwrap();
+    for fixture in [
+        Fixture::sole(),
+        Fixture::multiple(),
+        chosen,
+        Fixture::new(&[("readme.txt", b"no EXE")]),
+    ] {
+        let before = inventory(fixture.source.parent().unwrap());
+        let sessions = PlaySessions::default();
+        let reason = if fixture.view.selected().is_some() {
+            "no qualified execution adapter"
+        } else {
+            "select an exact EXE"
+        };
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::Unknown
+        );
+        assert!(matches!(
+            sessions.request_play(&fixture.view, None, || panic!("unqualified Play")),
+            PlayAcknowledgement::NotAttempted { reason: actual } if actual.contains(reason)
+        ));
+        assert!(sessions.owners.lock().unwrap().is_empty());
+        fixture.assert_no_claim();
+        assert_eq!(
+            historical_session_end(&fixture.view),
+            HistoricalSessionEnd::Unknown
+        );
+        assert_eq!(inventory(fixture.source.parent().unwrap()), before);
+    }
+}
+
+#[test]
 fn managed_play_request_without_execution_persists_refusal_and_denies_replay() {
     let fixture = Fixture::sole();
     let before = inventory(fixture.root());
