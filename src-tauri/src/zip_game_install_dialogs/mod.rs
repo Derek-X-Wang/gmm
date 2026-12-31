@@ -1,4 +1,5 @@
-//! Native, Rust-owned ZIP install interaction. No IPC entry is registered.
+//! Native, Rust-owned ZIP install interaction. `crate::zip_game_action` is its
+//! only IPC adapter, for installation and EXE choice; Play has none.
 //!
 //! Both operations run on a worker, since waiting for a native callback
 //! must never block the UI thread. Each uses the same application-wide

@@ -102,6 +102,10 @@ fn file_and_help_carry_exactly_the_decided_layout() {
                 label: "&File",
                 entries: vec![
                     Entry::Action {
+                        id: "install-zip-game",
+                        label: "Install ZIP game…",
+                    },
+                    Entry::Action {
                         id: "settings",
                         label: "Settings…",
                     },

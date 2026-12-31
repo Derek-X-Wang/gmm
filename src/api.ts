@@ -923,9 +923,34 @@ export const MOD_UPDATES_CHANGED_EVENT = "mod-updates-changed";
 export const MENU_ACTION_EVENT = "menu://action";
 
 /** Every menu item that reaches React. Exit and About are handled by the OS. */
-export const MENU_ACTIONS = ["settings", "check-updates", "run-setup", "diagnostics"] as const;
+export const MENU_ACTIONS = ["install-zip-game", "settings", "check-updates", "run-setup", "diagnostics"] as const;
 
 export type MenuAction = (typeof MENU_ACTIONS)[number];
+
+// ---- File → Install ZIP game… ----
+
+/** What Rust published and verified. For display only; no command accepts it. */
+export interface ZipGameInstalled {
+  installation: string;
+  executable:
+    | { status: "selected"; program: string }
+    | { status: "selectionNeeded"; candidates: number }
+    | { status: "noneFound" };
+}
+
+/**
+ * Run the native ZIP, location and confirmation dialogs, then install. Null
+ * means the user cancelled. There is deliberately nothing to pass in: Rust
+ * takes the ZIP, the location and the consent from its own dialogs.
+ */
+export async function installZipGame(): Promise<ZipGameInstalled | null> {
+  return invoke<ZipGameInstalled | null>("install_zip_game");
+}
+
+/** Pick an EXE natively for the installation Rust holds from the call above. */
+export async function chooseZipGameExecutable(): Promise<ZipGameInstalled> {
+  return invoke<ZipGameInstalled>("choose_zip_game_executable");
+}
 
 // ---- slice 16-b (#24) — onboarding wizard ----
 

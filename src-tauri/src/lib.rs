@@ -4,6 +4,7 @@ pub mod commands;
 pub mod core;
 pub mod menu;
 pub mod runtime;
+pub mod zip_game_action;
 #[cfg(windows)]
 pub mod zip_game_install;
 #[cfg(windows)]
@@ -160,6 +161,7 @@ pub fn run() {
         .manage(core)
         .manage(startup_reconcile_state)
         .manage(crate::runtime::SessionRuntime::new())
+        .manage(crate::zip_game_action::ZipGameAction::default())
         // The native File/Help menu (#351). It is attached app-wide in
         // `setup` rather than per window, and every clickable GMM item is
         // forwarded to React — the handlers already live there.
@@ -220,6 +222,8 @@ pub fn run() {
             commands::retire_interrupted_importer_evacuation,
             commands::adopt_folder,
             commands::import_zip,
+            commands::install_zip_game,
+            commands::choose_zip_game_executable,
             commands::set_mod_enabled,
             commands::get_game_install_path,
             commands::get_game_path_status,

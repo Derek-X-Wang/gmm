@@ -49,6 +49,8 @@ how its owner consumes it. Its rule number is 3 and its own table is below.
 | 2 | App / useLaunchGame::launch | guidance.refetch | Error handling refetches exclusion guidance from its query; this refresh installs no mutation return value. |
 | 2 | App / ModUpdatesPanel::check | none | No direct cache write in success/settlement; refresh or local UI only. |
 | 2 | App / ModUpdatesPanel::toggleGlobal | none | No direct cache write in success/settlement; refresh or local UI only. |
+| 2 | ZipGameInstall / useZipGameInstall::install | setInstalled | Local notice state only; no cache data. A ref admits one native flow at a time and Rust refuses an overlap. |
+| 2 | ZipGameInstall / useZipGameInstall::choose | setInstalled | Local notice state only; no cache data. Shares the same single-flow ref as install. |
 | 2 | GamePresets::rename | setAction | Only clears local action state and invalidates presets/game; no direct cache write. |
 | 2 | GamePresets::remove | setAction | Only clears local action state and invalidates presets/game; no direct cache write. |
 | 2 | GamePresets::recapture | setAction | Only clears local action state and invalidates presets/game; no direct cache write. |
