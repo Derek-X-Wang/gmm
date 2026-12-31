@@ -14,7 +14,18 @@ permissions:
   contents: write
 
 jobs:
+  # The whole of ci.yml on the tagged commit. A failed or cancelled run skips
+  # the release job, so no draft or artefact is created.
+  full-suite:
+    name: full suite
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
   release:
+    needs: full-suite
     name: build (windows-latest)
     runs-on: windows-latest
     steps:
