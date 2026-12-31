@@ -98,6 +98,8 @@ impl Args {
         let required: &[&str] = match command.as_str() {
             "games" | "mods" | "status" | "catalog" => &[],
             "preset-plan" => &["--game", "--preset-id"],
+            "preset-rename-plan" => &["--game", "--preset-id", "--name"],
+            "preset-rename" => &["--game", "--preset-id", "--name", "--confirm-plan"],
             "importer" | "conflicts" | "launch" => &["--game"],
             "variants" | "enable" | "disable" => &["--mod-id"],
             "set-variant" => &["--mod-id", "--variant-id"],
@@ -287,8 +289,11 @@ impl Args {
         // Variant selection can retarget an enabled Mod's Junction.
         matches!(self.command.as_str(), "enable" | "disable" | "set-variant")
     }
-    fn strict_inspection(&self) -> bool {
-        matches!(self.command.as_str(), "catalog" | "preset-plan")
+    fn requires_existing_profile(&self) -> bool {
+        matches!(
+            self.command.as_str(),
+            "catalog" | "preset-plan" | "preset-rename-plan" | "preset-rename"
+        )
     }
     fn value(&self, key: &str) -> &str {
         &self.values[key]
@@ -340,7 +345,7 @@ pub async fn run(argv: Vec<String>) -> Outcome {
             1,
         );
     };
-    let lock = if args.strict_inspection() {
+    let lock = if args.requires_existing_profile() {
         instance_lock::acquire_existing(&data_dir)
     } else {
         instance_lock::acquire(&data_dir)
@@ -348,12 +353,13 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     let _lock = match lock {
         Ok(lock) => lock,
         Err(instance_lock::InstanceLockError::Io { source, .. })
-            if args.strict_inspection() && source.kind() == std::io::ErrorKind::NotFound =>
+            if args.requires_existing_profile()
+                && source.kind() == std::io::ErrorKind::NotFound =>
         {
-            let operation = if args.command == "catalog" {
-                "Catalog"
-            } else {
-                "Preset preview"
+            let operation = match args.command.as_str() {
+                "catalog" => "Catalog",
+                "preset-plan" => "Preset preview",
+                _ => "Preset rename",
             };
             return Outcome::failure(
                 CommandError::other(format!(
@@ -367,9 +373,23 @@ pub async fn run(argv: Vec<String>) -> Outcome {
     if args.writes_game() && !args.dry_run && !args.confirm {
         return Outcome::failure(CommandError::other("This command writes inside the Game directory. Review --dry-run, then pass --confirm."), 2);
     }
+    if args.command == "preset-rename" {
+        return match Core::confirm_existing_preset_rename(
+            &data_dir.join("gmm.db"),
+            args.game(),
+            args.value("--preset-id"),
+            args.value("--name"),
+            args.value("--confirm-plan"),
+        )
+        .await
+        {
+            Ok(result) => Outcome::success(json!(result)),
+            Err(error) => Outcome::failure(error.into(), 2),
+        };
+    }
     let library = data_dir.join("library");
     let db_url = format!("sqlite://{}", data_dir.join("gmm.db").display());
-    let core = if args.strict_inspection() {
+    let core = if args.requires_existing_profile() {
         Core::for_existing_inspection(library, &data_dir.join("gmm.db")).await
     } else if args.changing() && !args.dry_run {
         Core::new_without_recovery(library, &db_url).await
@@ -436,6 +456,10 @@ async fn execute(core: &Core, args: &Args) -> CommandResult<Value> {
         return dry_run(core, args).await;
     }
     match args.command.as_str() {
+        "preset-rename-plan" => Ok(json!(
+            core.plan_preset_rename(args.game(), args.value("--preset-id"), args.value("--name"))
+                .await?
+        )),
         "preset-plan" => Ok(json!(
             core.preview_preset(args.game(), args.value("--preset-id"))
                 .await?

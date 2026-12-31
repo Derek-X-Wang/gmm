@@ -310,6 +310,16 @@ impl Core {
         default_library_root: PathBuf,
         db_path: &Path,
     ) -> Result<Self> {
+        let pool = Self::existing_inspection_pool(db_path).await?;
+        Ok(Self {
+            pool,
+            default_library_root,
+            crash_hook: None,
+            screenshots: Default::default(),
+        })
+    }
+
+    async fn existing_inspection_pool(db_path: &Path) -> Result<SqlitePool> {
         use std::io::Read;
 
         // GMM uses SQLite's rollback journal. Opening a WAL-mode database
@@ -339,13 +349,7 @@ impl Core {
             .filename(db_path)
             .pragma("temp_store", "MEMORY")
             .pragma("query_only", "ON");
-        let pool = Self::inspection_pool(opts, false).await?;
-        Ok(Self {
-            pool,
-            default_library_root,
-            crash_hook: None,
-            screenshots: Default::default(),
-        })
+        Self::inspection_pool(opts, false).await
     }
 
     async fn inspection_pool(
@@ -356,26 +360,9 @@ impl Core {
             Ok(_) => {
                 let pool =
                     SqlitePool::connect_with(opts.read_only(true).create_if_missing(false)).await?;
-                let applied = sqlx::query(
-                    "SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version",
-                )
-                .fetch_all(&pool)
-                .await?;
-                let migrator = sqlx::migrate!("./migrations");
-                let expected: Vec<_> = migrator
-                    .iter()
-                    .filter(|migration| !migration.migration_type.is_down_migration())
-                    .collect();
-                if applied.len() != expected.len()
-                    || applied.iter().zip(expected).any(|(row, migration)| {
-                        row.try_get::<i64, _>("version").ok() != Some(migration.version)
-                            || row.try_get::<Vec<u8>, _>("checksum").ok().as_deref()
-                                != Some(migration.checksum.as_ref())
-                            || row.try_get::<bool, _>("success").ok() != Some(true)
-                    })
-                {
+                if let Err(error) = Self::require_current_schema(&pool).await {
                     pool.close().await;
-                    return Err(Error::Diagnostics("Inspection requires the current database schema. Open GMM to migrate it first.".into()));
+                    return Err(error);
                 }
                 pool
             }
@@ -392,6 +379,34 @@ impl Core {
             }
         };
         Ok(pool)
+    }
+
+    async fn require_current_schema<'e>(
+        executor: impl Executor<'e, Database = Sqlite>,
+    ) -> Result<()> {
+        let applied =
+            sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(executor)
+                .await?;
+        let migrator = sqlx::migrate!("./migrations");
+        let expected: Vec<_> = migrator
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .collect();
+        if applied.len() != expected.len()
+            || applied.iter().zip(expected).any(|(row, migration)| {
+                row.try_get::<i64, _>("version").ok() != Some(migration.version)
+                    || row.try_get::<Vec<u8>, _>("checksum").ok().as_deref()
+                        != Some(migration.checksum.as_ref())
+                    || row.try_get::<bool, _>("success").ok() != Some(true)
+            })
+        {
+            return Err(Error::Diagnostics(
+                "Inspection requires the current database schema. Open GMM to migrate it first."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Close the pool before releasing the CLI's instance lock.
