@@ -11,6 +11,10 @@ use serde_json::json;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(windows)]
+#[path = "../../../examples/indie_first_use/changed_save_review.rs"]
+mod changed_save_review;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Entry {
     Directory,
@@ -5150,17 +5154,95 @@ fn paired_save_collision_observes_exact_existing_paths_without_writes() {
 #[test]
 fn paired_save_collision_refuses_changed_or_unheld_evidence_without_writes() {
     let fixture = Fixture::new();
-    let (child, _, _) = restore_for_paired_view(&fixture, &[("wrapper/game.exe", b"game")]);
+    let (child, original, original_review) =
+        restore_for_paired_view(&fixture, &[("wrapper/game.exe", b"game")]);
     let backup = fixture.root.join("verified backup.zip");
     fs::copy(&fixture.source, &backup).unwrap();
     let checked = fixture.archive_show(&backup, 0);
     let digest = checked["archiveSha256"].as_str().unwrap();
     let relative = "wrapper/SaveRoot/new";
     let args = save_collision_args(&backup, digest, &child, relative);
+    // The example consumes the same generated paired installation as the CLI
+    // test, through the real native readers and its actual dispatch function.
+    let older = fixture.root.join("separately reviewed older backup.zip");
+    gmm_zip(
+        &older,
+        1,
+        "save_only",
+        None,
+        Some("save"),
+        &[
+            ("save/", b"", None),
+            (
+                "save/slot.dat",
+                b"xyz",
+                Some("3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282"),
+            ),
+        ],
+    );
+    let older_review = fixture.archive_show(&older, 0);
+    let older_digest = older_review["archiveSha256"].as_str().unwrap();
+    let original_digest = original_review["originalGameSha256"].as_str().unwrap();
+    let sibling_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let sibling = fixture.parent.join(format!("zip-install-{sibling_id}"));
+    let fresh_relative = "wrapper/saves";
+    let selection = [
+        "--review-older",
+        older.to_str().unwrap(),
+        older_digest,
+        original.to_str().unwrap(),
+        original_digest,
+        sibling.to_str().unwrap(),
+        fresh_relative,
+    ];
+    let accept = |action: &[&str], decision: &str, requests: u32| {
+        let before = snapshot(&fixture.root);
+        let mut request = vec![
+            backup.to_str().unwrap(),
+            digest,
+            child.to_str().unwrap(),
+            relative,
+        ];
+        request.extend(action);
+        let outcome = changed_save_review::run(&request).unwrap();
+        let refusal =
+            gmm_lib::zip_game_install::preview_save_collisions(&backup, digest, &child, relative)
+                .err();
+        assert_eq!(outcome["refusal"], json!(refusal));
+        assert_eq!(
+            outcome["pairedRequest"],
+            json!({
+                "archive": backup,
+                "expectedSha256": digest,
+                "installation": child,
+                "saveDestinationRelative": relative,
+            })
+        );
+        assert_eq!(outcome["decision"], decision);
+        assert_eq!(outcome["previewRequests"], requests);
+        assert_eq!(outcome["currentSaveState"], "unknown");
+        assert_eq!(outcome["compatibility"], "unknown");
+        assert_eq!(outcome["readOnly"], true);
+        for field in [
+            "actionable",
+            "restoreAuthority",
+            "removalAuthority",
+            "destinationReserved",
+        ] {
+            assert_eq!(outcome[field], false);
+        }
+        assert!(!outcome.to_string().contains("confirmationSha256"));
+        assert_eq!(before, snapshot(&fixture.root));
+        if decision == "keepExistingAndSkip" {
+            assert!(outcome.get("preview").is_none());
+        }
+        outcome
+    };
     assert_eq!(
         fixture.unchanged(&args, false, 0)["restoreAuthority"],
         false
     );
+    accept(&selection, "keepExistingAndSkip", 0);
     // A valid archive reached through an alternate parent spelling must refuse
     // without disclosing the underlying spelling (or any other native path).
     let alternate_backup = fixture.parent.join("alias backup.zip");
@@ -5315,6 +5397,14 @@ fn paired_save_collision_refuses_changed_or_unheld_evidence_without_writes() {
         fixture.unchanged(&args, false, 2)["kind"],
         "zipReceiptUnreadable"
     );
+    assert_eq!(
+        accept(&[], "keepExistingAndSkip", 0)["refusal"]["kind"],
+        "zipReceiptUnreadable"
+    );
+    assert_eq!(
+        accept(&selection, "previewOnly", 1)["refusal"]["kind"],
+        "zipReceiptUnreadable"
+    );
     drop(writer);
     assert_eq!(
         fixture.unchanged(&args, false, 0)["restoreAuthority"],
@@ -5350,9 +5440,81 @@ fn paired_save_collision_refuses_changed_or_unheld_evidence_without_writes() {
         "zipReceiptStale"
     );
     assert_eq!(fs::read(&slot).unwrap(), b"changed current save");
+    assert_eq!(
+        accept(&[], "keepExistingAndSkip", 0)["refusal"]["kind"],
+        "zipReceiptStale"
+    );
+    accept(&["--external"], "keepExistingAndSkip", 0);
+    accept(&["--cancel"], "keepExistingAndSkip", 0);
+    accept(&selection[..6], "keepExistingAndSkip", 0);
+    let mut incomplete = selection;
+    incomplete[2] = "";
+    accept(&incomplete, "keepExistingAndSkip", 0);
+    let mut same_child = selection;
+    same_child[5] = child.to_str().unwrap();
+    accept(&same_child, "keepExistingAndSkip", 0);
+    let retained_save = child.join("save-archive.zip");
+    let mut inside = selection;
+    inside[1] = retained_save.to_str().unwrap();
+    accept(&inside, "keepExistingAndSkip", 0);
+    let reviewed = accept(&selection, "previewOnly", 1);
+    assert_eq!(
+        reviewed["preview"],
+        json!({
+            "archive": {
+                "sourcePath": older,
+                "archiveSha256": older_digest,
+                "mode": "save_only",
+            },
+            "originalGameSource": original,
+            "originalGameSha256": original_digest,
+            "destination": sibling,
+            "destinationAssessment": "absentAtInspection",
+            "saveDestinationRelative": fresh_relative,
+            "saveAssessment": "explicitRelativePlacement",
+            "layoutAssessment": "literalLayoutVerified",
+            "scope": "pairedGmmSaveOnlyReinstallV1",
+            "payloadVerified": true,
+        })
+    );
+    for index in [2, 4] {
+        let mut changed_pin = selection;
+        changed_pin[index] = ABC_SHA256;
+        assert_eq!(
+            accept(&changed_pin, "keepExistingAndSkip", 1)["previewRefusal"]["kind"],
+            "zipSourceChanged"
+        );
+    }
+    let mut collision = selection;
+    collision[6] = "wrapper/game.exe";
+    assert_eq!(
+        accept(&collision, "keepExistingAndSkip", 1)["previewRefusal"]["kind"],
+        "zipArchiveRejected"
+    );
+    let stage = fixture
+        .parent
+        .join(format!("stage-zip-install-{sibling_id}"));
+    let claim = fixture
+        .parent
+        .join(format!("zip-install-attempt-{sibling_id}.claim"));
+    for path in [&sibling, &stage, &claim] {
+        assert!(!path.try_exists().unwrap());
+    }
+    // A late occupied name is assessed by the native reader; no retry or
+    // alternate destination is selected by the example.
+    fs::write(&claim, b"generated occupancy").unwrap();
+    assert_eq!(
+        accept(&selection, "keepExistingAndSkip", 1)["previewRefusal"]["kind"],
+        "zipDestinationOccupied"
+    );
+    assert_eq!(fs::read(&slot).unwrap(), b"changed current save");
     fs::write(&backup, b"corrupt backup").unwrap();
     assert_eq!(
         fixture.unchanged(&args, false, 2)["kind"],
+        "zipArchiveRejected"
+    );
+    assert_eq!(
+        accept(&selection, "keepExistingAndSkip", 0)["refusal"]["kind"],
         "zipArchiveRejected"
     );
 }

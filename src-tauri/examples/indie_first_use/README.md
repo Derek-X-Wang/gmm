@@ -7,6 +7,20 @@ and is not part of any installer or release.
 
 Each step is its own command. All paths must be full and exactly spelled.
 
+The private `generated-changed-save-review` acceptance route is for generated
+paired installations only. It uses the shared native GMM readers. Supply the
+incoming save ZIP, its reviewed SHA-256, the paired installation child and its
+literal relative save placement. The default decision preserves everything and
+skips further review. Only after a stale or unreadable receipt refusal, an
+explicit `--review-older OLDER_ZIP OLDER_SHA256 ORIGINAL_ZIP ORIGINAL_SHA256
+NEW_CHILD RELATIVE` choice can request a fresh read-only reinstall preview.
+Both selected ZIPs must be in the exact installation parent or one of its
+ancestors. The older ZIP must be separately chosen, and the new child must be
+a separately named sibling. A successful preview reports matching evidence of
+absence at inspection and placement; it carries no confirmation token or
+restore authority. The example does not create a new installation through this
+route. Current save location and compatibility remain unknown.
+
 ```powershell
 cd src-tauri
 cargo build --locked --example indie_first_use
