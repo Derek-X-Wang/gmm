@@ -190,6 +190,11 @@ code {
   border-color: #92400e;
 }
 
+.mods__row--conflict-focus {
+  border-color: #9a9aa3;
+  box-shadow: 0 0 0 2px rgba(229, 229, 229, 0.25);
+}
+
 .reinstall-recovery-warning {
   display: grid;
   gap: 0.5rem;
@@ -408,6 +413,63 @@ code {
   background: #1b1b1f;
   border-left: 2px solid #f59e0b;
   border-radius: 4px;
+}
+
+.conflict-summary {
+  background: #1b1b1f;
+  border: 1px solid #2e2e36;
+  border-left: 3px solid #6b7280;
+  border-radius: 4px;
+  padding: 0.75rem 1rem;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.conflict-summary--conflict {
+  border-left-color: #f59e0b;
+}
+
+.conflict-summary--inconclusive {
+  border-left-color: #9a9aa3;
+}
+
+.conflict-summary--clear {
+  border-left-color: #4ade80;
+}
+
+.conflict-summary__headline {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.conflict-summary__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.conflict-summary__details {
+  font-size: 12px;
+  color: #9a9aa3;
+}
+
+.conflict-summary__details summary {
+  cursor: pointer;
+  color: #d4d4d8;
+  font-weight: 600;
+}
+
+.conflict-summary__details p {
+  margin: 0.5rem 0 0;
+}
+
+.conflict-summary__details ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 0.25rem;
 }
 
 .update-badge {
