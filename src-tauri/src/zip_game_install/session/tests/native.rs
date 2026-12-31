@@ -293,6 +293,19 @@ fn fixture_dir(held: &HeldPlay, image: FileIdentity) -> Result<&Path> {
 }
 
 impl Tree {
+    fn new(image: FileIdentity) -> Self {
+        Self {
+            root: None,
+            helper: None,
+            root_control: None,
+            helper_control: None,
+            lines: None,
+            image,
+            observations: Vec::new(),
+            job: Job::create_owned(),
+        }
+    }
+
     fn start(&mut self, held: &HeldPlay, stop: Stop) -> Result<()> {
         let dir = fixture_dir(held, self.image)?;
         non_inherited(self.job.handle())?;
@@ -405,16 +418,9 @@ fn start(
 ) -> CommandResult<()> {
     sessions.with_owner(reservation, |owner| {
         owner.consume_unstarted().map_err(reopen_error)?;
-        let tree = Arc::new(Mutex::new(Tree {
-            root: None,
-            helper: None,
-            root_control: None,
-            helper_control: None,
-            lines: None,
-            image: owner.play.pinned.candidate.file.identity,
-            observations: Vec::new(),
-            job: Job::create_owned(),
-        }));
+        let tree = Arc::new(Mutex::new(Tree::new(
+            owner.play.pinned.candidate.file.identity,
+        )));
         // Install the native owner before any process can be created, and
         // keep it in the same generation even on a partial handoff error.
         owner.session = Some(Box::new(Arc::clone(&tree)));
@@ -427,6 +433,105 @@ fn start(
         owner.phase = Phase::Owned;
         Ok(())
     })
+}
+
+/// The independently controlled fixture tree cannot confer drain authority
+/// on a standalone reservation, even after its exact members have exited.
+#[test]
+fn managed_play_reservation_survives_exact_fixture_tree() {
+    let _one = CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let fixture = Fixture::new(&[(IMAGE, &image), ("data.txt", b"generated")]);
+    let original = fs::read(&fixture.source).unwrap();
+    let view = &fixture.view;
+    assert_eq!(view.selected(), Some(IMAGE));
+    let child = fixture.root();
+    let claim = fixture.claim();
+    fixture.assert_no_claim();
+
+    let sessions = PlaySessions::default();
+    let request = sessions.clone();
+    let reservation = request.reserve_play(view).unwrap();
+    drop(request);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(File::open(&claim).is_err());
+
+    // Reopen independent held evidence and use the same exact-image fixture
+    // verifier as the other native unit tests. The controller owns this tree;
+    // the registry never receives it or its observations.
+    let play = HeldPlay::open(view).unwrap();
+    let mut tree = Tree::new(play.pinned.candidate.file.identity);
+    tree.start(&play, Stop::None).unwrap();
+    tree.wait_active(2);
+    assert_eq!(tree.sample().unwrap(), BOTH_ACTIVE);
+    assert!(PlaySessions::default().reserve_play(view).is_err());
+
+    writeln!(tree.root_control.as_mut().unwrap(), "exit-root").unwrap();
+    assert_eq!(
+        wait_handle(tree.root.as_ref().unwrap().handle.as_raw_handle(), TIMEOUT),
+        WAIT_OBJECT_0
+    );
+    tree.wait_active(1);
+    assert_eq!(tree.sample().unwrap(), HELPER_ACTIVE);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(sessions.reserve_play(view).is_err());
+    assert!(File::open(&claim).is_err());
+    evidence("production ZIP Play reservation retained after exact root exit and active helper");
+
+    writeln!(tree.helper_control.as_mut().unwrap(), "exit-helper").unwrap();
+    assert_eq!(
+        receive(tree.lines.as_ref().unwrap(), "helper-finished").unwrap(),
+        "helper-finished"
+    );
+    assert_eq!(
+        wait_handle(
+            tree.helper.as_ref().unwrap().handle.as_raw_handle(),
+            TIMEOUT
+        ),
+        WAIT_OBJECT_0
+    );
+    tree.wait_active(0);
+    assert_eq!(tree.sample().unwrap(), DRAINED);
+    assert_eq!(tree.job.total_processes(), 2);
+    assert!(sessions.retains(&reservation).unwrap());
+    assert!(sessions.reserve_play(view).is_err());
+    assert_eq!(phase(&sessions, &reservation), Phase::Reserved);
+    assert!(sessions
+        .with_owner(&reservation, |owner| Ok(owner.session.is_none()))
+        .unwrap());
+    // Releasing the registry cannot authorize another reservation or turn
+    // the independent fixture observations into terminal evidence.
+    drop(sessions);
+    let bytes = fs::read(&claim).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        record["root"],
+        serde_json::to_value(play.installed.root.dir.identity).unwrap()
+    );
+    assert_eq!(
+        record["receipt"],
+        serde_json::to_value(&play.installed.receipt).unwrap()
+    );
+    assert_eq!(
+        record["candidate"]["file"],
+        serde_json::to_value(&play.pinned.candidate.file).unwrap()
+    );
+    assert_eq!(record["candidate"]["path"], IMAGE);
+    assert!(PlaySessions::default().reserve_play(view).is_err());
+    assert_eq!(fs::read(&claim).unwrap(), bytes);
+    assert_eq!(historical_session_end(view), HistoricalSessionEnd::Unknown);
+    assert_eq!(fs::read(&fixture.source).unwrap(), original);
+    assert_eq!(fs::read(child.join("archive.zip")).unwrap(), original);
+    assert_eq!(
+        fs::read(child.join("content/data.txt")).unwrap(),
+        b"generated"
+    );
+    assert_eq!(fs::read_dir(child.join("archives")).unwrap().count(), 0);
+    evidence(
+        "exact generated fixture tree drained; reservation remains denial-only after owner loss",
+    );
 }
 
 #[test]
