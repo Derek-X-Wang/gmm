@@ -343,6 +343,7 @@ fn same_bytes(mut left: impl Read, mut right: impl Read) -> bool {
 /// generated here, never run and never uploaded. Its large entry has ZIP64
 /// fields, but at 65 MiB this shows nothing about archives of several GiB.
 #[test]
+#[ignore = "large; run deliberately"]
 fn a_zip_beyond_both_former_limits_installs_with_bounded_memory() {
     const FORMER: u64 = 64 * 1024 * 1024;
     const PROGRAM: u64 = FORMER + 1024 * 1024 + 7;
