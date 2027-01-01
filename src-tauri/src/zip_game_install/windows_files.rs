@@ -35,7 +35,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-/// The most that is ever read from one file into memory.
+/// The most that is ever read from one file into memory. A file that is only
+/// digested can be larger; see [`fingerprint_open_regular`].
 pub const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
 // Invariant NT/Win32 constants declared locally so no Cargo feature changes.
@@ -51,7 +52,7 @@ pub const ALL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELET
 
 #[path = "file_identity.rs"]
 pub(super) mod file_identity;
-pub use file_identity::{sha256_hex, FileIdentity, Fingerprint};
+pub use file_identity::{sha256_hex, sha256_of, FileIdentity, Fingerprint};
 
 #[derive(Debug)]
 pub enum RenameError {
@@ -483,6 +484,20 @@ pub fn read_open_regular(file: &File) -> io::Result<(Fingerprint, Vec<u8>)> {
         },
         bytes,
     ))
+}
+
+/// The length and fingerprint of an already-open regular file from its current
+/// position, without keeping its contents. `None` if there are more than
+/// `limit` bytes, of which at most one buffer is read.
+pub fn fingerprint_open_regular(file: &File, limit: u64) -> io::Result<Option<(u64, Fingerprint)>> {
+    let identity = regular_identity(file)?;
+    let Some((length, sha256)) = sha256_of(file, limit)? else {
+        return Ok(None);
+    };
+    if regular_identity(file)? != identity {
+        return Err(io::Error::other("file identity changed during read"));
+    }
+    Ok(Some((length, Fingerprint { identity, sha256 })))
 }
 
 pub fn ntstatus_to_io(status: i32) -> io::Error {

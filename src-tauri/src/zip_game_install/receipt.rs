@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gmm_lib::command_error::CommandError;
-use gmm_lib::core::{error::SurfaceFailureKind, zip_import};
+use gmm_lib::core::error::SurfaceFailureKind;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
@@ -18,8 +18,8 @@ use super::reinstall_archive::{
 };
 use super::{archive, private, windows_files, Result, ARCHIVE, CONTENT};
 use windows_files::{
-    normalized_handle_path, ntstatus_to_io, read_open_regular, sha256_hex, AnchoredDir,
-    FileIdentity, Fingerprint, RenameError, FILE_READ_DATA,
+    fingerprint_open_regular, normalized_handle_path, ntstatus_to_io, read_open_regular,
+    sha256_hex, AnchoredDir, FileIdentity, Fingerprint, RenameError, FILE_READ_DATA, READ_LIMIT,
 };
 
 // Keep failure classification at the read that establishes it. The shared
@@ -123,22 +123,19 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-pub(super) fn candidates(content: &AnchoredDir, tree: &Tree) -> Result<Vec<Candidate>> {
+pub(super) fn candidates(tree: &Tree) -> Result<Vec<Candidate>> {
     tree.files
         .iter()
         .filter(|file| is_exe(&file.path))
         .map(|file| {
-            let parts = components(&file.path)?;
-            let mut path = content.path.clone();
+            components(&file.path)?;
             let mut parents = Vec::new();
-            for part in &parts[..parts.len() - 1] {
-                path.push(part);
-                let dir = tree
-                    .held_directories
-                    .iter()
-                    .find(|dir| dir.path == path)
+            for (slash, _) in file.path.match_indices('/') {
+                let identity = tree
+                    .identities
+                    .get(&file.path[..slash])
                     .ok_or("candidate directory was not verified")?;
-                parents.push(dir.identity);
+                parents.push(*identity);
             }
             Ok(Candidate {
                 path: file.path.clone(),
@@ -164,36 +161,6 @@ pub(super) fn write_archive_file(
         return Err("staged archive file differs from its verified write".into());
     }
     Ok((pin, actual))
-}
-
-/// Stage an ordinary ZIP only after the caller has confirmed its input and destination.
-pub(super) fn stage_plain(
-    source: &Source,
-    parent: &Held,
-    stage_name: &str,
-    planned: &(Vec<String>, Vec<String>),
-) -> Result<StagedInstall> {
-    let stage = private::create(&parent.dir, stage_name)?;
-    let content = private::create(&stage, CONTENT)?;
-    let (pin, _) = write_archive_file(&stage, ARCHIVE, &source.bytes)?;
-    // Reserve a private archive output directory during the ordinary install.
-    private::create(&stage, "archives")?;
-    let copy = stage.path.join(ARCHIVE);
-    if plan(&copy)? != *planned {
-        return Err("the copied ZIP has a different plan".into());
-    }
-    zip_import::extract(&copy, &content.path, ZIP_OPTIONS)?;
-    let tree = Tree::hold(&content)?;
-    if tree.directories != planned.0 || !tree.files.iter().map(|f| &f.path).eq(&planned.1) {
-        return Err("the extracted files are not the planned ones".into());
-    }
-    Ok(StagedInstall {
-        stage,
-        content,
-        pin,
-        tree,
-        save: None,
-    })
 }
 
 /// Preserve the existing full-archive scope: a full game with no declared
@@ -370,7 +337,7 @@ pub(super) enum PublishPhase {
 }
 
 pub(super) fn publish(
-    mut source: Source,
+    mut source: impl HeldArchive,
     parent: Held,
     stage_name: &str,
     final_name: &str,
@@ -403,7 +370,7 @@ pub(super) fn publish(
             Some(pin),
         ),
     };
-    let mut candidates = candidates(&content, &tree)?;
+    let mut candidates = candidates(&tree)?;
     if let Some(SaveImport::Imported { destination, .. }) = &save_import {
         let prefix = format!("{destination}/");
         candidates.retain(|candidate| !candidate.path.starts_with(&prefix));
@@ -414,9 +381,9 @@ pub(super) fn publish(
     };
     let root_path = parent.dir.path.join(final_name);
     let installation = Installation {
-        source_path: source.path.clone(),
-        source: source.identity,
-        archive_sha256: sha256_hex(&source.bytes),
+        source_path: source.path().into(),
+        source: source.identity(),
+        archive_sha256: source.sha256(),
         parent_path: parent.dir.canonical.clone(),
         parent: parent.dir.identity,
         root_path: root_path.to_str().ok_or("non-Unicode install path")?.into(),
@@ -435,6 +402,7 @@ pub(super) fn publish(
     let receipt = private::write_file(&stage, INSTALL_RECEIPT, &bytes)?;
     let directories = tree.directories.clone();
     let files = tree.files.clone();
+    let scope = tree.scope;
     drop((tree, pin, save_pin, content, stage));
 
     checkpoint(PublishPhase::BeforeRename)?;
@@ -473,8 +441,7 @@ pub(super) fn publish(
         return Err("the published installation changed".into());
     }
     let archive_copy = private::open_file(&opened.root.dir, ARCHIVE)?;
-    let (_, archive_bytes) = read_open_regular(&archive_copy)?;
-    if archive_bytes != source.bytes {
+    if !source.matches_copy(&archive_copy)? {
         return Err("published archive copy differs from verified source".into());
     }
     if let Some(save_source) = &save_source {
@@ -485,7 +452,7 @@ pub(super) fn publish(
         }
     }
     let content = private::open_directory(&opened.root.dir, CONTENT)?;
-    let tree = Tree::hold(&content)?;
+    let tree = Tree::read(&content, scope)?;
     if content.identity != installation.content
         || tree.directories != directories
         || tree.files != files
@@ -692,8 +659,15 @@ impl Installed {
                 "selected EXE spelling changed",
             ));
         }
-        let (actual, _) = read_open_regular(&file)
-            .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
+        // An ordinary installation can record a program of any size. Archive and
+        // save imports keep the limit they were created with.
+        let ordinary = self.record.gmm_archive_v1.is_none() && self.record.save_import.is_none();
+        let (_, actual) =
+            fingerprint_open_regular(&file, if ordinary { u64::MAX } else { READ_LIMIT })
+                .and_then(|read| {
+                    read.ok_or_else(|| io::Error::other("file exceeds the read limit"))
+                })
+                .map_err(|error| receipt_failure(ZipReceiptUnreadable, error))?;
         if actual != candidate.file {
             return Err(receipt_failure(
                 ZipReceiptStale,

@@ -420,7 +420,7 @@ fn read(installation: &Path) -> Result<HeldArchive<ArchiveInstalledView>> {
     }
     let (content, tree) = inventory.hold(&installed)?;
     // The full receipt records every literal EXE, including save-root EXEs.
-    let recorded = candidates(&content, &tree)?;
+    let recorded = candidates(&tree)?;
     check_recorded_candidates(&installed, &recorded)?;
     let (save_assessment, save_relative) = match save {
         ArchiveSave::NoSave => ("noneDeclared", None),
@@ -579,8 +579,7 @@ fn read_paired(installation: &Path) -> Result<HeldArchive<PairedInstalledView>> 
         return Err(stale("the retained attempt differs from the paired review"));
     }
     let (content, tree) = inventory.hold(&installed)?;
-    let (excluded, eligible) =
-        partition_candidates(candidates(&content, &tree)?, Some(destination));
+    let (excluded, eligible) = partition_candidates(candidates(&tree)?, Some(destination));
     // The paired writer records only candidates outside the imported subtree.
     // A sole legacy preselection is checked, but never exposed as a choice.
     check_recorded_candidates(&installed, &eligible)?;

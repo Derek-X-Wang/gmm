@@ -22,6 +22,9 @@ pub enum SurfaceFailureKind {
     ZipSourceChanged,
     ZipParentRejected,
     ZipDestinationOccupied,
+    /// The destination volume lacks the required free space, could not be
+    /// measured, or filled up while staging. Nothing was published.
+    ZipSpaceUnavailable,
     ZipPlanChanged,
     ZipInstallUncertain,
     ZipInstallationPathRejected,

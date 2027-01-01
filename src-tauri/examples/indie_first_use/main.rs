@@ -13,6 +13,9 @@ mod private;
 #[allow(dead_code)] // The save-only reader is covered by its own tests.
 mod reinstall_archive;
 #[cfg(windows)]
+#[path = "../../src/zip_game_install/stream.rs"]
+mod stream;
+#[cfg(windows)]
 #[allow(dead_code)] // Unknown selection is covered in the generated-data tests.
 mod uninstall_archive;
 #[cfg(windows)]
