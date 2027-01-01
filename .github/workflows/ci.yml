@@ -1,14 +1,27 @@
 name: ci
 
+# Two tiers. Pull requests and pushes to main run the fast tier: the full
+# Ubuntu job, plus a Windows build, lint and targeted tests. The nightly run
+# and the release prerequisite run everything. Anything else also runs full.
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  schedule:
+    # 10:17 UTC: 02:17 PST in winter, 03:17 PDT in summer (cron ignores DST).
+    - cron: "17 10 * * *"
+  # release.yml calls this on the tagged commit before it builds anything.
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        required: true
 
 # Cancel in-flight runs on the same ref when a new commit is pushed.
 concurrency:
-  group: ci-${{ github.ref }}
+  # The nightly has its own group so a later push to main cannot evict it.
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -17,11 +30,48 @@ jobs:
   script-lint:
     name: CI scripts parse and lint
     runs-on: ubuntu-latest
+    outputs:
+      installer: ${{ steps.inputs.outputs.installer }}
     steps:
       - uses: actions/checkout@v4
         with:
           # The fixture regeneration guard compares the complete PR range.
           fetch-depth: 0
+
+      # Decides whether the installer and updater jobs run. Only a pull request
+      # whose every changed path is plain app source, tests or docs skips them.
+      # Installed startup, window, CLI and updater inputs are never plain. An
+      # unknown path, an empty change list, or a checkout that is not the merge
+      # of the event's base and head runs them. Pushes to main skip them (the
+      # nightly covers main); every other event runs them.
+      - name: Classify installer inputs
+        id: inputs
+        env:
+          FULL: ${{ inputs.full == true }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          installer=true
+          installed='^(src-tauri/src/(lib|main|runtime/window|core/recommended_importers|core/diagnostics)\.rs$|src/(updater\.ts|main\.tsx)$|src-tauri/tests/updater_signature\.rs$|src-tauri/crates/cli/src/)'
+          plain='^(docs/|manifest/|\.claude/|\.out-of-scope/|\.vscode/|[^/]+\.md$|src/|src-tauri/(src|tests|examples)/|src-tauri/crates/(cli|loader|manifest-validator|noop_dll|probe|victim|xtask)/(src|tests)/)'
+          if [ "$FULL" != true ] && [ "$EVENT" = push ]; then
+            installer=false
+          elif [ "$FULL" != true ] && [ "$EVENT" = pull_request ]; then
+            # The checkout is GitHub's evaluated merge commit. Compare its tree
+            # with its first parent, once both parents match the event.
+            read -r -a parents <<<"$(git log -1 --format=%P HEAD)"
+            if [ "${#parents[@]}" -eq 2 ] && [ "${parents[0]}" = "$BASE" ] && [ "${parents[1]}" = "$HEAD" ]; then
+              changed="$(git diff --name-only --no-renames "${parents[0]}" HEAD)"
+              if [ -n "$changed" ]; then
+                needed="$(grep -E "$installed" <<<"$changed" || [ $? -eq 1 ])"
+                other="$(grep -vE "$plain" <<<"$changed" || [ $? -eq 1 ])"
+                if [ -z "$needed$other" ]; then installer=false; fi
+              fi
+            fi
+          fi
+          echo "installer=$installer" | tee -a "$GITHUB_OUTPUT"
 
       # Pin the analyzer because both its rules and defaults change over time.
       # The in-repo settings select Warning-or-higher correctness rules; that
@@ -100,6 +150,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+    env:
+      # True only for the Windows entry of a pull request or push to main.
+      # Ubuntu always runs the whole suite.
+      FAST_WINDOWS: ${{ matrix.os == 'windows-latest' && inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -133,11 +187,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: pnpm tsc --noEmit
+        if: env.FAST_WINDOWS != 'true'
         run: pnpm tsc --noEmit
 
       # Frontend unit/component tests (vitest + testing-library, jsdom).
       # Cheap enough to run on both matrix entries.
       - name: pnpm test
+        if: env.FAST_WINDOWS != 'true'
         run: pnpm test
 
       - name: pnpm build
@@ -198,13 +254,70 @@ jobs:
       # `-p` is required: the root package has a default-run binary, so
       # a bare `--bin` only searches that package.
       - name: validate the recommended-importers manifest
+        if: env.FAST_WINDOWS != 'true'
         working-directory: src-tauri
         run: cargo run -p gmm-manifest-validator --bin validate-manifest
 
       - name: cargo test
         id: rust-tests
+        if: env.FAST_WINDOWS != 'true'
         working-directory: src-tauri
         run: cargo test --workspace
+
+      # A full `cargo test` builds the examples; selecting targets does not.
+      # Selected tests launch these two: indie_first_use both of them,
+      # owned_fixture_launch_windows and indie_win_save_restore_proof
+      # `indie_cli`. This stays separate from `cargo build` above: building any
+      # example turns on dev-dependency features, and that step is the one
+      # compile without them.
+      - name: cargo build fixture examples (Windows fast tier)
+        if: env.FAST_WINDOWS == 'true'
+        working-directory: src-tauri
+        run: cargo build --workspace --example indie_cli --example indie_first_use
+
+      # Fast tier: the Ubuntu entry already runs every platform-neutral test.
+      # This adds the Windows-only targets, the save, data, migration and
+      # session suites whose filesystem behaviour differs on Windows, and the
+      # unit tests. The slow native owner-loss cases wait for the full run.
+      - name: cargo test (Windows fast tier)
+        id: rust-tests-fast
+        if: env.FAST_WINDOWS == 'true'
+        working-directory: src-tauri
+        run: >-
+          cargo test --workspace --lib
+          --test ntfs_windows
+          --test junction
+          --test junction_safety_windows
+          --test registry_windows
+          --test e2e_windows
+          --test session_smoke
+          --test launch_command_windows
+          --test owned_fixture_launch_windows
+          --test handle_handoff_windows
+          --test instance_lock
+          --test instance_lock_identity_windows
+          --test zip_picker_locations
+          --test zip_game_install_entry
+          --test indie_win_save_restore_proof
+          --test indie_uninstall_archive
+          --test indie_uninstall_guard
+          --test indie_first_use
+          --test library_audit
+          --test game_path_status
+          --test game_path
+          --test detect_epic
+          --test migrations
+          --test import_atomic
+          --test zip_import
+          --test zip_preview
+          --test reconcile
+          --test crash_recovery
+          --test library_recovery
+          --test library_paths
+          --test enabled_transition_recovery
+          --test commands
+          --
+          --skip native::owner_loss
 
       - name: Report Linux disk space after Rust tests
         if: always() && runner.os == 'Linux' && (steps.rust-tests.outcome == 'success' || steps.rust-tests.outcome == 'failure')
@@ -221,7 +334,7 @@ jobs:
         run: .github/scripts/test-cli-session-mutations.ps1
 
       - name: Assert CLI has no GUI imports and verify standalone Windows startup
-        if: always() && runner.os == 'Windows' && (steps.rust-tests.outcome == 'success' || steps.rust-tests.outcome == 'failure')
+        if: always() && runner.os == 'Windows' && (steps.rust-tests.outcome == 'success' || steps.rust-tests.outcome == 'failure' || steps.rust-tests-fast.outcome == 'success' || steps.rust-tests-fast.outcome == 'failure')
         shell: pwsh
         run: .github/scripts/diagnose-cli-loader.ps1
 
@@ -244,9 +357,14 @@ jobs:
   # Builds the real MSI and exercises it the way a user would: silent
   # install, launch, verify the app reached a working state, uninstall.
   # Separate job so it runs in parallel with the matrix instead of
-  # serialising behind it.
+  # serialising behind it. It waits only for the short lint job, which
+  # classifies the change.
   installer:
     name: installer smoke (windows)
+    needs: script-lint
+    # Not started when lint or classification failed (`check` is red then).
+    # After a successful lint, only an explicit 'false' skips.
+    if: ${{ needs.script-lint.result == 'success' && needs.script-lint.outputs.installer != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -312,6 +430,10 @@ jobs:
   # is present on the windows-latest image.
   updater:
     name: installer lifecycle + updater e2e (windows)
+    needs: script-lint
+    # Not started when lint or classification failed (`check` is red then).
+    # After a successful lint, only an explicit 'false' skips.
+    if: ${{ needs.script-lint.result == 'success' && needs.script-lint.outputs.installer != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -384,11 +506,17 @@ jobs:
             echo "matrix build did not all succeed (result=${{ needs.build.result }})"
             exit 1
           fi
-          if [ "${{ needs.installer.result }}" != "success" ]; then
-            echo "installer smoke did not succeed (result=${{ needs.installer.result }})"
+          # A skip is accepted only when the classification asked for one.
+          case "${{ needs.script-lint.outputs.installer }}" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "installer classification is missing"; exit 1 ;;
+          esac
+          if [ "${{ needs.installer.result }}" != "$expected" ]; then
+            echo "installer smoke: expected $expected, result=${{ needs.installer.result }}"
             exit 1
           fi
-          if [ "${{ needs.updater.result }}" != "success" ]; then
-            echo "updater e2e did not succeed (result=${{ needs.updater.result }})"
+          if [ "${{ needs.updater.result }}" != "$expected" ]; then
+            echo "updater e2e: expected $expected, result=${{ needs.updater.result }}"
             exit 1
           fi
